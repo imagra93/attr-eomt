@@ -421,7 +421,8 @@ def _set_groups(set_ids, device) -> list[torch.Tensor]:
     groups: dict[int, list[int]] = {}
     for b, s in enumerate(torch.as_tensor(set_ids).tolist()):
         groups.setdefault(int(s), []).append(b)
-    return [torch.tensor(g, device=device) for g in groups.values() if len(g) > 1]
+    return [torch.tensor(g).pin_memory().to(device, non_blocking=True) if torch.device(device).type == "cuda"
+            else torch.tensor(g) for g in groups.values() if len(g) > 1]
 
 
 class CrossViewAttention(nn.Module):
@@ -474,7 +475,8 @@ class CrossViewAttention(nn.Module):
             x = self.norm(hidden_states[idx])  # [V, N, D]: every token of the set's photos
             k = a.k_proj(x).view(v_n, n, h, dh)
             v = a.v_proj(x).view(v_n, n, h, dh)
-            others = torch.tensor([[j for j in range(v_n) if j != i] for i in range(v_n)], device=x.device)
+            ar = torch.arange(v_n - 1, device=x.device)  # photo i's partners: every other photo, in order (no copy)
+            others = ar[None] + (ar[None] >= torch.arange(v_n, device=x.device)[:, None]).long()
             kk = k[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2)  # [V, h, (V-1) N, dh]
             vv = v[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2)
             rows = x[:, :nq]
@@ -996,7 +998,7 @@ class EoMTModel(nn.Module):
             if out.quality_logits is not None:
                 result["quality_logits"] = out.quality_logits
         # The per-query embedding [B, Q, hidden]: what ``class_predictor`` consumes. Always exposed: the attribute heads
-        # read it, and so does re-identification on checkpoints without a matching head.
+        # read it, and so does re-identification on checkpoints without a set matcher.
         q = out.last_hidden_state[:, : self.config.num_queries, :]
         result["query_embed"] = q
         # The photo's embedding [B, hidden]: the mean of its final patch tokens over the photo itself, what comparing

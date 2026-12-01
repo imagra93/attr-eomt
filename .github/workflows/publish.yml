@@ -1,19 +1,21 @@
 name: publish
 
-# Builds the package and publishes to PyPI when a GitHub Release is published.
+# Builds the package and publishes it to PyPI. Only release.yml and prerelease.yml call it, after the tests pass and the
+# GitHub Release is cut: it has no trigger of its own, so nothing reaches PyPI untested. To publish again, re-run the
+# failed `publish` job of that release run.
 # Uses PyPI Trusted Publishing (OIDC) — no API token stored as a secret.
 # One-time setup on PyPI: project Settings -> Publishing -> add a trusted publisher
 #   owner: imagra93   repo: attr-eomt   workflow: publish.yml   environment: pypi
+# Recommended on GitHub: Settings -> Environments -> pypi -> Required reviewers, so a publish waits for an approval.
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:        # allow manual runs (e.g. re-publishing an existing release)
-  workflow_call:            # called by release.yml after it cuts a Release on a version bump
+  workflow_call:            # release.yml / prerelease.yml, after their tests and Release
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
       - name: Install uv
@@ -21,7 +23,7 @@ jobs:
       - name: Build sdist + wheel
         run: uv build
       - name: Check metadata
-        run: uvx twine check dist/*
+        run: uvx twine==6.1.0 check dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: dist

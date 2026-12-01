@@ -1,4 +1,4 @@
-"""Example: video tracking with an EoMT model and ByteTrack (``pip install "supervision<0.30" opencv-python``).
+"""Example: video tracking with an EoMT model and ByteTrack (``pip install "attr-eomt[track]"``).
 
 Not part of the package: an example of building on :func:`eomt.engine.predict.predict_image`. Usage::
 

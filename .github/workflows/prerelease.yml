@@ -16,7 +16,8 @@ name: prerelease
 # (merge to main with the final version).
 #
 # NOTE: the PyPI trusted publisher (workflow publish.yml, environment pypi) must accept runs from branches other
-# than main: if the `pypi` environment limits its deployment branches, allow these branches (or tags) there.
+# than main: if the `pypi` environment limits its deployment branches, allow the pre-release tags (v*rc*, ...) there,
+# not every branch, and keep Required reviewers on the environment so each publish is approved.
 
 on:
   push:
@@ -40,7 +41,7 @@ jobs:
         run: |
           VERSION=$(grep -m1 -E '^version *= *"' pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if ! python3 -c "import re, sys; sys.exit(0 if re.search(r'(a|b|rc|\.dev)[0-9]+$', '$VERSION') else 1)"; then
+          if ! [[ "$VERSION" =~ (a|b|rc|\.dev)[0-9]+$ ]]; then  # matched in bash: the version is never pasted into code
             echo "::error::$VERSION is not a pre-release version (X.Y.ZaN / bN / rcN / .devN); final releases go through release.yml"
             exit 1
           fi

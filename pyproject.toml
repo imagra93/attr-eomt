@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27,<2"]  # 1.27: PEP 639 license / license-files
 build-backend = "hatchling.build"
 
 [project]
 name = "attr-eomt"
-version = "3.1.0"
+version = "3.1.1"
 description = "Standalone EoMT (Encoder-only Mask Transformer) for instance segmentation, with DINOv2 init, COCO training/validation and inference."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,8 +18,8 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "torch>=2.4.0",
-    "torchvision>=0.19.0",
+    "torch>=2.6.0",  # 2.6: torch.load(weights_only=True) cannot run code (CVE-2025-32434)
+    "torchvision>=0.21.0",
     "transformers>=5.1.0",
     "pycocotools>=2.0.0",
     "scipy>=1.7.0",
@@ -30,14 +30,12 @@ dependencies = [
     "PyYAML>=6.0",
     "requests>=2.25.0",
     "huggingface_hub>=0.23.0",
-    "torchao>=0.7.0",
-    "opencv-python>=4.8.0",
-    "supervision>=0.22.0,<0.30",
 ]
 
 [project.optional-dependencies]
 logging = ["tensorboard>=2.10", "wandb>=0.15"]
-dev = ["pytest>=7.0", "build>=1.0", "twine>=5.0"]
+track = ["opencv-python>=4.8.0", "supervision>=0.22.0,<0.30"]  # examples/track.py
+dev = ["pytest>=7.0", "build>=1.0", "twine>=5.0", "opencv-python>=4.8.0"]  # opencv: the augmentation tests
 
 [project.urls]
 Homepage = "https://github.com/imagra93/attr-eomt"

@@ -67,7 +67,9 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           # a pre-release version (aN / bN / rcN / .devN) merged to main is released as a GitHub pre-release
-          PRE=$(python3 -c "import re; print('--prerelease' if re.search(r'(a|b|rc|\.dev)[0-9]+$', '$VERSION') else '')")
+          # (matched in bash: the version is never pasted into code)
+          PRE=""
+          if [[ "$VERSION" =~ (a|b|rc|\.dev)[0-9]+$ ]]; then PRE=--prerelease; fi
           gh release create "v$VERSION" \
             --title "v$VERSION" \
             --generate-notes \

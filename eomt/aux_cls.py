@@ -149,17 +149,22 @@ def aux_loss(
     specs = {s.name: s for s in model.aux_specs}
     total: torch.Tensor | None = None
     per_head: dict[str, torch.Tensor] = {}
+    gts = {name: torch.cat([aux_labels[name][b][tgt] for (b, tgt) in batch_tgt]).to(matched.device)
+           for name in model.aux_heads}
+    # which heads have a label to learn here, read for all heads at once: one wait for the GPU instead of one per head
+    learnable = dict(zip(gts, torch.stack([(~g.isnan()).any() if specs[n].regression else (g != ignore_index).any()
+                                           for n, g in gts.items()]).tolist())) if gts else {}
     for name, head in model.aux_heads.items():
         logits = head(matched)  # [N, ns]
-        gt = torch.cat([aux_labels[name][b][tgt] for (b, tgt) in batch_tgt]).to(logits.device)
+        gt = gts[name]
         if specs[name].regression:
             valid = ~gt.isnan()
-            if valid.any():
+            if learnable[name]:
                 z = specs[name].encode(gt[valid].float())
                 loss = F.huber_loss(logits[valid, 0].float(), z, delta=1.0)
             else:  # every matched value ignored — keep the graph alive with a zero
                 loss = logits.sum() * 0.0
-        elif (gt != ignore_index).any():
+        elif learnable[name]:
             cw = class_weights.get(name)
             loss = F.cross_entropy(logits, gt, weight=None if cw is None else cw.to(logits.device, logits.dtype),
                                    ignore_index=ignore_index)

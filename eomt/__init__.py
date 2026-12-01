@@ -13,7 +13,7 @@ mappings: ``EoMT("l").train(data=..., optim=OptimConfig(lr0=5e-5))``.
 
 from __future__ import annotations
 
-from .api import EoMT
+from .api import EoMT, check_train
 from .config import EOMT_CONFIGS, SIZES, AuxHeadSpec
 from .data.subjects import SubjectSetConfig
 from .data.transforms import AugConfig
@@ -23,6 +23,7 @@ from .serialization import get_version, load_model, migrate_checkpoint, save_che
 
 __all__ = [
     "EoMT",
+    "check_train",
     "AugConfig",
     "ModelConfig",
     "OptimConfig",

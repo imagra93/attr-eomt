@@ -88,15 +88,16 @@ def _resolve(root: Path, value: str | None) -> Path | None:
     return p if p.is_absolute() else root / p
 
 
-def load_data_config(yaml_path: str | Path, *, autodownload: bool = True) -> dict[str, Any]:
+def load_data_config(yaml_path: str | Path, *, autodownload: bool = True, root: str | Path | None = None) -> dict[str, Any]:
     """Resolve a dataset YAML into absolute train/val image and JSON paths.
 
     If ``download: true`` (and ``autodownload``) and the expected files are
-    missing, COCO 2017 is downloaded into ``path``.
+    missing, COCO 2017 is downloaded into ``path``. ``root`` replaces the YAML's ``path`` (the folder the data paths
+    are relative to), e.g. for a YAML bundled with the package whose data lives elsewhere.
     """
     yaml_path = Path(yaml_path).resolve()
     cfg = _read_config(yaml_path)
-    root = Path(cfg.get("path") or yaml_path.parent)
+    root = Path(root).resolve() if root is not None else Path(cfg.get("path") or yaml_path.parent)
 
     train_images = _resolve(root, cfg.get("train_images"))
     train_json = _resolve(root, cfg.get("train_json"))

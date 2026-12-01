@@ -14,7 +14,9 @@ Every function runs the network in bf16 where the GPU has it (``amp="auto"``); `
 from __future__ import annotations
 
 import collections
+import functools
 import itertools
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,7 +28,7 @@ from PIL import Image
 from .._log import LOG
 from ..matcher import link_probabilities, mask_boxes
 from ..postprocess import postprocess_detection, postprocess_instance, slice_batch
-from ..preprocess import preprocess_numpy
+from ..preprocess import decode_image, open_image, orient, preprocess_numpy, preprocess_torch
 from ..serialization import load_model
 from ..tta import TTAConfig, predict_views
 from ..visualize import draw_instances
@@ -40,6 +42,73 @@ def _iter_sources(source: str | Path):
         yield from sorted(p for p in source.iterdir() if p.suffix.lower() in _IMAGE_EXTS)
     else:
         yield source
+
+
+def _sources(source):
+    """The items of a :func:`predict` source, in order: image files (a file; every image of a folder, sorted) and
+    in-memory images (a PIL image or an RGB ``(H, W, 3)`` array); a list or tuple may mix them."""
+    if isinstance(source, (Image.Image, np.ndarray)):
+        yield source
+    elif isinstance(source, (list, tuple)):
+        for item in source:
+            yield from _sources(item)
+    else:
+        yield from _iter_sources(source)
+
+
+#: GPU tensors of a result at least this large (a photo's masks) come to the CPU through pinned buffers of this size.
+_STAGE_BYTES = 16 << 20
+
+
+def _to_cpu(x):
+    """``x`` (a result: tensors in dicts and lists) with every tensor on the CPU."""
+    if torch.is_tensor(x):
+        return _staged_cpu(x) if x.is_cuda and x.numel() * x.element_size() >= _STAGE_BYTES // 16 else x.cpu()
+    if isinstance(x, dict):
+        return {k: _to_cpu(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_to_cpu(v) for v in x]
+    return x
+
+
+def _staged_cpu(t: torch.Tensor) -> torch.Tensor:
+    """``t.cpu()`` of a large GPU tensor, ~8x faster: chunk by chunk through two pinned buffers in turn (the caching
+    host allocator's, reused from call to call), the transfer of each chunk overlapping the copy of the one before into
+    the result. A pageable copy runs at a few GB/s; a fresh pinned result costs as much to pin and stays pinned. The
+    result is the tensor's own memory: it never shares the buffers'."""
+    src = t.contiguous().view(-1).view(torch.uint8)
+    out = torch.empty(t.shape, dtype=t.dtype)
+    dst = out.view(-1).view(torch.uint8)
+    stream = torch.cuda.current_stream(t.device)
+    chunks = -(-len(src) // _STAGE_BYTES)
+    bufs = [torch.empty(_STAGE_BYTES, dtype=torch.uint8, pin_memory=True) for _ in range(min(2, chunks))]
+    pending = None
+    for i, start in enumerate(range(0, len(src), _STAGE_BYTES)):
+        n = min(_STAGE_BYTES, len(src) - start)
+        buf = bufs[i % len(bufs)]  # free: its last chunk was copied out (synchronously) by the iteration before
+        buf[:n].copy_(src[start:start + n], non_blocking=True)
+        done = torch.cuda.Event()
+        done.record(stream)
+        if pending is not None:
+            _drain(dst, *pending)
+        pending = (start, n, buf, done)
+    if pending is not None:
+        _drain(dst, *pending)
+    return out
+
+
+def _drain(dst, start, n, buf, done):
+    done.synchronize()
+    dst[start:start + n].copy_(buf[:n])
+
+
+def _results_to_cpu(results: list, stream, ready) -> list:
+    """:func:`_to_cpu` of every result, on ``stream`` once ``ready`` (the event their computation ends at): in a worker
+    thread (its own current stream), beside the next forward. It returns once every copy is done, so the results' GPU
+    memory, freed after, is never reused under a copy."""
+    with torch.cuda.stream(stream):
+        stream.wait_event(ready)
+        return [_to_cpu(r) for r in results]
 
 
 def _subjects(source: str | Path) -> list[list[Path]]:
@@ -103,9 +172,17 @@ def _size(image) -> tuple[int, int]:
     return int(w), int(h)
 
 
-def _preprocess(model, image, imgsz: int, letterbox: bool):
-    return preprocess_numpy(_rgb(image), imgsz, letterbox=letterbox,
-                            mean=getattr(model, "pixel_mean", None), std=getattr(model, "pixel_std", None))
+def _preprocess(model, image, imgsz: int, letterbox: bool, device=None):
+    """A photo's ``(chw, meta)``: on a CUDA ``device``, resized there (:func:`preprocess_torch`: the same input, bit for
+    bit, ~8x faster than PIL's resize); else by PIL on the CPU (a PIL image is resized as it is)."""
+    mean, std = getattr(model, "pixel_mean", None), getattr(model, "pixel_std", None)
+    if device is not None and torch.device(device).type == "cuda":
+        rgb = np.asarray(image if image.mode == "RGB" else image.convert("RGB")) if isinstance(image, Image.Image) \
+            else np.asarray(image)
+        if rgb.dtype == np.uint8 and rgb.ndim == 3 and rgb.shape[2] == 3:
+            return preprocess_torch(rgb, imgsz, letterbox=letterbox, mean=mean, std=std, device=device)
+    image = image if isinstance(image, Image.Image) else np.asarray(image)
+    return preprocess_numpy(image, imgsz, letterbox=letterbox, mean=mean, std=std)
 
 
 def _stack(prepared: list, device) -> torch.Tensor:
@@ -117,14 +194,14 @@ def _stack(prepared: list, device) -> torch.Tensor:
     return torch.from_numpy(np.stack(chws)).to(device, non_blocking=True)
 
 
-def _inputs(model, images: list, prepared: list | None, sizes: list | None, imgsz: int, letterbox: bool):
-    """``(prepared, sizes)`` of photos: ``prepared`` as given (else preprocessed here) and the ``(w, h)`` each result is
-    returned at (``sizes`` as given, else the photo's own)."""
+def _inputs(model, images: list, prepared: list | None, sizes: list | None, imgsz: int, letterbox: bool, device):
+    """``(prepared, sizes)`` of photos: ``prepared`` as given (else preprocessed here, on ``device``'s GPU if it is one)
+    and the ``(w, h)`` each result is returned at (``sizes`` as given, else the photo's own)."""
     if prepared is not None and len(prepared) != len(images):
         raise ValueError(f"prepared: {len(prepared)} inputs for {len(images)} photos")
     if sizes is not None and len(sizes) != len(images):
         raise ValueError(f"sizes: {len(sizes)} sizes for {len(images)} photos")
-    prepared = prepared or [_preprocess(model, im, imgsz, letterbox) for im in images]
+    prepared = prepared or [_preprocess(model, im, imgsz, letterbox, device) for im in images]
     sizes = [tuple(int(v) for v in s) for s in sizes] if sizes is not None else [_size(im) for im in images]
     return prepared, sizes
 
@@ -149,7 +226,7 @@ def predict_batch(model, images: list, *, device, imgsz: int, conf_thres: float 
     skips the preprocessing; ``sizes`` (one ``(w, h)`` per photo) returns the boxes and masks at that size instead of
     the photo's own (e.g. a fixed mask grid). ``photo_embed`` adds ``"photo_embed"`` ``(hidden,)``, the photo's mean
     final patch token (to compare photos by appearance, :func:`similar_groups`)."""
-    prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox)
+    prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
     out = _forward(model, _stack(prepared, device), device, amp)
     results = []
     for b, (size, (_, meta)) in enumerate(zip(sizes, prepared)):
@@ -178,7 +255,7 @@ def predict_image(
     augment: bool | dict = False,
     tiles: bool | int | dict = False,
 ) -> dict:
-    """Run the model on one PIL image and return a result dict: ``boxes`` (xyxy, original pixels), ``scores``,
+    """Run the model on one PIL image (or RGB array) and return a result dict: ``boxes`` (xyxy, original pixels), ``scores``,
     ``classes``, ``masks`` (bool, original resolution; not for the detect family), ``query_idx`` and, with attribute
     heads, ``aux`` (``{head: {"ids", "probs"}}``) and ``aux_values`` (regression heads, real units).
 
@@ -191,7 +268,7 @@ def predict_image(
     cfg = TTAConfig.resolve(augment, tiles)
     if cfg is not None:
         return predict_views(
-            model, np.asarray(image.convert("RGB")), cfg, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det,
+            model, _rgb(image), cfg, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det,
             mask_thresh=mask_thresh, letterbox=letterbox, mean=getattr(model, "pixel_mean", None),
             std=getattr(model, "pixel_std", None), amp_dtype=_amp_dtype(device, amp), aux_scopes=_aux_scopes(model),
             embed=embed,
@@ -247,7 +324,7 @@ def predict_set(
         raise ValueError(f"predict_set takes 1 to {max_views(model)} photos of one subject, got {len(images)}.")
     if getattr(model, "family", "instance") == "detect":
         raise ValueError("predict_set: the detect family predicts photos one by one (predict_batch)")
-    prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox)
+    prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
     out = _forward(model, _stack(prepared, device), device, amp, set_ids=torch.zeros(len(images), dtype=torch.long))
     results = []
     for b, (size, (_, meta)) in enumerate(zip(sizes, prepared)):
@@ -452,9 +529,33 @@ def _prefetched(fn, items, depth: int, workers: int = 4):
             yield done
 
 
+def _load_photo(item, *, model, imgsz: int, letterbox: bool, prepare: bool, stream, plot: bool):
+    """One photo of :func:`predict` (a file, or an in-memory image), in a worker thread: ``(path, image, prepared,
+    size, ready)``. A file is decoded upright (its EXIF orientation applied) and, with ``prepare`` (not for augment /
+    tiles), preprocessed. With a CUDA ``stream``, a file torchvision decodes as PIL does
+    (:func:`eomt.preprocess.decode_image`) is turned and resized on that stream, the same input as PIL's bit for bit
+    (``ready``: the event it is ready at); anything else is decoded and resized by PIL. ``image`` is the photo as given
+    or decoded, for plotting (on the GPU path, a PIL image only with ``plot``)."""
+    path = Path(item) if isinstance(item, (str, Path)) else None
+    decoded = decode_image(path) if path is not None and prepare and stream is not None else None
+    if decoded is None:
+        image = open_image(path) if path is not None else item
+        prepared = _preprocess(model, image, imgsz, letterbox) if prepare else None
+        return path, image, prepared, _size(image), None
+    x, orientation = decoded
+    with torch.cuda.stream(stream):
+        upright = orient(x.to(stream.device), orientation)
+        prepared = preprocess_torch(upright, imgsz, letterbox=letterbox, mean=getattr(model, "pixel_mean", None),
+                                    std=getattr(model, "pixel_std", None), device=stream.device)
+        ready = torch.cuda.Event()
+        ready.record(stream)
+    image = Image.fromarray(orient(x, orientation).permute(1, 2, 0).contiguous().numpy()) if plot else None
+    return path, image, prepared, (int(upright.shape[2]), int(upright.shape[1])), ready
+
+
 def predict(
     model,
-    source: str,
+    source,
     *,
     plot: bool = False,
     save: str | None = "runs/predict",
@@ -476,9 +577,11 @@ def predict(
     color_by: str = "class",
     verbose: bool = True,
 ):
-    """Run inference on an image or a folder of images, ``batch`` photos per forward pass (the next ones decoded
-    meanwhile). Returns one result dict per image (:func:`predict_image`), each with its source ``path``; with
-    ``stream=True`` a generator of them instead, so a large folder is never held in memory.
+    """Run inference on ``source`` (an image file, a folder, a PIL image, an RGB ``(H, W, 3)`` uint8 array, or a list of
+    them), ``batch`` photos per forward pass (the next ones decoded meanwhile; files are turned upright by their EXIF
+    orientation). Returns one result dict per image (:func:`predict_image`), on the CPU, each with its source ``path``
+    (``None`` for an in-memory image); with ``stream=True`` a generator of them instead, so a large folder is never held
+    in memory.
 
     ``model`` may be a loaded :class:`~eomt.model.EoMTModel` or a checkpoint path / run folder. With ``plot``, every
     image is rendered with its masks / boxes / labels and written under ``save`` (``result["plot_path"]``; with
@@ -512,31 +615,40 @@ def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh
         if subject and getattr(model, "xview_cfg", None) is None:
             LOG.info("[predict] the model has no cross-view sublayers: each photo is predicted alone")
     out_root = Path(save) if (plot and save) else None
-    root = Path(source) if Path(source).is_dir() else Path(source).parent
+    on_disk = isinstance(source, (str, Path))
+    root = (Path(source) if Path(source).is_dir() else Path(source).parent) if on_disk else None
     kw = dict(device=dev, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
               letterbox=letterbox, amp=amp)
 
-    def load(paths):  # decoded (and, for plain batches, preprocessed) in a worker thread
-        images = [Image.open(p).convert("RGB") for p in paths]
-        prepared = None if tta or subject else [_preprocess(model, im, imgsz, letterbox) for im in images]
-        return paths, images, prepared
-
-    groups = _subjects(source) if subject else _chunks(_iter_sources(source), batch)
+    # A CUDA model gets the files' inputs prepared on its GPU, on a stream of their own (beside the forwards)
+    stream = torch.cuda.Stream(dev) if dev.type == "cuda" and not tta else None
+    load = functools.partial(_load_photo, model=model, imgsz=imgsz, letterbox=letterbox, prepare=not tta,
+                             stream=stream, plot=plot)
+    if subject:  # a folder: its photos, then each subfolder's; anything else: one subject
+        groups = _subjects(source) if on_disk else [list(_sources(source))]
+    else:
+        groups = _chunks(_sources(source), batch)
+    # one job per photo (decoded in parallel), at most two batches ahead, regrouped in order
+    photos = ((g, x) for g, members in enumerate(groups) for x in members)
+    workers = min(8, os.cpu_count() or 1)
+    loaded = _prefetched(lambda gx: (gx[0], load(gx[1])), photos, depth=max(2 * batch, workers), workers=workers)
     n, t0 = 0, time.perf_counter()
-    for paths, images, prepared in _prefetched(load, groups, depth=2):
-        if subject:
-            results = predict_subject(model, images, fill=fill, **kw)
-        elif tta:
-            results = [predict_image(model, im, augment=augment, tiles=tiles, **kw) for im in images]
-        else:
-            results = predict_batch(model, images, prepared=prepared, **kw)
+
+    def emit(paths, images, results):
+        nonlocal n
         for path, image, result in zip(paths, images, results):
-            result["path"] = str(path)
+            result["path"] = str(path) if path is not None else None
             if plot:
+                image = image if isinstance(image, Image.Image) else Image.fromarray(np.asarray(image))
                 rendered = draw_instances(image, result, names=names, aux_names=aux_names or None, alpha=alpha,
                                           draw_boxes=draw_boxes, show_scores=show_scores, color_by=color_by)
                 if out_root is not None:
-                    dst = out_root / path.relative_to(root)
+                    if path is None:
+                        dst = out_root / f"image{n}.jpg"
+                    elif root is not None and path.resolve().is_relative_to(root.resolve()):
+                        dst = out_root / path.relative_to(root)
+                    else:
+                        dst = out_root / path.name
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     rendered.save(dst)
                     result["plot_path"] = str(dst)
@@ -544,6 +656,40 @@ def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh
                     result["plot"] = rendered
             n += 1
             yield result
+
+    # Nothing of a folder's results is kept on the GPU. On a CUDA model a batch's results come to the CPU in a thread
+    # of their own, on a stream of their own, while the next batch runs: the copies overlap its forward.
+    copier = ThreadPoolExecutor(max_workers=1) if dev.type == "cuda" else None
+    copy_stream = torch.cuda.Stream(dev) if copier is not None else None
+    before = None  # (paths, images, future of the results on the CPU) of the batch before
+    try:
+        for _, group in itertools.groupby(loaded, key=lambda r: r[0]):
+            paths, images, prepared, sizes, ready = (list(v) for v in zip(*(r[1] for r in group)))
+            for event, p in zip(ready, prepared):
+                if event is not None:  # prepared on the side stream: the forward waits for it, and frees it after
+                    torch.cuda.current_stream(dev).wait_event(event)
+                    p[0].record_stream(torch.cuda.current_stream(dev))
+            if subject:
+                results = predict_subject(model, images, fill=fill, prepared=prepared, sizes=sizes, **kw)
+            elif tta:
+                results = [predict_image(model, im, augment=augment, tiles=tiles, **kw) for im in images]
+            else:
+                results = predict_batch(model, images, prepared=prepared, sizes=sizes, **kw)
+            if copier is None:
+                yield from emit(paths, images, [_to_cpu(r) for r in results])
+                continue
+            done = torch.cuda.Event()
+            done.record(torch.cuda.current_stream(dev))
+            future = copier.submit(_results_to_cpu, results, copy_stream, done)
+            del results  # the copier's: the batch's GPU memory is freed once it is on the CPU
+            if before is not None:
+                yield from emit(before[0], before[1], before[2].result())
+            before = (paths, images, future)
+        if before is not None:
+            yield from emit(before[0], before[1], before[2].result())
+    finally:
+        if copier is not None:
+            copier.shutdown(wait=True, cancel_futures=True)
     if verbose and n:
         s = time.perf_counter() - t0
         LOG.info(f"[predict] {n} image(s) in {s:.2f} s ({s * 1e3 / n:.1f} ms/img)" + (f" -> {out_root}" if out_root else ""))

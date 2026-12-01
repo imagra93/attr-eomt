@@ -15,6 +15,7 @@ The class is a thin layer over the engine functions (:mod:`eomt.engine`); the ne
 
 from __future__ import annotations
 
+import os
 import warnings
 from pathlib import Path
 
@@ -35,10 +36,35 @@ from .serialization import (
     wrap_checkpoint,
 )
 
-#: Named dataset aliases that resolve to a bundled YAML config.
-_DATASET_ALIASES = {"coco": str(Path(__file__).resolve().parent.parent / "configs" / "coco.yaml")}
+#: Named dataset aliases: a YAML config bundled with the package, and the dataset folder its data lives in.
+_DATASET_ALIASES = {"coco": str(Path(__file__).resolve().parent / "configs" / "coco.yaml")}
+
+
+def _datasets_dir() -> Path:
+    """Where the bundled datasets live (``data="coco"`` downloads COCO 2017 there): ``$EOMT_DATASETS``, else
+    ``./datasets`` under the current directory."""
+    return Path(os.environ.get("EOMT_DATASETS") or "datasets").expanduser().resolve()
 #: The settings sections of a run (``train()`` keywords and run config sections), merged key by key.
 _SECTIONS = ("attributes", "aug", "model", "optim", "aux", "val", "multiview", "inference")
+
+
+#: What :meth:`EoMT.push_to_hub` leaves out of the record of the run: where its data lies on the machine that trained it.
+_PRIVATE_RUN_KEYS = ("train_images", "train_json", "val_images", "val_json", "provenance")
+
+
+def _public_meta(meta: dict | None) -> dict:
+    """``model.meta`` without the run's local paths and provenance, and without the metrics per value of an image field
+    (their names hold the field's values): what a checkpoint published on the Hub carries."""
+    meta = dict(meta or {})
+    rc = meta.get("run_config")
+    if isinstance(rc, dict):
+        rc = {k: v for k, v in rc.items() if k not in _PRIVATE_RUN_KEYS}
+        if isinstance(rc.get("multiview"), dict):
+            rc["multiview"] = {k: v for k, v in rc["multiview"].items() if k != "val_sets"}
+        meta["run_config"] = rc
+    if isinstance(meta.get("metrics"), dict):
+        meta["metrics"] = {k: v for k, v in meta["metrics"].items() if "=" not in k}
+    return meta
 
 
 def _looks_like_checkpoint(spec: str | Path) -> bool:
@@ -69,13 +95,64 @@ def _resolve_imgsz(imgsz: int | None, model) -> int:
     return snapped
 
 
-def _resolve_data(data: str | Path) -> dict:
+def _resolve_data(data: str | Path, *, autodownload: bool = True) -> dict:
     """A dataset spec (an alias like ``"coco"`` or a YAML path) as absolute paths and run config sections."""
     yaml_path = _DATASET_ALIASES.get(str(data), str(data))
     if not Path(yaml_path).is_file():
         raise FileNotFoundError(f"dataset config not found: {yaml_path!r}. Pass a dataset YAML path or one of "
                                 f"{sorted(_DATASET_ALIASES)}.")
-    return load_data_config(yaml_path)
+    if str(data) in _DATASET_ALIASES:
+        return load_data_config(yaml_path, root=_datasets_dir() / str(data), autodownload=autodownload)
+    return load_data_config(yaml_path, autodownload=autodownload)
+
+
+def _train_kwargs(data: str | Path, kw: dict, *, ckpt: str | None, resume: bool, size: str, device: str,
+                  pretrained: bool, autodownload: bool = True) -> dict:
+    """The keywords of :func:`eomt.engine.train.train` for ``EoMT(...).train(data, resume=resume, **kw)``: the run
+    config's, beaten by ``kw`` (a section given as a mapping merged over the YAML's key by key), and the model's
+    checkpoint as the start of the run."""
+    cfg = _resolve_data(data, autodownload=autodownload)
+    if not (cfg["train_images"] and cfg["train_json"]):
+        raise ValueError(f"dataset {data!r} has no train split (train_images / train_json).")
+    hp = dict(cfg["train"])
+    yaml_init = hp.pop("init_weights", None)
+    if resume:  # re-seeding a resumed run would replay its first epoch's shuffle
+        hp.pop("seed", None)
+    hp.update({k: v for k, v in kw.items() if k not in _SECTIONS})
+    for key in _SECTIONS:
+        yaml_v, code_v = cfg.get(key), kw.get(key)
+        if isinstance(yaml_v, dict) and isinstance(code_v, dict):
+            hp[key] = {**yaml_v, **code_v}
+        elif code_v is not None or yaml_v is not None:
+            hp[key] = code_v if code_v is not None else yaml_v
+    if ckpt is not None:
+        hp["resume" if resume else "init_weights"] = ckpt
+    elif yaml_init and "init_weights" not in kw:
+        hp["init_weights"] = yaml_init
+    hp.setdefault("pretrained", pretrained)
+    return {"train_images": cfg["train_images"], "train_json": cfg["train_json"], "val_images": cfg["val_images"],
+            "val_json": cfg["val_json"], "size": size, "device": device, **hp}
+
+
+def check_train(data: str | Path = "coco", *, model: str | Path = "l", resume: bool = False, **kw) -> dict:
+    """Check a training run as ``EoMT(model).train(data, resume=resume, **kw)`` would start it, without training,
+    without a GPU and without loading the model: the run config (its sections, their keys and values), the keywords,
+    and the files the run reads (the data, the checkpoint it starts from, the fixed validation sets). Nothing is
+    downloaded. Raises on the first problem, else returns the run's settings
+    (:func:`eomt.engine.train.check_train`)."""
+    from .engine.train import check_train as _check
+
+    ckpt = str(model) if isinstance(model, (str, Path)) and _looks_like_checkpoint(model) else None
+    if ckpt is None and str(model) not in SIZES:
+        raise ValueError(f"{model!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
+    if resume and ckpt is None:
+        raise ValueError("resume=True continues the run of a checkpoint: check_train(data, model='<run>/weights/last.pt')")
+    kwargs = _train_kwargs(data, kw, ckpt=ckpt, resume=resume, size="l" if ckpt else str(model), device="cpu",
+                           pretrained=True, autodownload=False)
+    kwargs.pop("device")
+    if ckpt is not None:
+        kwargs.pop("size")  # the run takes it from the checkpoint
+    return _check(**kwargs)
 
 
 class EoMT:
@@ -117,16 +194,29 @@ class EoMT:
     def push_to_hub(self, repo_id: str, *, filename: str = "model.pt", private: bool = True,
                     commit_message: str = "Upload EoMT checkpoint") -> str:
         """Upload this model (a :meth:`save` checkpoint) to a Hugging Face Hub repo, created if absent and **private** by
-        default. Needs a Hub token (``huggingface-cli login`` or ``HF_TOKEN``). Returns the repo URL."""
+        default (an existing repo of the other visibility is refused). The checkpoint leaves out where the run's data
+        lies (its local paths and provenance) and the metrics per value of an image field. Needs a Hub token
+        (``huggingface-cli login`` or ``HF_TOKEN``). Returns the repo URL."""
         import tempfile
 
         from huggingface_hub import HfApi
 
+        if Path(filename).name != filename or filename in ("", ".", ".."):
+            raise ValueError(f"filename {filename!r}: a plain file name, without folders")
         api = HfApi()
         api.create_repo(repo_id, repo_type="model", private=private, exist_ok=True)
+        if bool(api.repo_info(repo_id, repo_type="model").private) != bool(private):
+            raise ValueError(f"{repo_id} already exists and is {'public' if private else 'private'}; asked for "
+                             f"{'private' if private else 'public'}: change its visibility on the Hub first")
+        m = self.model
+        meta = getattr(m, "meta", None)
         with tempfile.TemporaryDirectory() as tmp:
             local = Path(tmp) / filename
-            self.save(local)
+            m.meta = _public_meta(meta)
+            try:
+                self.save(local)
+            finally:
+                m.meta = meta
             api.upload_file(path_or_fileobj=str(local), path_in_repo=filename, repo_id=repo_id, repo_type="model",
                             commit_message=commit_message)
         return f"https://huggingface.co/{repo_id}"
@@ -135,6 +225,8 @@ class EoMT:
     @property
     def model(self):
         """The underlying :class:`~eomt.model.EoMTModel` (built on demand)."""
+        if self._model is None and self._ckpt is not None:  # released by train(): reload it
+            self._model = load_model(self._ckpt, device=self.device)
         if self._model is None:
             self._model = build_model(self.size, **self._build_kwargs)
             if self._pretrained:
@@ -146,37 +238,22 @@ class EoMT:
     def train(self, data: str | Path = "coco", *, resume: bool = False, **kw) -> dict:
         """Train on a COCO-format dataset (:func:`eomt.engine.train.train`).
 
-        ``data`` is a run config YAML (or ``"coco"``): the data paths and the settings sections. Keywords beat it: a
+        ``data`` is a run config YAML (or ``"coco"``: COCO 2017, downloaded on first use into ``$EOMT_DATASETS/coco``,
+        else ``./datasets/coco``): the data paths and the settings sections. Keywords beat it: a
         top-level keyword (``epochs``, ``batch``, ...) replaces the YAML's ``train`` value, and a section given as a mapping
         (``optim={"lr0": 5e-5}``) is merged over the YAML's section key by key. A model loaded from a checkpoint is
         warm-started from it (weights only, a new run), or with ``resume=True`` continues that run (its ``last.pt``).
-        Returns the engine's result dict and loads the best weights into this object.
+        Returns the engine's result dict and loads the best weights into this object. :func:`check_train` checks the
+        same run without training it.
         """
         from .engine.train import train as _train
 
         if resume and self._ckpt is None:
             raise ValueError("resume=True continues the run this model was loaded from: EoMT('<run>/weights/last.pt')")
-        cfg = _resolve_data(data)
-        if not (cfg["train_images"] and cfg["train_json"]):
-            raise ValueError(f"dataset {data!r} has no train split (train_images / train_json).")
-        hp = dict(cfg["train"])
-        yaml_init = hp.pop("init_weights", None)
-        if resume:  # re-seeding a resumed run would replay its first epoch's shuffle
-            hp.pop("seed", None)
-        hp.update({k: v for k, v in kw.items() if k not in _SECTIONS})
-        for key in _SECTIONS:
-            yaml_v, code_v = cfg.get(key), kw.get(key)
-            if isinstance(yaml_v, dict) and isinstance(code_v, dict):
-                hp[key] = {**yaml_v, **code_v}
-            elif code_v is not None or yaml_v is not None:
-                hp[key] = code_v if code_v is not None else yaml_v
-        if self._ckpt is not None:
-            hp["resume" if resume else "init_weights"] = self._ckpt
-        elif yaml_init and "init_weights" not in kw:
-            hp["init_weights"] = yaml_init
-        hp.setdefault("pretrained", self._pretrained)
-        result = _train(train_images=cfg["train_images"], train_json=cfg["train_json"], val_images=cfg["val_images"],
-                        val_json=cfg["val_json"], size=self.size, device=self.device, **hp)
+        kwargs = _train_kwargs(data, kw, ckpt=self._ckpt, resume=resume, size=self.size, device=self.device,
+                               pretrained=self._pretrained)
+        self._model = None  # the training loads the checkpoint itself; this copy would only hold GPU memory
+        result = _train(**kwargs)
         best = result.get("best") or result.get("last")
         if best:
             self._model = load_model(best, device=self.device)
@@ -280,12 +357,13 @@ class EoMT:
         return metrics
 
     # ---------------------------------------------------------------- predict
-    def predict(self, source: str | Path, *, plot: bool = False, save: str | None = "runs/predict",
+    def predict(self, source, *, plot: bool = False, save: str | None = "runs/predict",
                 conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
                 imgsz: int | None = None, batch: int = 8, stream: bool = False, amp: bool | str = "auto",
                 augment: bool | dict = False, tiles: bool | int | dict = False, subject: bool = False,
                 fill: bool = False, **draw):
-        """Run inference on an image or a folder (:func:`eomt.engine.predict.predict`): one result dict per image
+        """Run inference on ``source``: an image file, a folder, a list of files, a PIL image, an RGB ``(H, W, 3)`` uint8
+        array or a list of them (:func:`eomt.engine.predict.predict`): one result dict per image, on the CPU
         (``boxes`` / ``scores`` / ``classes`` / ``masks`` and, with attribute heads, ``aux`` / ``aux_values``), or a
         generator of them with ``stream=True``. ``batch`` photos per forward pass, in bf16 where the GPU has it.
         ``conf_thres`` / ``max_det`` / ``mask_thresh`` left out are the checkpoint's (its run config's ``inference``),
@@ -297,7 +375,7 @@ class EoMT:
         """
         from .engine.predict import predict as _predict
 
-        return _predict(self.model, str(source), plot=plot, save=save,
+        return _predict(self.model, source, plot=plot, save=save,
                         **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh),
                         imgsz=_resolve_imgsz(imgsz, self.model), batch=batch, stream=stream, amp=amp, augment=augment,
                         tiles=tiles, subject=subject, fill=fill, **draw)
@@ -311,8 +389,9 @@ class EoMT:
         """Which detections across the photos of one subject (a folder) are the same physical instance
         (:func:`eomt.engine.match.match`): one identity per instance, with its members, fused attributes and values.
 
-        The photos are linked by the model's matching head when it has one (``multiview`` with ``matching``), else by
-        the per-query embedding the detector computes anyway (re-identification), at the threshold and within the gate
+        The photos are linked by the model's set matcher when it has one (``multiview`` with ``matching``), else by the
+        cosine of the per-query embedding the detector computes anyway (re-identification), at the threshold and within
+        the gate
         (``group_by``: ``"class"`` and categorical attribute heads) its validation calibrated; ``sim_thres`` and
         ``group_by`` override them. A cross-view model predicts the photos together, its ``max_views`` at a time
         (``groups`` chooses them, and may repeat a photo as context, e.g. :func:`eomt.engine.predict.similar_groups`;
@@ -332,16 +411,20 @@ class EoMT:
         recorded (inference settings, link calibration, the run, the epoch and metrics it was saved at).
 
         ``dtype="bf16"`` (or ``"fp16"``) stores the weights and biases of the Linear and Conv layers in that precision,
-        about half the file; ``EoMT(path)`` loads them back into an fp32 model (the rounded values)."""
+        about half the file; ``EoMT(path)`` loads them back into an fp32 model (the rounded values). By default a model
+        loaded from such a checkpoint is saved in its precision again; ``dtype="fp32"`` writes full precision."""
         import torch
         from torch import nn
 
         m = self.model
         state = m.state_dict()
+        meta = dict(getattr(m, "meta", None) or {})
+        saved_dtype = meta.pop("dtype", None)
+        dtype = saved_dtype if dtype is None else (None if dtype == "fp32" else dtype)
         if dtype is not None:
             casts = {"bf16": torch.bfloat16, "fp16": torch.float16}
             if dtype not in casts:
-                raise ValueError(f"dtype {dtype!r}: 'bf16' or 'fp16'")
+                raise ValueError(f"dtype {dtype!r}: 'bf16', 'fp16' or 'fp32'")
             layers = {f"{name}.{p}" for name, mod in m.named_modules()
                       if isinstance(mod, (nn.Linear, nn.Conv2d, nn.ConvTranspose2d))
                       for p in ("weight", "bias") if getattr(mod, p, None) is not None}
@@ -353,7 +436,7 @@ class EoMT:
             norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, xview=m.xview_cfg,
             matcher=m.matcher_cfg, match_thres=m.match_thres,
             link_group_by=list(m.link_group_by) if m.link_group_by else None,
-            inference=getattr(m, "inference", None) or None, dtype=dtype, **(getattr(m, "meta", None) or {}),
+            inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
         )
         save_checkpoint(ckpt, path)
 

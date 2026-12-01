@@ -11,7 +11,9 @@ multi-image augmentations (mosaic / mixup / copy-paste) and the instance-aware c
 Pipeline order (per training sample)::
 
     flip / rot90                       (source resolution)
-    blur, JPEG                         (source resolution: they emulate the camera, then get resized with the photo)
+    blur, JPEG                         (source resolution: they emulate the camera, then get resized with the photo;
+                                        a blur that no JPEG follows is applied after an LSJ shrink, as the same blur
+                                        of the shrunk photo: sigma x the scale, at a fraction of the cost)
     scale jitter (LSJ)                 (antialiased image; masks AREA-averaged -> soft, mass preserving)
     choose crop window                 (random, or instance-aware)
     rotate / shear / perspective + crop  (ONE bilinear resampling of image and soft masks / box corners)
@@ -89,8 +91,10 @@ class AugConfig:
 
     * ``color_jitter_prob`` + ``brightness``/``contrast``/``saturation``/``hue`` — torchvision ``ColorJitter``.
     * ``gamma_*`` — random gamma. ``grayscale_prob`` — drop colour.
-    * ``blur_*`` — Gaussian blur with ``sigma`` in **source pixels** (applied before resizing, so it shrinks with the
-      photo exactly like real defocus/motion would).
+    * ``blur_*`` — Gaussian blur with ``sigma`` in **source pixels**, so it shrinks with the photo exactly like real
+      defocus/motion would. When the photo is shrunk it is applied after the resize, as the blur of ``sigma`` x the
+      scale that a blur before the resize leaves in the resized photo (:func:`_resized_blur_taps`): the same image, at
+      a fraction of the cost (at the source resolution when a JPEG recompression follows it).
     * ``noise_*`` — additive Gaussian noise, ``std`` in [0, 1] intensity units.
     * ``jpeg_*`` — JPEG recompression at the source resolution, ``quality`` in [1, 100].
     * ``glare_*`` — soft additive highlights / streaks (reflections, flash).
@@ -352,6 +356,61 @@ def _mass(masks: torch.Tensor) -> torch.Tensor:
     return masks.flatten(1).sum(1)
 
 
+def _as_mask(t: torch.Tensor) -> torch.Tensor:
+    """Instance masks as uint8 (kept at one byte a pixel until they are resized) or float32 (soft masks)."""
+    if t.dtype == torch.bool:
+        return t.to(torch.uint8)
+    return t if t.dtype in (torch.uint8, torch.float32) else t.to(torch.float32)
+
+
+def _area_bins(n_in: int, n_out: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The source range ``[start, end)`` of every output index of ATen's adaptive average pooling (``mode="area"``)."""
+    i = torch.arange(n_out)
+    return (i * n_in) // n_out, ((i + 1) * n_in + n_out - 1) // n_out
+
+
+def _nonzero_box(plane: torch.Tensor) -> tuple[int, int, int, int] | None:
+    """``(row0, row1, col0, col1)`` (ends exclusive) of a 2-D mask's nonzero pixels, or None. The whole plane is reduced
+    along its contiguous axis only (masks decoded column-major are read column by column)."""
+    t = plane.t() if plane.stride(0) == 1 and plane.stride(1) != 1 else plane
+    a = torch.nonzero(t.amax(1)).flatten()
+    if a.numel() == 0:
+        return None
+    a0, a1 = int(a[0]), int(a[-1]) + 1
+    b = torch.nonzero(t[a0:a1].amax(0)).flatten()
+    b0, b1 = int(b[0]), int(b[-1]) + 1
+    return (b0, b1, a0, a1) if t is not plane else (a0, a1, b0, b1)
+
+
+def _area_shrink_u8(masks: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """``F.interpolate(masks.float()[None], size, mode="area")[0]`` of ``(N, H, W)`` uint8 masks shrunk to ``size``, bit
+    for bit, without a float copy of the masks at source resolution: each instance is summed over the output bins its
+    bounding box touches only (integer sums, exact below 2**24, e.g. any 0/1 mask) and divided as ATen's adaptive
+    average pooling divides (``sum / kh / kw`` in float32). ``tests/test_augment.py`` checks it against ``F.interpolate``.
+    """
+    n, H, W = masks.shape
+    h0, h1 = _area_bins(H, size[0])
+    w0, w1 = _area_bins(W, size[1])
+    kh, kw = (h1 - h0).to(torch.float32), (w1 - w0).to(torch.float32)
+    out = torch.zeros(n, *size)
+    for k in range(n):
+        box = _nonzero_box(masks[k])
+        if box is None:
+            continue
+        r0, r1, c0, c1 = box
+        oi = torch.nonzero((h1 > r0) & (h0 < r1)).flatten()  # the output rows / columns whose bins touch the box
+        oj = torch.nonzero((w1 > c0) & (w0 < c1)).flatten()
+        i0, i1, j0, j1 = int(oi[0]), int(oi[-1]) + 1, int(oj[0]), int(oj[-1]) + 1
+        y0, x0 = int(h0[i0]), int(w0[j0])
+        crop = masks[k, y0:int(h1[i1 - 1]), x0:int(w1[j1 - 1])]
+        down = F.pad(crop.cumsum(0, dtype=torch.int32), (0, 0, 1, 0))  # a column's sum: at most 255 * H, fits
+        band = (down[h1[i0:i1] - y0] - down[h0[i0:i1] - y0]).to(torch.int64)
+        across = F.pad(band.cumsum(1), (1, 0))
+        sums = across[:, w1[j0:j1] - x0] - across[:, w0[j0:j1] - x0]
+        out[k, i0:i1, j0:j1] = sums.to(torch.float32) / kh[i0:i1, None] / kw[None, j0:j1]
+    return out
+
+
 def _box_area(b: torch.Tensor) -> torch.Tensor:
     return (b[:, 2] - b[:, 0]).clamp(min=0) * (b[:, 3] - b[:, 1]).clamp(min=0)
 
@@ -393,9 +452,43 @@ def _random_origin(length: int, out: int) -> int:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def _blur_u8(img: torch.Tensor, sigma: float) -> torch.Tensor:
-    k = 2 * int(math.ceil(3 * sigma)) + 1
-    return TF.gaussian_blur(img, kernel_size=[k, k], sigma=[sigma, sigma])
+#: Below this blur (px of the shrunk photo) a Gaussian blur of the source changes it by under a grey level on average.
+_MIN_BLUR_PX = 0.1
+
+
+def _gauss_taps(sigma: float) -> list[float]:
+    """1-D taps of the sampled Gaussian of ``sigma`` px, as torchvision's ``gaussian_blur`` takes them."""
+    k = 2 * math.ceil(3 * sigma) + 1
+    x = torch.linspace(-(k - 1) / 2, (k - 1) / 2, k)
+    p = torch.exp(-0.5 * (x / sigma) ** 2)
+    return (p / p.sum()).tolist()
+
+
+def _resized_blur_taps(sigma: float) -> list[float]:
+    """1-D taps of the band-limited Gaussian of ``sigma`` px: the discrete filter whose frequency response is
+    ``exp(-sigma**2 w**2 / 2)`` over ``[-pi, pi]``, i.e. what a Gaussian blur before a shrink leaves in the shrunk
+    image (the sampled Gaussian loses most of it below ~0.7 px)."""
+    k = math.ceil(3 * sigma) + 2
+    w = torch.linspace(0.0, math.pi, 1025, dtype=torch.float64)
+    n = torch.arange(-k, k + 1, dtype=torch.float64)
+    h = torch.trapezoid(torch.exp(-0.5 * (sigma * w) ** 2) * torch.cos(w * n[:, None]), w, dim=1)
+    return (h / h.sum()).tolist()
+
+
+def _blur_u8(img: torch.Tensor, taps: list[float]) -> torch.Tensor:
+    """A uint8 ``(C, H, W)`` image blurred by the separable kernel ``taps`` x ``taps``, reflect-padded and rounded as
+    torchvision's ``gaussian_blur`` (whose 2-D convolution of the same kernel takes 3-4x longer)."""
+    k = len(taps) // 2
+    x = img.to(torch.float32)
+    for dim in (-1, -2):
+        n = x.shape[dim]
+        pad = (k, k, 0, 0) if dim == -1 else (0, 0, k, k)
+        x = F.pad(x[None], pad, mode="reflect" if n > k else "replicate")[0]
+        y = x.narrow(dim, 0, n) * taps[0]
+        for t in range(1, len(taps)):
+            y.add_(x.narrow(dim, t, n), alpha=taps[t])
+        x = y
+    return x.round_().clamp_(0, 255).to(torch.uint8)
 
 
 def _jpeg_u8(img: torch.Tensor, quality: int) -> torch.Tensor:
@@ -505,7 +598,7 @@ class TrainAugment:
         img = _as_tensor(image)
         tgt = _as_tensor(target)
         if not is_boxes:
-            tgt = tgt.to(torch.float32) if tgt.dtype != torch.float32 else tgt
+            tgt = _as_mask(tgt)
         full = labels is not None
         labels_o, attrs_o = labels, attrs
         w = None if weights is None else np.asarray(weights, dtype=np.float64)
@@ -542,21 +635,30 @@ class TrainAugment:
     # ------------------------------------------------------------------------------------------------ geometry core
 
     def _orient(self, img, tgt, is_boxes):
-        """Flips and 90° turns at source resolution. Boxes follow the same maps. Also returns whether it flipped
-        horizontally."""
+        """Flips and 90° turns at source resolution. Boxes follow the same maps. Also returns whether the result is
+        mirrored (one flip, horizontal or vertical: two make a half turn, which keeps left and right), and the flips
+        left for :meth:`_resize_target` to apply to uint8 masks (dims): an area shrink commutes with them bit for bit, so
+        they are cheaper after it (a 90° turn flips them here)."""
         c = self.cfg
         H, W = img.shape[-2:]
+        later = not is_boxes and tgt.dtype == torch.uint8
+        flips = []
         hflip = _coin(c.flip_prob)
         if hflip:
             img = img.flip(-1)
             if is_boxes:
                 tgt = torch.stack([W - tgt[:, 2], tgt[:, 1], W - tgt[:, 0], tgt[:, 3]], 1)
+            elif later:
+                flips.append(-1)
             else:
                 tgt = tgt.flip(-1)
-        if _coin(c.vflip_prob):
+        vflip = _coin(c.vflip_prob)
+        if vflip:
             img = img.flip(-2)
             if is_boxes:
                 tgt = torch.stack([tgt[:, 0], H - tgt[:, 3], tgt[:, 2], H - tgt[:, 1]], 1)
+            elif later:
+                flips.append(-2)
             else:
                 tgt = tgt.flip(-2)
         if _coin(c.rot90_prob):
@@ -568,18 +670,30 @@ class TrainAugment:
                     tgt = torch.stack([y0, W - x1, y1, W - x0], 1)
                     H, W = W, H
             else:
+                if flips:
+                    tgt, flips = tgt.flip(flips), []
                 tgt = torch.rot90(tgt, k, dims=(-2, -1))
-        return img, tgt, hflip
+        return img, tgt, hflip != vflip, tuple(flips)
 
-    def _resize_target(self, tgt, is_boxes, hw_src, hw_new):
+    def _resize_target(self, tgt, is_boxes, hw_src, hw_new, flips=()):
+        """The target resized from ``hw_src`` to ``hw_new``: float32 masks (soft with ``mask_resize="area"``) or boxes.
+        uint8 masks are shrunk without a float copy at source resolution (:func:`_area_shrink_u8`, the same values);
+        ``flips`` (dims, from :meth:`_orient`) are applied after that shrink, else before the resize."""
         (H, W), (Hs, Ws) = hw_src, hw_new
         if is_boxes:
             return tgt * torch.tensor([Ws / W, Hs / H, Ws / W, Hs / H], dtype=tgt.dtype)
-        if tgt.shape[0] == 0 or (Hs, Ws) == (H, W):
-            return tgt
         mode = self.cfg.mask_resize
-        if mode == "nearest":
-            return F.interpolate(tgt[None], size=(Hs, Ws), mode="nearest")[0]
+        if tgt.dtype == torch.uint8 and mode == "area" and tgt.shape[0] and Hs * Ws < H * W:
+            out = _area_shrink_u8(tgt, (Hs, Ws)).clamp_(0, 1)
+            return out.flip(flips) if flips else out
+        if flips:
+            tgt = tgt.flip(flips)
+        tgt = tgt.contiguous()  # masks decoded column-major (eomt.data.coco) are resampled as they always were
+        if tgt.shape[0] == 0 or (Hs, Ws) == (H, W):
+            return tgt.to(torch.float32)
+        if mode == "nearest":  # a copy of source pixels: uint8 in, the same values out
+            return F.interpolate(tgt[None], size=(Hs, Ws), mode="nearest")[0].to(torch.float32)
+        tgt = tgt.to(torch.float32)
         if Hs * Ws < H * W:  # shrinking: area averaging (mass preserving)
             return F.interpolate(tgt[None], size=(Hs, Ws), mode="area")[0].clamp_(0, 1)
         return F.interpolate(tgt[None], size=(Hs, Ws), mode="bilinear", align_corners=False)[0].clamp_(0, 1)
@@ -624,16 +738,18 @@ class TrainAugment:
         c = self.cfg
         S = self.imgsz
         Ho, Wo = out_hw
-        img, tgt, hflip = self._orient(img, tgt, is_boxes)
+        img, tgt, mirrored, mask_flips = self._orient(img, tgt, is_boxes)
         H, W = img.shape[-2:]
         n = tgt.shape[0]
 
-        # source-resolution camera effects (they are resized together with the photo)
-        if _coin(c.blur_prob):
-            sigma = _uniform(c.blur_sigma)
-            if sigma >= 0.25:
-                img = _blur_u8(img, sigma)
+        # camera effects, in source pixels: the JPEG recompression at the source resolution; the blur after a shrink
+        # (the same image, far cheaper), else at the source: before the JPEG (a camera compresses what its optics blur)
+        # or the resize
+        blur = _uniform(c.blur_sigma) if _coin(c.blur_prob) else 0.0
+        blur = blur if blur >= 0.25 else 0.0  # a sampled Gaussian of less is the identity: no blur, as ever
         if _coin(c.jpeg_prob):
+            if blur:
+                img, blur = _blur_u8(img, _gauss_taps(blur)), 0.0
             img = _jpeg_u8(img, int(round(_uniform(c.jpeg_quality))))
 
         # focus instance (instance-aware crop, or a close-up of one) and the scale it implies
@@ -653,10 +769,14 @@ class TrainAugment:
             if w0 > 0:
                 s = min(max(s, c.instance_crop_visibility_px / (w0 * fit)), c.max_scale * 1.5)
         r = fit * s
-        Hs, Ws = max(1, int(H * r)), max(1, int(W * r))
+        Hs, Ws = max(1, round(H * r)), max(1, round(W * r))  # as inference letterboxes (int() gave 643 for 644)
+        if blur and Hs * Ws >= H * W:  # no shrink: the source is the smaller image, blurred as ever
+            img, blur = _blur_u8(img, _gauss_taps(blur)), 0.0
         if (Hs, Ws) != (H, W):
             img = TF.resize(img, [Hs, Ws], antialias=True)
-        tgt = self._resize_target(tgt, is_boxes, (H, W), (Hs, Ws))
+        if blur * r >= _MIN_BLUR_PX:  # a shrink: the source's blur of `blur` px as it is in the shrunk photo
+            img = _blur_u8(img, _resized_blur_taps(blur * r))
+        tgt = self._resize_target(tgt, is_boxes, (H, W), (Hs, Ws), mask_flips)
 
         # window origin
         mode = "random"
@@ -690,7 +810,7 @@ class TrainAugment:
                 break
         out_img, out_tgt, visible = self._crop(img, tgt, is_boxes, (Hs, Ws), (Ho, Wo), (y0, x0), fwd)
         info = {"scale": s, "eff_scale": r, "mode": mode, "focus": focus, "warp": fwd is not None, "origin": (y0, x0),
-                "visible": visible, "flipped": torch.full((visible.shape[0],), hflip, dtype=torch.bool)}
+                "visible": visible, "flipped": torch.full((visible.shape[0],), mirrored, dtype=torch.bool)}
         return out_img, out_tgt, info
 
     def _pick_focus(self, n, weights) -> int:
@@ -838,7 +958,7 @@ class TrainAugment:
     def _raw(self, sampler):
         s = sampler()
         w = s.get("weights")
-        return _as_tensor(s["image"]), _as_tensor(s["target"]).to(torch.float32), s["labels"], s["attrs"], (None if w is None else np.asarray(w, dtype=np.float64))
+        return _as_tensor(s["image"]), _as_mask(_as_tensor(s["target"])), s["labels"], s["attrs"], (None if w is None else np.asarray(w, dtype=np.float64))
 
     def _mosaic(self, img, tgt, labels, attrs, weights, sampler):
         """2x2 mosaic: the current sample + 3 others, each an independently augmented half-size crop."""

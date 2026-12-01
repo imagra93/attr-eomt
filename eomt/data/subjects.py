@@ -14,7 +14,7 @@ attribute schema), where:
   - ``"none"``: the photo is only input for the other photos of its set; it takes no loss at all;
 
 * an annotation may carry ``"instance_id"`` (a JSON number or string): the same physical instance in every photo of the
-  subject that shows it (unique within the subject; ``7`` and ``"7"`` are the same id). The matching head learns to link
+  subject that shows it (unique within the subject; ``7`` and ``"7"`` are the same id). The set matcher learns to link
   those across the photos of a set; an instance without one is linked to nothing (its id is unknown, negative);
 * an annotation with ``"iscrowd": 1`` is a region to leave out of the loss (unsure pixels: something that may or may
   not be an instance). A query whose mask lies mostly inside it takes no "no object" loss, and validation drops the
@@ -46,7 +46,8 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .coco import CocoInstanceSeg, _attr_ignored, _attr_label, _attr_tensor, _follow_aug
+from ..preprocess import open_image
+from .coco import CocoInstanceSeg, _attr_ignored, _attr_label, _attr_tensor, _decode_into, _follow_aug, _nonempty_rles
 from .transforms import _MEAN, _PROB_FIELDS, _STD, AugConfig, TrainAugment, _coin, _fraction, _mass, _rand, _randint, _uniform
 
 #: ``supervision`` of an image -> the weight of its unmatched queries' "no object" loss
@@ -151,7 +152,7 @@ class _Occluder:
     def _patch(self, h: int, w: int) -> torch.Tensor:
         """A normalized ``(3, h, w)`` patch cut from another photo of the dataset, at a random scale."""
         info = self.coco.loadImgs(self.ids[_randint(0, len(self.ids) - 1)])[0]
-        photo = Image.open(self.img_dir / info["file_name"]).convert("RGB")
+        photo = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         pw, ph = photo.size
         k = min(pw / w, ph / h) * _uniform((0.3, 1.0))
         cw, ch = max(1, int(w * k)), max(1, int(h * k))
@@ -349,27 +350,28 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
                 "photos": [self.ids[i] for i in photos]}
 
     def _load_subject_raw(self, idx: int):
-        """One photo before augmentation: ``(image_tv, masks_tv, class_t, attr_t, inst_ids, ignore)``, with the
-        instances of a ``"none"`` photo dropped and the crowd annotations merged into ``ignore`` (H, W) uint8."""
+        """One photo before augmentation: ``(image_tv, masks, class_t, attr_t, inst_ids)``, with the instances of a
+        ``"none"`` photo dropped; ``masks`` ``(N + 1, H, W)`` uint8 holds the N instances and, last, the crowd annotations
+        merged into one ignore map."""
+        from pycocotools import mask as mask_utils
         from torchvision import tv_tensors
 
         img_id = self.ids[idx]
         info = self.coco.loadImgs(img_id)[0]
-        img = Image.open(self.img_dir / info["file_name"]).convert("RGB")
+        img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         w, h = img.size
-        masks, classes, ids = [], [], []
+        anns, rles = _nonempty_rles(self.coco, self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id)))
+        crowd = [r for a, r in zip(anns, rles) if a.get("iscrowd")]
+        if self._supervision[idx] == "none":
+            anns, rles = [], []
+        else:
+            anns, rles = [a for a in anns if not a.get("iscrowd")], [r for a, r in zip(anns, rles) if not a.get("iscrowd")]
+        masks = _decode_into(rles, (h, w), extra=1)
+        if crowd:
+            masks[-1] = torch.from_numpy(mask_utils.decode(mask_utils.merge(crowd, intersect=False)))
+        classes, ids = [], []
         attrs: dict[str, list] = {s.name: [] for s in self.aux_specs}
-        ignore = np.zeros((h, w), np.uint8)
-        for ann in self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id)):
-            m = self.coco.annToMask(ann)
-            if m.sum() == 0:
-                continue
-            if ann.get("iscrowd"):
-                ignore |= m
-                continue
-            if self._supervision[idx] == "none":
-                continue
-            masks.append(torch.from_numpy(m))
+        for ann in anns:
             cls = self.cat2contig[ann["category_id"]]
             classes.append(cls)
             ids.append(-1 if ann.get("instance_id") is None
@@ -377,11 +379,10 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
             for spec in self.aux_specs:
                 attrs[spec.name].append(_attr_label(spec, self._attr_id_maps, ann.get("attributes") or {}, cls))
         image_tv = tv_tensors.Image(torch.from_numpy(np.array(img)).permute(2, 0, 1))
-        n = len(masks)
-        masks_t = torch.stack(masks) if n else torch.zeros((0, h, w), dtype=torch.uint8)
+        n = len(anns)
         class_t = torch.tensor(classes, dtype=torch.long)
         attr_t = {s.name: _attr_tensor(s, attrs[s.name]) if n else _attr_ignored(s, 0) for s in self.aux_specs}
-        return image_tv, masks_t, class_t, attr_t, torch.tensor(ids, dtype=torch.long), torch.from_numpy(ignore)
+        return image_tv, masks, class_t, attr_t, torch.tensor(ids, dtype=torch.long)
 
     def _real_view(self, idx: int, flip: bool, slot: int, hard: str | None = None):
         """One augmented photo of a set: ``(image, masks, classes, attrs, inst_ids, ignore, neg)``. The ignore map rides
@@ -389,9 +390,9 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
         ``hard`` (a case of :data:`HARD_CASES`) makes the photo that case's hard view."""
         from torchvision import tv_tensors
 
-        image_tv, masks_t, class_t, attr_t, ids, ignore = self._load_subject_raw(idx)
+        image_tv, masks_all, class_t, attr_t, ids = self._load_subject_raw(idx)
         n = class_t.numel()
-        masks_tv = tv_tensors.Mask(torch.cat([masks_t, ignore[None].to(masks_t.dtype)]))
+        masks_tv = tv_tensors.Mask(masks_all)
         class_all = torch.cat([class_t, torch.zeros(1, dtype=torch.long)])
         attr_all = {k: torch.cat([v, _attr_ignored(s, 1)]) for (k, v), s in zip(attr_t.items(), self.aux_specs)}
         tf = self._tf[int(flip)] if hard is None else self._tf_hard[(hard, int(flip))]

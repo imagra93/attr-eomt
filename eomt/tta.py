@@ -37,7 +37,6 @@ false positives included. Attribute probabilities and embeddings are score-weigh
 from __future__ import annotations
 
 import contextlib
-import functools
 import itertools
 import math
 from dataclasses import dataclass
@@ -223,8 +222,8 @@ def _match_iou(found: list[dict], mask_thresh: float, pool: int) -> np.ndarray:
     """IoU of every pair of instances from different views, inside the two views' common footprint, on the coarse
     dilated masks of :func:`_coarse`; 0 for different classes, disjoint footprints and instances of the same view."""
     offs = np.cumsum([0] + [len(f["scores"]) for f in found])
-    iou = np.zeros((offs[-1], offs[-1]), dtype=np.float32)
     coarse = [_coarse(f, mask_thresh, pool) for f in found]
+    iou = torch.zeros((offs[-1], offs[-1]), device=coarse[0][0].device)  # filled where it is, read back once
     for u, v in itertools.combinations(range(len(found)), 2):
         (bu, (ay0, ax0, ay1, ax1)), (bv, (by0, bx0, by1, bx1)) = coarse[u], coarse[v]
         y0, x0, y1, x1 = max(ay0, by0), max(ax0, bx0), min(ay1, by1), min(ax1, bx1)
@@ -235,10 +234,10 @@ def _match_iou(found: list[dict], mask_thresh: float, pool: int) -> np.ndarray:
         inter = a @ b.T
         union = a.sum(1)[:, None] + b.sum(1)[None] - inter
         same = found[u]["classes"][:, None] == found[v]["classes"][None]
-        m = (inter / union.clamp(min=1) * same).cpu().numpy()
+        m = inter / union.clamp(min=1) * same
         iou[offs[u] : offs[u + 1], offs[v] : offs[v + 1]] = m
         iou[offs[v] : offs[v + 1], offs[u] : offs[u + 1]] = m.T
-    return iou
+    return iou.cpu().numpy()
 
 
 def _clusters(iou: np.ndarray, scores: np.ndarray, views: np.ndarray, thr: float) -> list[list[int]]:
@@ -296,8 +295,9 @@ def predict_views(
     and, with attribute heads, ``aux``), plus ``embed`` ``(N, hidden)`` with ``embed=True``. There is no ``query_idx``:
     a merged instance comes from several queries.
 
-    With ``device_preprocess=True`` the views are preprocessed on the model's device
-    (:func:`~eomt.preprocess.preprocess_torch`) instead of with PIL on the CPU; the inputs match within one grey level.
+    On a CUDA model the photo is uploaded once and each view cut, mirrored and resized on the GPU
+    (:func:`~eomt.preprocess.preprocess_torch`, the same input as PIL's bit for bit); on a CPU model PIL resizes the
+    views, or torch with ``device_preprocess=True``.
     """
     if getattr(model, "family", "instance") != "instance":
         raise NotImplementedError("TTA / tiled inference supports the instance family only.")
@@ -315,13 +315,27 @@ def predict_views(
     view_cells = [_grid_cells(v.rect, g, hg, wg) for v in views]
 
     flip_perms = {s.name: s.flip_perm() for s in getattr(model, "aux_specs", []) if s.flip_perm() is not None}
-    prep = functools.partial(preprocess_torch, device=dev) if device_preprocess else preprocess_numpy
+    on_gpu = dev.type == "cuda"
+    image_t = None
+    if on_gpu or device_preprocess:  # uploaded once; each view cut, mirrored and resized where the model is
+        host = torch.empty(image.shape, dtype=torch.uint8, pin_memory=on_gpu)
+        host.numpy()[...] = image
+        image_t = host.to(dev, non_blocking=on_gpu).permute(2, 0, 1)
+
+    def view_input(view: View, size: int):
+        if image_t is None:
+            return preprocess_numpy(_crop(image, view), size, letterbox=letterbox, mean=mean, std=std)
+        x0, y0, x1, y1 = view.rect
+        crop = image_t[:, y0:y1, x0:x1]
+        return preprocess_torch(crop.flip(-1) if view.flip else crop, size, letterbox=letterbox, mean=mean, std=std,
+                                device=dev)
+
     found: list[dict] = []
     for size in dict.fromkeys(v.size for v in views):
         idx = [i for i, v in enumerate(views) if v.size == size]
         for start in range(0, len(idx), cfg.batch):
             chunk = idx[start : start + cfg.batch]
-            pre = [prep(_crop(image, views[i]), size, letterbox=letterbox, mean=mean, std=std) for i in chunk]
+            pre = [view_input(views[i], size) for i in chunk]
             x = torch.stack([torch.as_tensor(chw) for chw, _ in pre]).to(dev)
             ctx = torch.autocast(dev.type, dtype=amp_dtype) if amp_dtype is not None else contextlib.nullcontext()
             with ctx:

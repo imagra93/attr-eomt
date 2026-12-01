@@ -384,3 +384,93 @@ def test_last_pt_is_written_before_validation_and_resume_keeps_the_best(tmp_path
     monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": 0.5})
     res = train(epochs=3, resume=str(last), **{**kw, "seed": None})
     assert res["best_metric"] == 0.7 and torch.load(res["best"], weights_only=True)["best_metric"] == 0.7
+
+
+def test_save_epochs_keeps_the_ema_weights_of_chosen_epochs(tmp_path, monkeypatch):
+    """``save_epochs`` writes ``epoch<N>.pt`` (N from 0) as best.pt is written: the EMA weights, deployable, with that
+    epoch's metrics row, and no trainer state."""
+    import sys
+
+    from eomt.engine.train import train
+
+    mod = sys.modules["eomt.engine.train"]
+    scores = iter([0.3, 0.6, 0.4])
+    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": next(scores)})
+    kw = _quick(tmp_path, name="s", optim={"warmup_steps": (1, 1), "mask_anneal": False})
+    kw.update(val_images=kw["train_images"], val_json=kw["train_json"])
+    res = train(epochs=3, save_epochs=[0, 2], **kw)
+    weights = tmp_path / "runs" / "s" / "weights"
+    assert sorted(p.name for p in weights.glob("epoch*.pt")) == ["epoch0.pt", "epoch2.pt"]
+    for n, score in ((0, 0.3), (2, 0.4)):
+        ck = torch.load(weights / f"epoch{n}.pt", weights_only=True)
+        assert ck["epoch"] == n and ck["metrics"]["val/segm/mAP"] == score and "optimizer" not in ck and "ema" not in ck
+    assert torch.load(res["best"], weights_only=True)["epoch"] == 1           # best.pt is unaffected
+    assert yaml.safe_load((tmp_path / "runs" / "s" / "args.yaml").read_text())["save_epochs"] == [0, 2]
+    back = load_model(weights / "epoch2.pt", device="cpu")
+    assert back.nc == 1
+
+
+def test_save_epochs_values():
+    from eomt.engine.train import _save_epoch_set
+
+    assert _save_epoch_set(None, 5) == set()
+    assert _save_epoch_set(2, 5) == {1, 3} and _save_epoch_set(1, 3) == {0, 1, 2} and _save_epoch_set(5, 5) == {4}
+    assert _save_epoch_set([4, 0], 5) == {0, 4}
+    with pytest.raises(ValueError, match="outside"):
+        _save_epoch_set([5], 5)
+    with pytest.raises(ValueError, match="k >= 1"):
+        _save_epoch_set(0, 5)
+    for bad in (True, "3", [1.5], {"a": 1}):
+        with pytest.raises(TypeError):
+            _save_epoch_set(bad, 5)
+
+
+def test_validation_runs_every_epoch_by_default():
+    from eomt.engine.train import ValConfig
+
+    assert ValConfig().interval == 1
+
+
+def _run_yaml(tmp_path, **sections):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    img_dir, jf = _mini_coco(tmp_path)
+    cfg = {"train_images": str(img_dir), "train_json": str(jf), "val_images": str(img_dir), "val_json": str(jf),
+           "train": {"epochs": 4, "project": str(tmp_path / "runs")}, **sections}
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return path
+
+
+def test_check_train_checks_a_run_without_training_it(tmp_path):
+    from eomt import check_train
+
+    path = _run_yaml(tmp_path, optim={"lr0": 5e-5}, val={"interval": 2})
+    out = check_train(path, model="s", save_epochs=2)
+    assert out["size"] == "s" and out["epochs"] == 4 and out["save_epochs"] == [1, 3]
+    assert out["optim"]["lr0"] == 5e-5 and out["val"]["interval"] == 2 and out["init_weights"] is None
+    assert not (tmp_path / "runs").exists()                                  # nothing written
+    with pytest.raises(ValueError, match="unknown keys"):
+        check_train(_run_yaml(tmp_path / "a", optim={"lr00": 1}), model="s")
+    with pytest.raises(ValueError, match="cannot set"):
+        check_train(_run_yaml(tmp_path / "b", train={"size": "l"}), model="s")
+    with pytest.raises(TypeError, match="no keyword"):
+        check_train(path, model="s", epochz=3)
+    with pytest.raises(FileNotFoundError, match="checkpoint"):
+        check_train(path, model="s", init_weights=str(tmp_path / "missing" / "best.pt"))
+    with pytest.raises(FileNotFoundError):
+        check_train(path, model=str(tmp_path / "missing.pt"))
+    with pytest.raises(ValueError, match="init_weights"):                    # a multi-view post-training needs a start
+        check_train(path, model="s", multiview={"xview": True})
+    with pytest.raises(ValueError, match="outside"):
+        check_train(path, model="s", save_epochs=[4])
+
+
+def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
+    from eomt import check_train
+
+    (tmp_path / "a").mkdir()
+    ck = tmp_path / "a" / "start.pt"
+    save_checkpoint(wrap_checkpoint(build_model("s", nc=1, imgsz=112).state_dict(), size="s", nc=1, imgsz=112,
+                                    names={0: "object"}), ck)
+    path = _run_yaml(tmp_path / "b", train={"epochs": 2, "init_weights": str(ck)})
+    assert check_train(path)["init_weights"] == str(ck)
