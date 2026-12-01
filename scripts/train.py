@@ -17,6 +17,10 @@ Warm start (weights only, a new run) or resume (continue a run from its last.pt,
         --set optim.lr0=2e-5 --set 'optim.warmup_steps=[100,200]' --set optim.ema_decay=0.999 --set optim.mask_anneal=false
     python scripts/train.py --data run.yaml --resume runs/train/eomt-l
 
+Check a run without training it (the config, its keys and values, the files it reads; no GPU, nothing loaded):
+
+    python scripts/train.py --data run.yaml --weights runs/train/eomt-l/weights/best.pt --check
+
 A multi-view post-training (sets of photos of one subject) is a warm start with a ``multiview`` section in the YAML.
 """
 
@@ -26,7 +30,7 @@ import argparse
 
 import yaml
 
-from eomt import EoMT
+from eomt import EoMT, check_train
 
 _SECTIONS = ("model", "optim", "aux", "aug", "val", "multiview", "inference", "attributes")
 
@@ -50,7 +54,7 @@ def parse_sets(items: list[str]) -> dict:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", default="coco", help="Run config YAML, or 'coco' (downloaded if missing).")
+    p.add_argument("--data", default="coco", help="Run config YAML, or 'coco' (downloaded if missing into $EOMT_DATASETS/coco, else ./datasets/coco).")
     p.add_argument("--size", default="l", choices=["s", "b", "l"], help="Model size of a new model.")
     p.add_argument("--task", default=None, choices=["instance", "detect"], help="Masks (default) or boxes only.")
     p.add_argument("--weights", default=None, help="Warm-start from a checkpoint or run (weights only, a new run).")
@@ -62,6 +66,8 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument(flag, type=kind, default=None, help=what)
     p.add_argument("--set", action="append", default=[], metavar="[SECTION.]KEY=VALUE",
                    help="Any setting, e.g. --set optim.lr0=5e-5 --set multiview.trainable=query_blocks (repeatable).")
+    p.add_argument("--check", action="store_true",
+                   help="Check the run (config, settings, the files it reads) and print its settings; do not train.")
     args = p.parse_args(argv)
     if args.weights and args.resume:
         raise SystemExit("pass --resume (continue a run) or --weights (warm-start a new run), not both")
@@ -69,6 +75,15 @@ def main(argv: list[str] | None = None) -> None:
     kw.update({k: v for k, v in {"family": args.task, "epochs": args.epochs, "batch": args.batch, "imgsz": args.imgsz,
                                  "workers": args.workers, "seed": None if args.resume else args.seed,
                                  "name": args.name}.items() if v is not None})
+    if args.check:
+        try:
+            settings = check_train(args.data, model=args.weights or args.resume or args.size, resume=bool(args.resume),
+                                   **kw)
+        except Exception as e:  # noqa: BLE001  (any problem of the run: say it, exit 1)
+            raise SystemExit(f"[check] {args.data}: {type(e).__name__}: {e}") from None
+        print(yaml.safe_dump(settings, sort_keys=False), end="")
+        print(f"[check] {args.data}: ok")
+        return
     model = EoMT(args.weights or args.resume or args.size, device=args.device)
     result = model.train(data=args.data, resume=bool(args.resume), **kw)
     print(f"[done] best {result['best_key']}={result['best_metric']:.4f}; weights in {result['weights_dir']}"

@@ -4,7 +4,7 @@
     python scripts/match.py runs/train/multiview photos/subject_42/      # one subject
     python scripts/match.py runs/train/multiview photos/ --each-subdir   # one subject per subfolder
 
-The links use the model's matching head when it has one (a ``multiview`` post-training with ``matching``), else the
+The links use the model's set matcher when it has one (a ``multiview`` post-training with ``matching``), else the
 per-query embedding (re-identification), at its calibrated threshold and gate; ``--sim-thres`` and ``--group-by``
 override them. Writes a grid of the photos colored by identity and a JSON summary per subject.
 """

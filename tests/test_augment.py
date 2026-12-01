@@ -247,6 +247,33 @@ def test_thin_line_stays_one_piece_with_area_masks_but_dotted_with_nearest():
     assert sum(n > 1 for n in nearest_pieces) >= 4, nearest_pieces  # measured: broken into 4-13 pieces at 10-30, 70, 80 degrees
 
 
+@pytest.mark.parametrize("mode", ["area", "nearest"])
+def test_uint8_masks_are_resized_bit_for_bit_as_float_masks(mode, tmp_path):
+    """The uint8 path (masks decoded column-major into one array, flips left for after the shrink, the area shrink summed
+    over each instance's box only) gives exactly the float path's masks: same draws, same values."""
+    img_dir, jf = _mini_coco(tmp_path)
+    ds = CocoInstanceSeg(img_dir, jf, 64)
+    anns = ds.coco.loadAnns(ds.coco.getAnnIds(imgIds=ds.ids[0], iscrowd=False))
+    assert torch.equal(ds._load_raw(0)[1], torch.stack([torch.from_numpy(ds.coco.annToMask(a)) for a in anns]))
+
+    g = torch.Generator().manual_seed(0)
+    img = torch.randint(0, 256, (3, 301, 457), dtype=torch.uint8, generator=g)
+    masks = torch.zeros(4, 301, 457, dtype=torch.uint8)
+    masks[0] = (torch.rand(301, 457, generator=g) < 0.3).to(torch.uint8) * 255  # values above 1 are clamped alike
+    masks[1, 17:40, 3:450] = 1
+    masks[2, 290:, 450:] = 1  # the corner; masks[3] stays empty
+    column_major = masks.transpose(1, 2).contiguous().transpose(1, 2)
+    cfg = AugConfig(flip_prob=0.5, vflip_prob=0.5, rot90_prob=0.2, min_scale=0.3, max_scale=6.0, mask_resize=mode)
+    for seed in range(30):  # r = 96 / 457 x U(0.3, 6): shrinks and some enlargements
+        tf = TrainAugment(96, cfg)
+        outs = []
+        for m in (masks.float(), masks, column_major):
+            torch.manual_seed(seed)
+            outs.append(tf(tv_tensors.Image(img), tv_tensors.Mask(m)))
+        for out in outs[1:]:
+            assert torch.equal(out[0], outs[0][0]) and torch.equal(out[1], outs[0][1]), seed
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Instance-aware crop
 # ---------------------------------------------------------------------------------------------------------------------

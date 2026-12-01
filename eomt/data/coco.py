@@ -12,7 +12,9 @@ to convert predictions back to original ids for ``COCOeval``.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import math
 import warnings
 from collections import Counter
@@ -24,7 +26,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from ..config import AuxHeadSpec
-from ..preprocess import preprocess_numpy
+from ..preprocess import open_image, preprocess_numpy
 from .transforms import AugConfig, TrainAugment, build_val_transform
 
 
@@ -74,12 +76,17 @@ def _find_dataset_root(json_file: Path) -> Path:
 
 
 def _split_name(json_file: Path) -> str:
-    """Infer the split name from a COCO json filename (``train`` / ``val`` / stem)."""
+    """Infer the split name from a COCO json filename (``train`` / ``val`` / stem), by its words: ``instances_val2017``
+    is ``val``, ``val_retrain`` too (not ``train``)."""
+    import re
+
     stem = json_file.stem.lower()
-    if "train" in stem:
-        return "train"
-    if "val" in stem:
-        return "val"
+    for word in re.split(r"[^a-z]+", stem):
+        if word in ("train", "val"):
+            return word
+    for split in ("train", "val"):  # no such word: a name that contains one (``mytrainset``)
+        if split in stem:
+            return split
     return stem
 
 
@@ -128,6 +135,28 @@ def _load_attr_values(root: Path, json_file: Path):
     return {int(k): v for k, v in raw.items()}
 
 
+def _sanitize_annotations(coco, json_file, *, masks: bool) -> None:
+    """Make a COCO index safe to load from, once, instead of failing in a data worker mid-epoch: a missing ``iscrowd``
+    is 0 (as COCOeval reads it), polygons of fewer than 3 points are dropped and, for a dataset of masks, so is an
+    annotation left with no polygon (counted in one warning)."""
+    dropped = 0
+    kept = []
+    for ann in coco.dataset.get("annotations", []):
+        ann.setdefault("iscrowd", 0)
+        seg = ann.get("segmentation")
+        if isinstance(seg, list):
+            ann["segmentation"] = seg = [p for p in seg if isinstance(p, list) and len(p) >= 6 and len(p) % 2 == 0]
+            if masks and not seg:
+                dropped += 1
+                continue
+        kept.append(ann)
+    if dropped:
+        warnings.warn(f"{json_file}: {dropped} annotation(s) without a valid polygon (fewer than 3 points) left out")
+        coco.dataset["annotations"] = kept
+        with contextlib.redirect_stdout(io.StringIO()):
+            coco.createIndex()
+
+
 def _merge_attribute_sidecar(coco, json_file) -> None:
     """Merge an optional on-disk attribute sidecar into the in-memory COCO handle.
 
@@ -160,7 +189,7 @@ def _merge_attribute_sidecar(coco, json_file) -> None:
             if head in regression:  # a number, validated by _attr_label
                 merged[head] = v
                 continue
-            rid = name2id[head].get(v, v)  # value may be a label or a raw id
+            rid = name2id[head].get(v, name2id[head].get(str(v), v))  # a label (also a bare number's) or a raw id
             if isinstance(rid, int) and rid in valid_ids[head]:
                 merged[head] = rid
         if merged:
@@ -365,6 +394,30 @@ def _build_attribute_maps(coco, only: list[str] | dict | None = None, *, cat2con
     return specs, id_maps
 
 
+def _nonempty_rles(coco, anns: list) -> tuple[list, list]:
+    """The annotations whose mask has a pixel, and their RLEs (the pixel count is read from the RLE: nothing decoded)."""
+    from pycocotools import mask as mask_utils
+
+    rles = [coco.annToRLE(a) for a in anns]
+    area = mask_utils.area(rles) if rles else []
+    keep = [i for i, a in enumerate(area) if a > 0]
+    return [anns[i] for i in keep], [rles[i] for i in keep]
+
+
+def _decode_into(rles: list, hw: tuple[int, int], extra: int = 0) -> torch.Tensor:
+    """``(len(rles) + extra, *hw)`` uint8: the RLEs decoded into one buffer (no per-mask copies to stack), the ``extra``
+    planes zero. Each plane keeps the column-major order pycocotools decodes to (the tensor is a transposed view, as
+    ``annToMask``'s arrays are): a transposing copy of every full-resolution mask would cost more than the rest of the
+    augmentation (:class:`~eomt.data.transforms.TrainAugment` reads any layout and gives the same values)."""
+    from pycocotools import mask as mask_utils
+
+    h, w = hw
+    buf = np.zeros((len(rles) + extra, w, h), np.uint8) if extra else np.empty((len(rles), w, h), np.uint8)
+    for k, rle in enumerate(rles):
+        buf[k] = mask_utils.decode(rle).T  # (w, h) C-ordered: a plain copy
+    return torch.from_numpy(buf).transpose(1, 2)
+
+
 class _InstanceWeights:
     """Per-instance sampling weights for the instance-aware crop: ``freq(key) ** -power``.
 
@@ -450,6 +503,7 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
         # (``flip_prob`` / ``min_scale`` / ``max_scale``) override ``aug`` when given.
         self.aug = AugConfig.resolve(aug, flip_prob=flip_prob, min_scale=min_scale, max_scale=max_scale)
         self.coco = COCO(str(json_file))
+        _sanitize_annotations(self.coco, json_file, masks=True)
         _merge_attribute_sidecar(self.coco, json_file)
         self.cat2contig, self.contig2cat, self.names, self.num_classes = (
             _build_category_maps(self.coco)
@@ -502,17 +556,14 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
 
         img_id = self.ids[idx]
         info = self.coco.loadImgs(img_id)[0]
-        img = Image.open(self.img_dir / info["file_name"]).convert("RGB")
+        img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
 
-        anns = self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id, iscrowd=False))
-        masks, classes, keys = [], [], []
+        anns, rles = _nonempty_rles(self.coco, self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id, iscrowd=False)))
+        masks = _decode_into(rles, rles[0]["size"]) if rles else None  # (N, H, W) uint8 at original resolution
+        classes, keys = [], []
         attrs: dict[str, list] = {s.name: [] for s in self.aux_specs}
         rarity_spec = self._rarity[0] if self._rarity is not None else None
         for ann in anns:
-            m = self.coco.annToMask(ann)  # (H, W) uint8 at original resolution
-            if m.sum() == 0:
-                continue
-            masks.append(torch.from_numpy(m))
             cls = self.cat2contig[ann["category_id"]]
             classes.append(cls)
             if self._rarity is not None:
@@ -524,18 +575,18 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
         image_tv = tv_tensors.Image(
             torch.from_numpy(np.array(img)).permute(2, 0, 1)  # (3, H, W) uint8
         )
-        if masks:
-            masks_tv = tv_tensors.Mask(torch.stack(masks))  # (N, H, W) uint8
+        if anns:
+            masks_tv = tv_tensors.Mask(masks)  # (N, H, W) uint8
             class_t = torch.tensor(classes, dtype=torch.long)
             attr_t = {s.name: _attr_tensor(s, attrs[s.name]) for s in self.aux_specs}
         elif self.keep_empty:  # a negative image: genuinely zero targets
             masks_tv = tv_tensors.Mask(torch.zeros((0, *image_tv.shape[1:]), dtype=torch.uint8))
             class_t = torch.zeros((0,), dtype=torch.long)
             attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
-        else:  # should not happen (filtered), but stay safe
-            masks_tv = tv_tensors.Mask(torch.zeros((1, *image_tv.shape[1:]), dtype=torch.uint8))
-            class_t = torch.zeros((1,), dtype=torch.long)
-            attr_t = {s.name: _attr_ignored(s, 1) for s in self.aux_specs}
+        else:  # should not happen (filtered), but stay safe: no target, never an invented one
+            masks_tv = tv_tensors.Mask(torch.zeros((0, *image_tv.shape[1:]), dtype=torch.uint8))
+            class_t = torch.zeros((0,), dtype=torch.long)
+            attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
         return image_tv, masks_tv, class_t, attr_t, keys
 
     def _sample_other(self) -> dict:
@@ -555,6 +606,8 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
                     image_tv, masks_tv, class_t, attr_t, sampler=self._sample_other if multi else None
                 )
                 attr_t = _follow_aug(self.aux_specs, attr_t, self.transform.last_info)  # instances pasted in
+                keep = masks_t.flatten(1).sum(1) >= c.min_mask_mass  # a pasted instance cropped away is no target
+                masks_t, class_t, attr_t = masks_t[keep], class_t[keep], {k: v[keep] for k, v in attr_t.items()}
             else:
                 image_t, masks_t = self.transform(image_tv, masks_tv)
             return image_t, masks_t.float(), class_t, attr_t
@@ -583,6 +636,9 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
                 keep = masks_t.flatten(1).sum(1) > 0
             class_t, attr_t = class_o, attr_o
         else:  # a user-supplied ``(image, masks) -> (image, masks)`` transform
+            from torchvision import tv_tensors
+
+            masks_tv = tv_tensors.Mask(masks_tv.contiguous())  # any code may view it: the usual row-major masks
             for _ in range(3):
                 image_t, masks_t = self.transform(image_tv, masks_tv)
                 keep = masks_t.flatten(1).sum(1) > 0
@@ -594,10 +650,10 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
 
         masks_t, class_t = masks_t[keep], class_t[keep]
         attr_t = {k: v[keep] for k, v in attr_t.items()}
-        if masks_t.shape[0] == 0:  # pathological (e.g. sub-pixel masks) -> empty
-            masks_t = torch.zeros((1, self.imgsz, self.imgsz))
-            class_t = torch.zeros((1,), dtype=torch.long)
-            attr_t = {s.name: _attr_ignored(s, 1) for s in self.aux_specs}
+        if masks_t.shape[0] == 0:  # every instance too small to survive: no target (not an invented class-0 one)
+            masks_t = torch.zeros((0, *image_t.shape[-2:]))
+            class_t = torch.zeros((0,), dtype=torch.long)
+            attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
 
         return image_t, masks_t.float(), class_t, attr_t
 
@@ -632,6 +688,7 @@ class CocoDetection(_InstanceWeights, Dataset):
         self.imgsz = imgsz
         self.aug = AugConfig.resolve(aug, flip_prob=flip_prob, min_scale=min_scale, max_scale=max_scale)
         self.coco = COCO(str(json_file))
+        _sanitize_annotations(self.coco, json_file, masks=False)
         _merge_attribute_sidecar(self.coco, json_file)
         self.cat2contig, self.contig2cat, self.names, self.num_classes = (
             _build_category_maps(self.coco)
@@ -671,7 +728,7 @@ class CocoDetection(_InstanceWeights, Dataset):
 
         img_id = self.ids[idx]
         info = self.coco.loadImgs(img_id)[0]
-        img = Image.open(self.img_dir / info["file_name"]).convert("RGB")
+        img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
 
         anns = self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id, iscrowd=False))
         boxes, classes, keys = [], [], []
@@ -702,14 +759,14 @@ class CocoDetection(_InstanceWeights, Dataset):
             )
             class_t = torch.tensor(classes, dtype=torch.long)
             attr_t = {s.name: _attr_tensor(s, attrs[s.name]) for s in self.aux_specs}
-        else:  # should not happen (filtered), but stay safe
+        else:  # should not happen (filtered), but stay safe: no target, never an invented one
             boxes_tv = tv_tensors.BoundingBoxes(
-                torch.zeros((1, 4), dtype=torch.float32),
+                torch.zeros((0, 4), dtype=torch.float32),
                 format=tv_tensors.BoundingBoxFormat.XYXY,
                 canvas_size=(H, W),
             )
-            class_t = torch.zeros((1,), dtype=torch.long)
-            attr_t = {s.name: _attr_ignored(s, 1) for s in self.aux_specs}
+            class_t = torch.zeros((0,), dtype=torch.long)
+            attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
 
         # Apply augmentation; if a crop removes every box, retry, then fall back to a
         # plain resize that preserves them (mirrors CocoInstanceSeg).
@@ -734,10 +791,10 @@ class CocoDetection(_InstanceWeights, Dataset):
 
         boxes_t, class_t = boxes_t[keep], class_t[keep]
         attr_t = {k: v[keep] for k, v in attr_t.items()}
-        if boxes_t.shape[0] == 0:  # pathological -> single empty placeholder
-            boxes_t = torch.tensor([[0.0, 0.0, float(self.imgsz), float(self.imgsz)]])
-            class_t = torch.zeros((1,), dtype=torch.long)
-            attr_t = {s.name: _attr_ignored(s, 1) for s in self.aux_specs}
+        if boxes_t.shape[0] == 0:  # every box too thin to survive: no target (not an invented full-image one)
+            boxes_t = torch.zeros((0, 4))
+            class_t = torch.zeros((0,), dtype=torch.long)
+            attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
 
         return image_t, self._norm_cxcywh(boxes_t), class_t, attr_t
 
@@ -773,6 +830,7 @@ class CocoValImages(Dataset):
         self.mean = mean
         self.std = std
         self.coco = COCO(str(json_file))
+        _sanitize_annotations(self.coco, json_file, masks=False)
         _merge_attribute_sidecar(self.coco, json_file)
         self.cat2contig, self.contig2cat, self.names, self.num_classes = (
             _build_category_maps(self.coco)
@@ -794,7 +852,7 @@ class CocoValImages(Dataset):
     def __getitem__(self, idx: int):
         img_id = self.ids[idx]
         info = self.coco.loadImgs(img_id)[0]
-        img = Image.open(self.img_dir / info["file_name"]).convert("RGB")
+        img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         orig_w, orig_h = img.size
         if self.raw:
             return np.array(img), int(img_id), orig_w, orig_h, None

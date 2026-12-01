@@ -97,16 +97,28 @@ def sigmoid_cross_entropy_loss(inputs: Tensor, labels: Tensor, num_masks) -> Ten
 
 
 def solve_assignments(costs: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
-    """Hungarian assignment of each cost matrix, with ONE device-to-host copy for all of them (one per image would wait
-    for the GPU once per image)."""
+    """Hungarian assignment of each cost matrix, on the costs' device, with ONE device-to-host copy for all of them (one
+    per image would wait for the GPU once per image) and one non-blocking copy of all the indices back: indices on the
+    CPU would make every CUDA tensor they index wait for the GPU."""
     costs = [torch.nan_to_num(c.float().clamp(-1e10, 1e10), 0) for c in costs]
     flat = torch.cat([c.flatten() for c in costs]).cpu().numpy() if costs else np.zeros(0)
-    out, at = [], 0
+    pairs, at = [], 0
     for c in costs:
         n = c.numel()
-        i, j = linear_sum_assignment(flat[at:at + n].reshape(c.shape))
+        pairs.append(linear_sum_assignment(flat[at:at + n].reshape(c.shape)))
         at += n
-        out.append((torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)))
+    dev = costs[0].device if costs else torch.device("cpu")
+    if dev.type != "cuda":
+        return [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in pairs]
+    sizes = [len(i) for i, _ in pairs]
+    host = torch.empty(2 * sum(sizes), dtype=torch.int64, pin_memory=True)
+    if sizes and sum(sizes):
+        host.copy_(torch.from_numpy(np.concatenate([np.concatenate([i, j]) for i, j in pairs]).astype(np.int64)))
+    on_dev = host.to(dev, non_blocking=True)
+    out, at = [], 0
+    for n in sizes:
+        out.append((on_dev[at:at + n], on_dev[at + n:at + 2 * n]))
+        at += 2 * n
     return out
 
 
@@ -135,14 +147,17 @@ class HungarianMatcher(nn.Module):
     ) -> list[tuple[Tensor, Tensor]]:
         grid = masks_queries_logits.shape[-2:]
         costs = []
-        for i in range(masks_queries_logits.shape[0]):
-            pred_probs = class_queries_logits[i].float().softmax(-1)
-            cost_class = -pred_probs[:, class_labels[i]]
-            pred_mask = masks_queries_logits[i].flatten(1).float()  # [Q, cells]
-            target_mask = grid_targets(mask_labels[i], grid).flatten(1).to(pred_mask)  # [G, cells]
-            cost_mask = pair_wise_sigmoid_cross_entropy_loss(pred_mask, target_mask)
-            cost_dice = pair_wise_dice_loss(pred_mask, target_mask)
-            costs.append(self.cost_mask * cost_mask + self.cost_class * cost_class + self.cost_dice * cost_dice)
+        # fp32 costs: under the training autocast the matmuls of the pairwise losses would otherwise run in bf16 and
+        # flip near-tied assignments (as Mask2Former's matcher, autocast is off here)
+        with torch.autocast(masks_queries_logits.device.type, enabled=False):
+            for i in range(masks_queries_logits.shape[0]):
+                pred_probs = class_queries_logits[i].float().softmax(-1)
+                cost_class = -pred_probs[:, class_labels[i]]
+                pred_mask = masks_queries_logits[i].flatten(1).float()  # [Q, cells]
+                target_mask = grid_targets(mask_labels[i], grid).flatten(1).to(pred_mask)  # [G, cells]
+                cost_mask = pair_wise_sigmoid_cross_entropy_loss(pred_mask, target_mask)
+                cost_dice = pair_wise_dice_loss(pred_mask, target_mask)
+                costs.append(self.cost_mask * cost_mask + self.cost_class * cost_class + self.cost_dice * cost_dice)
         return solve_assignments(costs)
 
 
@@ -210,7 +225,7 @@ class EoMTLoss(nn.Module):
         if ignore_masks is not None:
             grid = masks_queries_logits.shape[-2:]
             for i, ign in enumerate(ignore_masks):
-                if ign is None or not bool((ign > 0).any()):
+                if ign is None:  # an all-zero map would leave every weight as it is: no need to check (and wait)
                     continue
                 cells = grid_targets(ign[None].to(masks_queries_logits.device), grid)[0]  # share of each cell ignored
                 prob = masks_queries_logits[i].float().sigmoid()
@@ -289,7 +304,7 @@ class EoMTLoss(nn.Module):
             )
         return losses, indices
 
-    def get_num_masks(self, class_labels, device) -> Tensor:
-        num_masks = sum(len(classes) for classes in class_labels)
-        num_masks = torch.as_tensor(num_masks, dtype=torch.float, device=device)
-        return torch.clamp(num_masks, min=1)
+    def get_num_masks(self, class_labels, device) -> float:
+        """The instances of this batch (at least 1), a Python number: dividing by it is exact (float32 holds every
+        count), and making a CUDA scalar of it would wait for the GPU."""
+        return float(max(1, sum(len(classes) for classes in class_labels)))

@@ -13,7 +13,7 @@ dataclass or a plain mapping of its fields (the run config YAML's sections, :mod
 * ``aug`` (:class:`~eomt.data.transforms.AugConfig`): the augmentation;
 * ``val`` (:class:`ValConfig`): validation and the metric ``best.pt`` is chosen on;
 * ``multiview`` (:class:`MultiviewConfig`): the post-training on sets of photos of one subject — cross-view attention
-  and / or a matching head that links instances across photos;
+  and / or a set matcher that links instances across photos;
 * ``attributes`` and ``inference``: which attribute heads train and how; the predict defaults saved with the model.
 
 ``device="0,1"`` trains on several GPUs, one process each (DistributedDataParallel).
@@ -25,6 +25,7 @@ import contextlib
 import csv
 import dataclasses
 import hashlib
+import inspect
 import math
 import time
 from collections.abc import Mapping
@@ -51,7 +52,15 @@ from ..model import DEFAULT_FPN_SCALES, DEFAULT_XVIEW, build_model, load_dinov2_
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
-from ..serialization import load_raw, migrate_checkpoint, module_counts, resolve_checkpoint, save_checkpoint, wrap_checkpoint
+from ..serialization import (
+    is_hf_ref,
+    load_raw,
+    migrate_checkpoint,
+    module_counts,
+    resolve_checkpoint,
+    save_checkpoint,
+    wrap_checkpoint,
+)
 from .distributed import is_main, launch, rank, sum_over_processes, world_size
 from .validate import (
     _SEGM_KEYS,
@@ -113,6 +122,13 @@ class ModelConfig:
         return {"layers": self.aux_head_layers, "hidden": self.aux_head_hidden, "dropout": self.aux_head_dropout}
 
 
+#: ``optim.freeze_blocks`` by default, per model size: on a ViT-L, its first 8 blocks (a third). Measured on 6-8k-photo
+#: subsets of a parts dataset (from DINOv2) and a damages one (from a parts model): mAP +0.009 and +0.0035
+#: (class-agnostic), both above the seed-to-seed spread; steps 9-18 % faster and 2.8 GiB less. 12 blocks lost 0.007
+#: on parts. Not measured on the 12-layer S / B, which keep every block training.
+DEFAULT_FREEZE_BLOCKS = {"l": 8}
+
+
 @dataclass
 class OptimConfig:
     """AdamW at ``lr0`` for the heads; the DINOv2 encoder at ``lr0 * backbone_lr_mult`` with layer-wise decay ``llrd``
@@ -136,6 +152,12 @@ class OptimConfig:
     ema_decay: float = 0.9999
     ema_tau: float = 2000.0
     mask_anneal: bool = True
+    #: Freeze the patch embedding and the first ``freeze_blocks`` ViT blocks (0: none). With ``llrd`` they learn little
+    #: anyway (block 0 at ``llrd ** 23`` of the head's LR: 0.6 % at 0.8); frozen, they need no backward, no optimizer
+    #: state and no stored activations. Only blocks below the query blocks; not with ``multiview`` (``trainable``).
+    #: ``None`` (the default): :data:`DEFAULT_FREEZE_BLOCKS` of the model's size, 0 for a multi-view post-training
+    #: (its trunk is frozen anyway), and what the resumed run used for a resume.
+    freeze_blocks: int | None = None
 
     def __post_init__(self) -> None:
         self.warmup_steps = tuple(int(x) for x in self.warmup_steps)
@@ -159,15 +181,15 @@ class AuxConfig:
 
 @dataclass
 class ValConfig:
-    """Validation every ``interval`` epochs, every epoch of the last ``final_epochs`` and after the last one, at
-    ``imgsz`` (default: the training size), keeping
+    """Validation every ``interval`` epochs (default: every epoch), every epoch of the last ``final_epochs`` and after
+    the last one, at ``imgsz`` (default: the training size), keeping
     every detection up to ``max_det`` per image scoring at least ``conf_thres`` (0: COCO mAP's convention).
     ``group_by`` (an image field, or several) adds the main metrics per value of that field. ``best_key`` is the
     ``metrics.csv`` validation column (without ``val/``) ``best.pt`` is chosen on, highest first (default: ``segm/mAP``,
     ``bbox/mAP`` for the detect family, ``sets/segm/mAP_set`` for a multi-view post-training, ``sets/match/f1`` for a
-    matching head alone)."""
+    set matcher alone)."""
 
-    interval: int = 2
+    interval: int = 1
     final_epochs: int = 0
     imgsz: int | None = None
     conf_thres: float = 0.0
@@ -293,6 +315,14 @@ def _llrd_scale(name: str, num_layers: int, llrd: float) -> float:
     if name.startswith("eomt.embeddings"):
         return llrd ** (num_layers - 1)
     return 1.0
+
+
+def _default_freeze_blocks(size: str, multiview: bool, resume_ckpt: dict | None) -> int:
+    """``optim.freeze_blocks`` left unset: a resume keeps its run's (its optimizer state holds exactly the parameters
+    that trained; a run from before the option froze none), a multi-view post-training 0, else the size's default."""
+    if resume_ckpt is not None:
+        return int(((resume_ckpt.get("run_config") or {}).get("optim") or {}).get("freeze_blocks") or 0)
+    return 0 if multiview else DEFAULT_FREEZE_BLOCKS.get(size, 0)
 
 
 def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: float, llrd: float = 1.0):
@@ -709,6 +739,84 @@ def _inference_numerics():
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def _save_epoch_set(save_epochs, epochs: int) -> set[int]:
+    """``train(save_epochs=...)`` as the epochs (numbered from 0) whose weights are kept: ``k`` -> every ``k``-th."""
+    if save_epochs is None:
+        return set()
+    if isinstance(save_epochs, int) and not isinstance(save_epochs, bool):
+        if save_epochs < 1:
+            raise ValueError(f"save_epochs={save_epochs}: every k-th epoch needs k >= 1")
+        return {e for e in range(epochs) if (e + 1) % save_epochs == 0}
+    if isinstance(save_epochs, (str, bytes, Mapping)) or not all(
+            isinstance(e, int) and not isinstance(e, bool) for e in save_epochs):
+        raise TypeError(f"save_epochs: a list of epochs (from 0) or k (every k-th epoch), got {save_epochs!r}")
+    out = set(save_epochs)
+    bad = sorted(e for e in out if not 0 <= e < epochs)
+    if bad:
+        raise ValueError(f"save_epochs: {bad} outside the run's epochs 0-{epochs - 1} (numbered from 0)")
+    return out
+
+
+def _settings(*, model, optim, aux, val, multiview, aug, imgsz, epochs, inference, resume, init_weights, save_epochs):
+    """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
+    is loaded (:func:`train` and :func:`check_train` alike)."""
+    mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
+    acfg, vcfg = _section(AuxConfig, aux, "aux"), _section(ValConfig, val, "val")
+    mv = None if multiview is None else _section(MultiviewConfig, multiview, "multiview")
+    aug_cfg = AugConfig.resolve(aug)
+    if imgsz % PATCH_SIZE or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
+        raise ValueError(f"imgsz={imgsz} and val.imgsz={vcfg.imgsz} must be divisible by {PATCH_SIZE} (DINOv2 grid)")
+    if inference and set(inference) - set(INFERENCE_DEFAULTS):
+        raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
+                         f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
+    if resume and init_weights:
+        raise ValueError("pass either resume (continue a run) or init_weights (warm-start a new run), not both")
+    if epochs < 1:
+        raise ValueError(f"epochs={epochs}: a run needs at least one")
+    return mcfg, ocfg, acfg, vcfg, mv, aug_cfg, _save_epoch_set(save_epochs, epochs)
+
+
+def check_train(**kw) -> dict:
+    """Check a :func:`train` run without training it, in seconds and without a GPU: its keywords, every settings
+    section as :func:`train` checks it (unknown keys, bad values, conflicts), and the files it reads (the data, the
+    checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded). Raises on the first
+    problem, else returns the run's settings as :func:`train` would record them (``args.yaml``) before the data:
+    ``size``, ``family``, ``imgsz``, ``epochs``, ``save_epochs``, the start checkpoint and each section."""
+    params = inspect.signature(train).parameters
+    unknown = sorted(set(kw) - set(params))
+    if unknown:
+        raise TypeError(f"train() has no keyword(s) {unknown}")
+    missing = sorted(k for k, p in params.items() if p.default is inspect.Parameter.empty and k not in kw)
+    if missing:
+        raise TypeError(f"train() needs {missing}")
+    a = {k: p.default for k, p in params.items() if p.default is not inspect.Parameter.empty} | kw
+    mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
+        model=a["model"], optim=a["optim"], aux=a["aux"], val=a["val"], multiview=a["multiview"], aug=a["aug"],
+        imgsz=a["imgsz"], epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
+        init_weights=a["init_weights"], save_epochs=a["save_epochs"])
+    if mv is not None and not (a["init_weights"] or a["resume"]):
+        raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
+    if mv is not None and a["train_transform"] is not None:
+        raise ValueError("multiview uses the built-in augmentation: train_transform is not supported")
+    for key, want_dir in (("train_images", True), ("train_json", False), ("val_images", True), ("val_json", False)):
+        p = a[key]
+        if p is not None and not (Path(p).is_dir() if want_dir else Path(p).is_file()):
+            raise FileNotFoundError(f"{key}: no {'folder' if want_dir else 'file'} {p}")
+    if mv is not None and mv.val_sets and not Path(mv.val_sets).is_file():
+        raise FileNotFoundError(f"multiview.val_sets: no file {mv.val_sets}")
+    start = None
+    for key, prefer in (("resume", "last"), ("init_weights", "best")):
+        if a[key] and not is_hf_ref(a[key]):
+            start = str(resolve_checkpoint(a[key], prefer=prefer))  # FileNotFoundError when it is not there
+        elif a[key]:
+            start = str(a[key])
+    return {"size": a["size"], "family": a["family"], "imgsz": a["imgsz"], "epochs": a["epochs"],
+            "save_epochs": sorted(keep_epochs) or None, "resume" if a["resume"] else "init_weights": start,
+            "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
+            "aug": aug_cfg.to_dict() if a["train_transform"] is None else "custom train_transform",
+            "val": _record(vcfg), "multiview": _record(mv) if mv is not None else None}
+
+
 def train(
     *,
     train_images: str,
@@ -732,6 +840,7 @@ def train(
     pretrained: bool = True,
     keep_empty: bool = False,
     stop_after_epochs: int | None = None,
+    save_epochs: int | list[int] | None = None,
     logger: str = "none",
     model: ModelConfig | dict | None = None,
     optim: OptimConfig | dict | None = None,
@@ -761,30 +870,26 @@ def train(
     The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``
     and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written before each validation, so a crash
     there costs only the validation) and ``best.pt`` (the EMA weights, mask-free, of the best validation on
-    ``val.best_key``; only once the masked-attention annealing is over, so it runs as predict runs it). Every checkpoint
+    ``val.best_key``; only once the masked-attention annealing is over, so it runs as predict runs it). ``save_epochs``
+    also keeps the EMA weights of chosen epochs, as ``best.pt`` is stored, in ``weights/epoch<N>.pt``: a list of epochs
+    (numbered from 0, as ``metrics.csv`` and the log number them) or ``k``, every ``k``-th epoch (``k - 1``,
+    ``2k - 1``, ...), so that models can be compared on a test the validation does not stand for. Every checkpoint
     records its epoch, metrics row and the resolved run, with the warm-start weights and the data files and their
-    SHA-256 (``run_config.provenance``).
+    SHA-256 (``run_config.provenance``). :func:`check_train` checks the same settings without training.
     """
     gpus = gpu_ids(device)
     if len(gpus) > 1 and not dist.is_initialized():  # one process per GPU, each running this function on its own
         return launch(train, gpus, {k: v for k, v in locals().items() if k != "gpus"})
-    mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
-    acfg, vcfg = _section(AuxConfig, aux, "aux"), _section(ValConfig, val, "val")
-    mv = None if multiview is None else _section(MultiviewConfig, multiview, "multiview")
-    aug_cfg = AugConfig.resolve(aug)
-    if imgsz % PATCH_SIZE or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
-        raise ValueError(f"imgsz={imgsz} and val.imgsz={vcfg.imgsz} must be divisible by {PATCH_SIZE} (DINOv2 grid)")
-    if inference and set(inference) - set(INFERENCE_DEFAULTS):
-        raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
-                         f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
-    if resume and init_weights:
-        raise ValueError("pass either resume (continue a run) or init_weights (warm-start a new run), not both")
+    mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
+        model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, epochs=epochs,
+        inference=inference, resume=resume, init_weights=init_weights, save_epochs=save_epochs)
     world, main = world_size(), is_main()
     if seed is not None:
         _seed_everything(seed + rank())  # DDP copies process 0's initial weights to the others
     elif world > 1:
         torch.seed()  # torch's default seed is the same in every process: draw distinct augmentations
     dev = resolve_device(device)
+    numerics = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark)
     if dev.type == "cuda":  # TF32 matmuls and the cuDNN autotuner: free speed, the input is a fixed square
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -811,8 +916,10 @@ def train(
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
     is_detect = family == "detect"
-    name = name or f"eomt-{size}"
-    run_dir = Path(project) / name
+    if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
+        run_dir = Path(resume_path).parent.parent  # a resume continues in the run's own folder
+    else:
+        run_dir = Path(project) / (name or f"eomt-{size}")
     weights_dir = run_dir / "weights"
     weights_dir.mkdir(parents=True, exist_ok=True)
 
@@ -862,10 +969,11 @@ def train(
     nc, names, aux_specs = train_ds.num_classes, train_ds.names, train_ds.aux_specs
     LOG.info(f"[data] {nc} classes" + ("; attribute heads: " + "; ".join(_head_banner(s, names, train_ds) for s in aux_specs)
                                     if aux_specs else ""))
-    sampler = DistributedSampler(train_ds, shuffle=True, seed=seed or 0, drop_last=True) if world > 1 else None
+    drop_last = len(train_ds) >= batch * world  # a dataset smaller than one batch trains on a partial one
+    sampler = DistributedSampler(train_ds, shuffle=True, seed=seed or 0, drop_last=drop_last) if world > 1 else None
     train_loader = DataLoader(
         train_ds, batch_size=batch, shuffle=sampler is None, sampler=sampler, num_workers=workers,
-        collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda", drop_last=True,
+        collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda", drop_last=drop_last,
         persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None,
         timeout=LOADER_TIMEOUT if workers > 0 else 0,
     )
@@ -883,6 +991,9 @@ def train(
         LOG.info(f"[data] val sets: {len(vs)} fixed sets of {vs.num_subjects} subjects{got}")
         if main:  # the sets, so that another run or model can be scored on the same ones (multiview.val_sets)
             vs.write_sets(run_dir / "val_sets.json")
+    unknown = sorted(set(acfg.per_head) - {s.name for s in aux_specs})
+    if unknown:
+        raise ValueError(f"aux.per_head: unknown attribute head(s) {unknown}; the heads are {[s.name for s in aux_specs]}")
     aux_class_weight = _class_weights(train_ds) if aux_specs and acfg.class_weights else None
 
     # --- the cross-view sublayers and the set matcher of a multi-view post-training
@@ -893,11 +1004,15 @@ def train(
         if mv.matching:  # a checkpoint's matcher as it is, else the default one
             matcher_cfg = {**DEFAULT_MATCHER, **(src.get("matcher") or {})}
 
+    if ocfg.freeze_blocks is None:
+        ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt)
+
     # --- the run, as args.yaml and every checkpoint's run_config record it
     run_cfg = {
         "size": size, "family": family, "imgsz": imgsz, "nc": nc,
         "train_images": train_images, "train_json": train_json, "val_images": val_images, "val_json": val_json,
-        "epochs": epochs, "stop_after_epochs": stop_after_epochs, "gpus": world, "batch": batch, "accum": accum_steps,
+        "epochs": epochs, "stop_after_epochs": stop_after_epochs, "save_epochs": sorted(keep_epochs) or None,
+        "gpus": world, "batch": batch, "accum": accum_steps,
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
         "keep_empty": keep_empty,
         "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
@@ -956,6 +1071,20 @@ def train(
         net.to(dev)
     if mv is not None and mv.lora:  # after the weights (a resumed run's come with its factors): they start at 0
         lora_cfg = add_lora(net, **mv.lora)
+
+    if ocfg.freeze_blocks:
+        below = net.config.num_hidden_layers - net.config.num_blocks
+        if mv is not None or not 0 < ocfg.freeze_blocks <= below:
+            raise ValueError(f"optim.freeze_blocks={ocfg.freeze_blocks}: 1 to {below} (the blocks below the queries), "
+                             "and not with multiview (its `trainable` groups choose what trains)")
+        frozen = ("eomt.embeddings.", *(f"eomt.layers.{i}." for i in range(ocfg.freeze_blocks)))
+        n_frozen = 0
+        for pname, p in net.named_parameters():
+            if pname.startswith(frozen):
+                p.requires_grad_(False)
+                n_frozen += p.numel()
+        LOG.info(f"[freeze] the patch embedding and ViT blocks 0-{ocfg.freeze_blocks - 1} frozen ({n_frozen / 1e6:.1f} M "
+                 "parameters)")
 
     def make_optimizer():
         if mv is not None:
@@ -1038,7 +1167,9 @@ def train(
         ema_model.load_state_dict(ema)
         LOG.info(f"[resume] restored EMA ({ema_model.updates} updates)")
 
-    iters_per_epoch = max(1, len(train_loader))
+    if len(train_loader) == 0:
+        raise ValueError(f"the train data gives no batch: {len(train_ds)} items for batch {batch} x {world} process(es)")
+    iters_per_epoch = len(train_loader)
     total_iters = epochs * iters_per_epoch
     total_opt_steps = max(1, math.ceil(total_iters / accum_steps))
     if main and "photos" in val_parts and mask_anneal:
@@ -1048,7 +1179,7 @@ def train(
               f"masked attention at the current annealing (query-block windows at epochs {windows}). best.pt runs "
               f"mask-free: it is chosen from epoch {free:.1f} on.")
     head_group = next((g for g in reversed(optimizer.param_groups) if not g.get("is_backbone")), optimizer.param_groups[-1])
-    tb = _Logger(logger, run_dir, name) if main else None
+    tb = _Logger(logger, run_dir, run_dir.name) if main else None
 
     # The links' calibration: the threshold of the linking embedding and the gate keys, from the last validation of
     # the sets (a post-trained checkpoint's until then).
@@ -1125,7 +1256,7 @@ def train(
             aux_labels = {k: [t.to(dev, non_blocking=True) for t in v] for k, v in aux_labels.items()}
             if extras is not None:
                 extras = {"ignore": [None if t is None else t.to(dev, non_blocking=True) for t in extras["ignore"]],
-                          "neg_weight": extras["neg_weight"].to(dev)}
+                          "neg_weight": extras["neg_weight"].to(dev, non_blocking=True)}
 
             # gradient accumulation: zero at the start of each window, step on its boundary (or the epoch's last batch);
             # on several GPUs the gradients are averaged over them on the boundary only
@@ -1247,6 +1378,11 @@ def train(
                 _save(weights_dir / "best.pt", state_dict=eval_model.state_dict(), trainer_state=False, row=row,
                       best=best_metric)
                 LOG.info(f"[epoch {epoch}] new best {best_key} {best_metric:.4f} -> best.pt")
+            if epoch in keep_epochs:
+                _save(weights_dir / f"epoch{epoch}.pt", state_dict=eval_model.state_dict(), trainer_state=False,
+                      row=row, best=best_metric)
+                LOG.info(f"[epoch {epoch}] weights -> epoch{epoch}.pt" + ("" if deployable else
+                         " (masked attention still annealing: predict runs it mask-free, unlike its training)"))
             csv_log.append(row)
             try:  # plots never stop a run
                 plot_metrics_csv(run_dir / "metrics.csv", run_dir / "metrics.png")
@@ -1261,6 +1397,8 @@ def train(
 
     if tb is not None:
         tb.close()
+    # the process's own numerics again (a predict() after train() in the same process runs without TF32)
+    torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark = numerics
     best = weights_dir / "best.pt"
     return {"best_metric": best_metric, "best_key": best_key, "last": str(weights_dir / "last.pt"),
             "best": str(best) if best.exists() else None, "weights_dir": str(weights_dir)}

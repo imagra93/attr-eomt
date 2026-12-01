@@ -142,11 +142,14 @@ def test_fixed_sets_keep_what_a_new_version_of_the_data_shares(tmp_path):
 def test_hard_anchors_change_the_anchor_only(tmp_path):
     img_dir, jf = _subject_coco(tmp_path)
     ds = CocoSubjectSets(img_dir, jf, imgsz=112, aug=AUG, sets={"max_views": 2, "p_hard": 1.0, "hard": {"small": 1.0}})
-    torch.manual_seed(0)
-    item = ds[3]
-    assert item["case"] == "real_small"
-    sizes = [float(v[1][v[2] == 0][0].sum()) for v in item["views"]]
-    assert sizes[0] < 0.5 * sizes[1]  # the anchor shrunk (0.35-0.6x the photo), its companion as usual
+    ratios = []
+    for seed in range(20):  # one draw is noise (the companion's crop may cut its instance): the typical draw
+        torch.manual_seed(seed)
+        item = ds[3]
+        assert item["case"] == "real_small"
+        sizes = [float(v[1][v[2] == 0][0].sum()) for v in item["views"]]
+        ratios.append(sizes[0] / sizes[1])
+    assert np.median(ratios) < 0.5  # the anchor shrunk (0.35-0.6x the photo), its companion as usual
 
 
 def test_subjects_from_file_names(tmp_path):

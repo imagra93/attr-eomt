@@ -81,12 +81,34 @@ _SEGM_KEYS = [
 ]
 
 
-def _encode_mask(mask: np.ndarray):
+#: Mask pixels run-length encoded at once by :func:`encode_masks` (bounds its temporaries: two bytes per pixel).
+_RLE_BUDGET = 1 << 28
+
+
+def encode_masks(masks: torch.Tensor) -> list[dict]:
+    """COCO RLEs (``counts`` as text) of boolean masks ``(N, H, W)`` on any device, byte for byte pycocotools'
+    ``encode``: the runs are found in column-major order where the masks are, and only where they end is copied to
+    the host (a hundred 12 MP masks are 1.2 GB, their run ends a few MB)."""
     from pycocotools import mask as mask_utils
 
-    rle = mask_utils.encode(np.asfortranarray(mask.astype(np.uint8)))
-    rle["counts"] = rle["counts"].decode("ascii")
-    return rle
+    n, h, w = masks.shape
+    size = h * w
+    rles = []
+    step = max(1, _RLE_BUDGET // max(size, 1))
+    for start in range(0, n, step):
+        flat = masks[start : start + step].bool().transpose(1, 2).reshape(-1, size)  # Fortran order
+        first = flat[:, 0].tolist()
+        # k: pixel k + 1 starts a run (int32: a chunk is under 2**31 pixels)
+        ends = (flat[:, 1:] != flat[:, :-1]).flatten().nonzero().flatten().int().cpu().numpy()
+        rows, cols = np.divmod(ends, size - 1) if len(ends) else (ends, ends)
+        bounds = np.searchsorted(rows, np.arange(len(first) + 1))
+        for i, one in enumerate(first):
+            runs = np.diff(np.concatenate(([0], cols[bounds[i] : bounds[i + 1]] + 1, [size])))
+            rles.append({"size": [h, w], "counts": np.concatenate(([0], runs)) if one else runs})  # runs start at 0s
+    out = mask_utils.frPyObjects(rles, h, w) if rles else []
+    for rle in out:
+        rle["counts"] = rle["counts"].decode("ascii")
+    return out
 
 
 
@@ -147,6 +169,18 @@ def _field_value(coco, image_id, field: str) -> str | None:
 def group_values(coco, image_ids, group_by) -> dict[str, list[str]]:
     """``{field: [value, ...]}``: the values each ``group_by`` field takes over ``image_ids``, sorted."""
     return {f: sorted({v for i in image_ids if (v := _field_value(coco, i, f)) is not None}) for f in _fields(group_by)}
+
+
+def _check_class_vocab(model, val_ds) -> None:
+    """Raise unless the val dataset names the model's primary classes in the same order: its contiguous ids are what the
+    predictions are written to COCO as (``contig2cat``), so another order scores every class as another one."""
+    mine = getattr(model, "names", None)
+    if mine is None:
+        return
+    as_dict = lambda n: {int(k): str(v) for k, v in (n.items() if isinstance(n, dict) else enumerate(n))}  # noqa: E731
+    if as_dict(mine) != as_dict(val_ds.names):
+        raise ValueError(f"the val categories {as_dict(val_ds.names)} differ from the model's {as_dict(mine)}: export the "
+                         "val JSON with the train JSON's categories")
 
 
 def _check_attr_vocab(model, val_ds) -> list:
@@ -233,19 +267,19 @@ def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool) -> dict:
         ev.evaluate()
         ev.accumulate()
         ev.summarize()
-    return {f"{iou_type}/{k}": float(v) for k, v in zip(_SEGM_KEYS, ev.stats)}
+    return {f"{iou_type}/{k}": float(v) if v >= 0 else float("nan") for k, v in zip(_SEGM_KEYS, ev.stats)}  # -1: no GT
 
 
 def _records(img_id, res: dict, contig2cat, *, segm: bool = True, bbox: bool = True) -> tuple[list, list, list]:
-    """COCO result records of one image's detections ``(segm, bbox, rles)``, with one copy to the host per image."""
+    """COCO result records of one image's detections ``(segm, bbox, rles)``, the masks encoded where they are
+    (:func:`encode_masks`)."""
     classes, scores, boxes = res["classes"].tolist(), res["scores"].tolist(), res["boxes"].tolist()
-    masks = res["masks"].cpu().numpy() if segm else None
-    seg, box, rles = [], [], []
+    rles = encode_masks(res["masks"]) if segm else []
+    seg, box = [], []
     for i in range(res["num_detections"]):
         common = {"image_id": int(img_id), "category_id": int(contig2cat[int(classes[i])]), "score": float(scores[i])}
         if segm:
-            rles.append(_encode_mask(masks[i]))
-            seg.append({**common, "segmentation": rles[-1]})
+            seg.append({**common, "segmentation": rles[i]})
         if bbox:
             x1, y1, x2, y2 = (float(v) for v in boxes[i])
             box.append({**common, "bbox": [x1, y1, x2 - x1, y2 - y1]})
@@ -302,6 +336,7 @@ def evaluate(
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
+    _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
     cfg = TTAConfig.resolve(augment, tiles)
     if cfg is not None and not getattr(val_ds, "raw", False):  # the views are cut from the original image
@@ -410,6 +445,7 @@ def evaluate_detection(
         raise NotImplementedError("augment / tiles support the instance family only.")
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
+    _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
     loader = _loader(shard(val_ds), batch_size, num_workers, collate_val)
 
@@ -466,6 +502,7 @@ def sweep(
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
+    _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
     loader = _loader(val_ds, batch_size, num_workers, collate_val)
 
@@ -545,6 +582,7 @@ def aux_evaluate(
 
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
+    _check_class_vocab(model, val_seg_ds)  # the class gate compares the model's classes with the val labels
     loader = _loader(shard(val_seg_ds), batch_size, num_workers, collate_train)
     hits = {s.name: 0 for s in val_seg_ds.aux_specs}
     tot = {s.name: 0 for s in val_seg_ds.aux_specs}
@@ -640,7 +678,7 @@ def _in_ignore(masks: torch.Tensor, ignore: torch.Tensor | None) -> torch.Tensor
 
 
 #: The embeddings the links between the photos of a set are scored with (:func:`evaluate_sets`): ``match``, the one
-#: inference links with (the matching head's, else the per-query embedding) in the forward of the set; and ``reid``, the
+#: inference links with (the set matcher's probabilities, else the per-query embedding's cosine) in the forward of the set; and ``reid``, the
 #: per-query embedding of the photos predicted alone (the baseline: re-identification with no training for it).
 LINK_SOURCES = ("match", "reid")
 _MODES = ("alone", "set")
@@ -718,12 +756,19 @@ def _link_f1(pairs: list[tuple[float, bool]], n_true: int) -> dict[str, float]:
         return best
     sim = np.array([p[0] for p in pairs], dtype=np.float64)
     ok = np.array([p[1] for p in pairs], dtype=bool)
-    for t in np.linspace(-1.0, 1.0, 201):
-        sel = sim >= t
-        p, r, f = _prf(int((sel & ok).sum()), int(sel.sum()), n_true)
-        if f > best["f1"]:
-            best = {"f1": f, "precision": p, "recall": r, "thres": float(t)}
-    return best
+    order = np.argsort(-sim, kind="stable")
+    s, tp = sim[order], np.cumsum(ok[order])
+    last = np.r_[s[1:] != s[:-1], True]  # the last of each run of equal similarities: a threshold keeps all of them
+    kept = np.nonzero(last)[0]  # every distinct threshold, as the index of the last link it keeps
+    prec, rec = tp[kept] / (kept + 1), tp[kept] / n_true
+    f1 = np.divide(2 * prec * rec, prec + rec, out=np.zeros_like(prec), where=prec + rec > 0)
+    if f1.max() <= 0:
+        return best
+    i = int(np.flatnonzero(f1 == f1.max())[-1])  # ties: the lowest threshold (the most links)
+    k = kept[i]
+    # halfway to the next link down, so a new link at the kept one's similarity is not on the edge
+    thres = (s[k] + s[k + 1]) / 2 if k + 1 < len(s) else s[k]
+    return {"f1": float(f1[i]), "precision": float(prec[i]), "recall": float(rec[i]), "thres": float(thres)}
 
 
 def _f1_at(pairs, n_true: int, thres) -> float:
@@ -914,7 +959,7 @@ def evaluate_sets(
                         {n: t[keep] for n, t in views[k][3].items()})
             images.append({"id": image_id, "width": size, "height": size})
             img_group[image_id] = grp
-            for g, rle in enumerate(_encode_mask(m) for m in gt_of[k][1].cpu().numpy()):
+            for g, rle in enumerate(encode_masks(gt_of[k][1])):
                 anns.append({"image_id": image_id, "category_id": int(gt_of[k][2][g]) + 1, "segmentation": rle,
                              "area": float(mask_utils.area(rle)), "bbox": [float(x) for x in mask_utils.toBbox(rle)],
                              "linked": int(a_ids[g]) >= 0 and int(a_ids[g]) in others})
@@ -948,10 +993,11 @@ def evaluate_sets(
                 if k in gt_of:
                     image_id, a_masks, a_cls, a_attrs = gt_of[k]
                     classes, scores = r["classes"].tolist(), r["scores"].tolist()
-                    masks = r["masks"].cpu().numpy()
-                    for i in (~unsure).nonzero().flatten().tolist():  # detections in an ignore region do not count
+                    counted = (~unsure).nonzero().flatten()  # detections in an ignore region do not count
+                    rles = encode_masks(r["masks"][counted.to(r["masks"].device)])
+                    for i, rle in zip(counted.tolist(), rles):
                         dets[m].append({"image_id": image_id, "category_id": classes[i] + 1, "score": scores[i],
-                                        "segmentation": _encode_mask(masks[i])})
+                                        "segmentation": rle})
                     iou = _mask_iou(r["masks"], a_masks)
                     iou[np.array(classes)[:, None] != a_cls.numpy()[None]] = 0.0
                     aux_ids = {s.name: r["aux"][s.name]["ids"].tolist() for s in specs if not s.regression}

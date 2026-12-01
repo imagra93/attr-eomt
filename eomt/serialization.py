@@ -30,7 +30,7 @@ SCHEMA_VERSION = "2.0"
 #: Checkpoint metadata about where the weights come from, kept on a loaded model (``model.meta``) so that a re-save
 #: (:meth:`eomt.EoMT.save`) carries it over: the run that made them, the epoch and the metrics row it was saved at, and
 #: the key ``best.pt`` was chosen on.
-CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric")
+CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric", "dtype")
 
 
 def module_counts(keys) -> str:
@@ -158,12 +158,15 @@ def save_checkpoint(checkpoint: dict[str, Any], path: str | Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(checkpoint, tmp)
-    tmp.rename(path)
+    tmp.replace(path)  # replace, not rename: rename fails on Windows when the target exists
 
 
 def load_raw(path: str | Path, *, map_location: Any = "cpu") -> dict[str, Any]:
     """Load a checkpoint dict from disk, as plain data: tensors and Python containers only (``weights_only``), so a
-    checkpoint can never run code when it is loaded."""
+    checkpoint can never run code when it is loaded. Refused on torch < 2.6, whose ``weights_only`` a crafted file can
+    escape (CVE-2025-32434)."""
+    if torch.__version__ < "2.6":
+        raise RuntimeError(f"torch {torch.__version__} cannot load checkpoints safely (CVE-2025-32434): install torch>=2.6")
     return torch.load(path, map_location=map_location, weights_only=True)
 
 

@@ -1,0 +1,10 @@
+# COCO 2017 instance segmentation: the dataset of `data="coco"` (bundled with the package).
+# The paths below are relative to the dataset folder, which `data="coco"` sets to $EOMT_DATASETS/coco, else
+# ./datasets/coco (under the current directory), never next to this file. With `download: true`, COCO 2017 (~20 GB)
+# is fetched from cocodataset.org into it if missing.
+
+train_images: train2017
+train_json: annotations/instances_train2017.json
+val_images: val2017
+val_json: annotations/instances_val2017.json
+download: true

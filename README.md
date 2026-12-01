@@ -52,9 +52,10 @@ identities = model.match("photos/subject_42/")     # one identity per physical i
 ```bash
 pip install attr-eomt                  # from PyPI
 pip install -e ".[dev]"                # from source (editable; [dev] adds pytest)
+pip install "attr-eomt[track]"         # + OpenCV and supervision, for examples/track.py
 ```
 
-Python 3.10+, PyTorch 2.4+. Training and inference run in bf16 on GPUs that support it.
+Python 3.10+, PyTorch 2.6+. Training and inference run in bf16 on GPUs that support it.
 
 ---
 
@@ -186,24 +187,26 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
-| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs` |
+| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
 | `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
-| `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal` |
+| `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`) |
-| `val` | `ValConfig`: `interval`, `imgsz`, `group_by` (metrics per value of an image field), `best_key` |
+| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, below) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
 
 Arguments beat the file: a keyword of `EoMT.train()` replaces a `train` value, and a section given as a mapping is merged
 over the YAML's key by key (`model.train(data="run.yaml", optim={"lr0": 5e-5})`). An unknown key stops the run before it
-starts. The resolved run is written to `args.yaml` in the run folder and into every checkpoint.
+starts, and `check_train(data, model=...)` (`--check`) checks a run in seconds without training it: the config, the
+keywords and the files it reads. The resolved run is written to `args.yaml` in the run folder and into every checkpoint.
 
 ```bash
 python scripts/train.py --data run.yaml --size l --device 0,1                    # the run as its YAML says, two GPUs
 python scripts/train.py --data run.yaml --epochs 1 --set optim.lr0=5e-5          # any setting: --set SECTION.KEY=VALUE
 python scripts/train.py --data run.yaml --weights best.pt --set optim.mask_anneal=false   # warm start
 python scripts/train.py --data run.yaml --resume runs/train/my-run                # continue a run exactly
+python scripts/train.py --data run.yaml --weights best.pt --check                 # check the run, no training
 ```
 
 ---
@@ -339,6 +342,11 @@ resolved run, with the warm-start weights and the data files and their SHA-256.
 
 A **short fine-tune** wants its own recipe: a lower `optim.lr0`, a shorter `optim.warmup_steps`, a lower
 `optim.ema_decay`, and `optim.mask_anneal: false` for a model deployed mask-free.
+
+**Frozen blocks**: on a ViT-L, the patch embedding and the first 8 ViT blocks stay frozen by default
+(`optim.freeze_blocks`, `0` trains them all): +9-18 % steps/s and 2.8 GiB less, with the same or a slightly better mAP
+in our runs. 12 blocks lost 0.007 mAP on one dataset. S / B models train every block (not measured there). A resumed run
+keeps what it started with.
 
 **Several GPUs**: `device="0,1"` trains with one process per GPU; `batch` is per GPU and `nominal_batch` stays the global
 batch, so the optimizer steps are those of one GPU. Write the training call under `if __name__ == "__main__":` (the

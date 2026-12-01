@@ -2,8 +2,8 @@
 
 Predicts every photo (:func:`~eomt.engine.predict.predict_subject`'s groups: a cross-view model predicts them
 ``max_views`` at a time), links the detections of every two photos (:mod:`eomt.reid`), and renders a grid image plus a
-JSON summary. The embedding is the matching head's when the model has one (trained on ``instance_id`` links), else the
-per-query embedding the detector computes anyway (re-identification, nothing trained for it).
+JSON summary. The links are the set matcher's probabilities when the model has one (trained on ``instance_id`` links),
+else the cosine of the per-query embedding the detector computes anyway (re-identification, nothing trained for it).
 
 One call handles the photos of one subject. Several subjects are the caller's loop — see ``scripts/match.py
 --each-subdir``.
@@ -21,6 +21,7 @@ import torch
 from PIL import Image
 
 from .._log import LOG
+from ..preprocess import open_image
 from ..serialization import load_model
 from ..visualize import draw_identity_grid
 from .predict import _IMAGE_EXTS, _iter_sources, link_defaults, link_results, predict_set, subject_groups
@@ -107,8 +108,9 @@ def match(
         group_by: gate keys — two instances may only match if they agree on all of them (``"class"`` and categorical
             attribute heads; ``None`` disables gating). ``"auto"``: the gate the model's links were calibrated with,
             else ``("class",)`` for a model never calibrated.
-        sim_thres: cosine floor for "same instance" (Hungarian always proposes a partner; the threshold turns it down).
-            ``None``: the model's calibrated ``match_thres``, else 0.7.
+        sim_thres: floor for "same instance" (Hungarian always proposes a partner; the threshold turns it down): a
+            probability of the set matcher, else a cosine. ``None``: the model's calibrated ``match_thres``, else 0.5
+            (set matcher) or 0.7 (cosine).
         keep_masks: retain the full-resolution masks in the returned per-photo dicts (off: they are released as each
             group is processed, so peak memory stays that of one group).
         link_mode: ``"chain"`` draws one link between panel-consecutive members of each identity, ``"all"`` every
@@ -140,7 +142,7 @@ def match(
     panels: list[dict | None] = [None] * len(paths)
     t0 = time.perf_counter()
     for group in sets:
-        images = [Image.open(paths[i]).convert("RGB") for i in group]
+        images = [open_image(paths[i]) for i in group]  # upright, as a viewer shows it
         it0 = time.perf_counter()
         res = predict_set(model, images, device=dev, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det,
                           mask_thresh=mask_thresh, letterbox=bool(getattr(model, "preprocess_letterbox", True)), amp=amp)

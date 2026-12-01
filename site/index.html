@@ -398,12 +398,12 @@ matched  = gather_matched(out, indices)                          <span class="c"
   <table>
     <thead><tr><th>section</th><th>what it holds</th></tr></thead>
     <tbody>
-      <tr><td><code>train</code></td><td><code>epochs</code>, <code>batch</code> (per GPU) / <code>nominal_batch</code> (16, the rest accumulated), <code>imgsz</code>, <code>workers</code>, <code>seed</code>, <code>init_weights</code>, <code>project</code> / <code>name</code></td></tr>
+      <tr><td><code>train</code></td><td><code>epochs</code>, <code>batch</code> (per GPU) / <code>nominal_batch</code> (16, the rest accumulated), <code>imgsz</code>, <code>workers</code>, <code>seed</code>, <code>init_weights</code>, <code>project</code> / <code>name</code>, <code>save_epochs</code> (also keep these epochs' weights)</td></tr>
       <tr><td><code>model</code></td><td>architecture and loss weights of a new model: <code>fpn_scales</code>, <code>num_upscale_blocks</code>, <code>iou_aware_cls</code>, <code>quality_weight</code>, the attribute heads' shape</td></tr>
       <tr><td><code>optim</code></td><td><code>lr0</code> (1e-4), <code>llrd</code> (0.8), <code>warmup_steps</code> ((500, 1000)), <code>poly_power</code> (0.9), <code>ema_decay</code> (0.9999), <code>mask_anneal</code> (on)</td></tr>
       <tr><td><code>aux</code></td><td>how the attribute heads train: <code>w</code>, <code>per_head</code>, <code>class_weights</code>, the IoU / class gate</td></tr>
       <tr><td><code>aug</code></td><td>every augmentation knob (<code>AugConfig</code>): flip, Large-Scale Jitter, rotate / shear / perspective, gamma, grayscale, blur, noise, JPEG, glare, safe erasing; mosaic / mixup / copy-paste and the instance-aware crop are off</td></tr>
-      <tr><td><code>val</code></td><td><code>interval</code>, <code>imgsz</code>, <code>group_by</code>, <code>best_key</code></td></tr>
+      <tr><td><code>val</code></td><td><code>interval</code> (1: every epoch), <code>imgsz</code>, <code>group_by</code>, <code>best_key</code></td></tr>
       <tr><td><code>multiview</code></td><td>a post-training on photos of one subject: <code>xview</code>, <code>matching</code>, <code>gate</code>, <code>trainable</code>, <code>sets</code></td></tr>
     </tbody>
   </table>

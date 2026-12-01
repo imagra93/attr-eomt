@@ -1,6 +1,131 @@
 # Changelog
 
-## 3.1.0 (unreleased)
+## 3.1.1 (2026-12-01)
+
+Faster training, validation, data loading and inference, new training options, and fixes from a review of the
+whole package; no change to the models or checkpoints.
+
+- **Dependencies**:
+  - `torch>=2.6` / `torchvision>=0.21`. On older torch, a crafted `.pt` can run code despite `weights_only=True`
+    (CVE-2025-32434); `load_raw` refuses to load checkpoints there.
+  - `torchao` dropped, since nothing imports it.
+  - OpenCV and supervision move to the `track` extra (`pip install "attr-eomt[track]"`, for `examples/track.py`); the
+    `dev` extra keeps OpenCV for the augmentation tests.
+  - The build backend is bounded (`hatchling>=1.27,<2`).
+- **Packaging**: `data="coco"` works from an installed wheel. `coco.yaml` ships inside the package, and COCO 2017
+  downloads into `$EOMT_DATASETS/coco`, else `./datasets/coco` under the current directory. In a source checkout it
+  went to `configs/datasets/coco`.
+- **Release CI**:
+  - `publish.yml` runs only when `release.yml` / `prerelease.yml` call it, after their tests, so nothing reaches PyPI
+    untested.
+  - Workflows get read-only `permissions`.
+  - The version is matched in bash instead of being pasted into Python code.
+  - `twine` is pinned.
+- **Validation speed**: the masks are run-length encoded where they are, on the GPU (`encode_masks`), byte for byte as
+  pycocotools. `_records` takes 0.05 s instead of 1.7 s for 100 detections of a 12 MP photo; a validation is 5x faster
+  on 1024 px photos and 13x on 3 MP ones, with identical metrics.
+- **Data loading speed**: samples are bit-identical, for less time and memory.
+  - Masks stay one byte per pixel until they are resized, shrunk in exact integers, decoded into one buffer, and
+    flipped after the shrink; an empty mask is found from its RLE.
+  - A 12 MP photo with 20 instances takes 0.29 s instead of 1.4 s per sample, and 0.46 GB instead of 2.3 GB.
+- **Training without host-device waits**: the Hungarian assignments reach the GPU in one non-blocking copy, the
+  instance count stays a Python number, and the attribute heads' checks are read at once. Multi-view groups and
+  partners are built without blocking copies. That is ~133 waits for the GPU per step down to ~10, with equivalent
+  results (the same matching, the loss to ~1 ulp, gradients within the GPU's own run-to-run noise): +1-2 % on a ViT-L
+  step, more on smaller models.
+- **Frozen ViT blocks**:
+  - `optim.freeze_blocks: k` freezes the patch embedding and ViT blocks `0..k-1` (only blocks below the queries; not
+    with `multiview`). With `llrd` 0.8 those blocks learn at 0.6-7 % of the head's LR anyway. **On a ViT-L it defaults
+    to 8**; S / B train every block (not measured), a multi-view post-training and a resumed run are unchanged
+    (a resume keeps its run's setting, 0 for runs from before).
+  - Measured with ViT-L 644 on two datasets: steps 9-18 % faster and 2.8 GiB less, with the same or a better mAP:
+    +0.009 (95 % CI [+0.006, +0.012]) and +0.0035 class-agnostic (CI [+0.0004, +0.0067]), where two seeds of one
+    recipe differ by up to 0.003. On a full training set too: +0.0014 class-agnostic (CI [-0.002, +0.004]), 18 %
+    faster, 2.8 GiB less.
+  - 12 blocks: steps 16-25 % faster and 4.1 GiB less, but -0.007 mAP on one of the two datasets.
+- **Weights of chosen epochs**: `train(save_epochs=...)` (`train.save_epochs` in the run config) also keeps the EMA
+  weights of those epochs, stored as `best.pt` is (the weights only, with the LoRA factors merged, and the epoch's
+  metrics row), in `weights/epoch<N>.pt`. It takes a list of epochs, numbered from 0 as `metrics.csv` and the log
+  number them, or `k` for every k-th epoch (`k - 1`, `2k - 1`, ...). Use it to compare the epochs of a run on a test
+  the validation does not stand for. An epoch whose masked attention is still annealing is saved too, with a note in
+  the log: predict runs it mask-free, unlike its training.
+- **Checking a run without training it**: `eomt.check_train(data, model=..., **kw)` and `scripts/train.py --check` check
+  a run as `EoMT(model).train(data, **kw)` would start it: the run config (its sections, their keys and values, the
+  `train` keys it cannot set), the `train()` keywords, and the files the run reads (the data, the checkpoint it starts
+  from, the fixed validation sets). It takes ~2 s, with no GPU, and loads and downloads nothing. It prints the run's
+  settings, or the first problem and exit status 1. `train()` checks its settings the same way before it loads anything.
+- **Validation every epoch by default** (`val.interval`: 2 -> 1): the metrics of every epoch, and `best.pt` chosen
+  among all of them. This costs one validation per epoch; in the ViT-L runs measured, ~2 % of an epoch with a photo
+  validation and ~8 % with a multi-view set validation. `val: {interval: 2}` restores the old behaviour.
+- **Inference speed**: `predict()` returns identical results, bit for bit (every tensor of 72 real photos, at the
+  checkpoint's thresholds and at conf 0), faster. ViT-L 644 on an RTX 5090: one 12 MP photo takes ~72 ms instead of
+  ~158 ms, a folder of 12 MP photos ~44 ms/photo instead of ~165; one ~1 MP photo ~24 ms instead of ~35, a folder of
+  them ~17.5 ms/photo instead of ~20.
+  - JPEG / PNG files are decoded by torchvision (`eomt.preprocess.decode_image` / `read_image`, the same pixels as
+    PIL's, with the EXIF orientation applied as `open_image` does). A CUDA model gets them resized on its GPU,
+    with `preprocess_torch`, whose input is `preprocess_numpy`'s bit for bit; it now also takes a `(3, H, W)` uint8
+    tensor. Other formats, and layouts the two decoders might not agree on, are decoded by PIL as before.
+  - A folder is decoded with one job per photo (8 threads, two batches ahead) instead of one per batch.
+  - Masks come to the CPU through two reused pinned buffers, in chunks, the transfer of one overlapping the copy of
+    the one before: 10 masks of 12 MP take ~6 ms instead of ~50 ms. Every result keeps its own memory.
+  - On a folder or a list, each batch's results come to the CPU in a thread and on a CUDA stream of their own while
+    the next batch runs: with 12 MP photos and ~7.6 detections each, 26.8 -> 23.6 ms/photo at batch 8 and 28.0 ->
+    23.8 at batch 1 (unchanged with ~1 detection per photo).
+  - Photos in memory (a PIL image of any mode, or an RGB uint8 array) given to `predict_image` / `predict_batch` /
+    `predict_set` on a CUDA model are resized on the GPU too, from pinned memory: the same input bit for bit, 1.2 ms
+    instead of 9.4 ms for a 1 MP photo. An app that runs two models on each 1-3 MP photo went from 103 to 89 ms
+    per photo and from 90 to 76 ms per video frame, with identical responses.
+- **Test-time augmentation** (`augment=` / `tiles=`, `predict_views`): on a CUDA model the photo is uploaded once
+  and each view cut, mirrored and resized on the GPU (the same input as PIL's, bit for bit), and the views' match
+  matrix is read back once instead of once per pair of views. Identical results; a 1024 px photo with ViT-L 644 on
+  an RTX 5090: 12 views (flip, scales 1 and 1.5, tiles) 272 -> 259 ms, 2 views (flip) 40 -> 36 ms. The forward
+  passes are now ~93 % of the time.
+- **Blur**: on a photo the augmentation shrinks, the blur is applied after the resize, with sigma x the scale.
+  - It uses a Gaussian corrected for small sigmas, and is skipped under 0.1 output px.
+  - Before a JPEG step, or without a shrink, it stays at source resolution as before, now separable.
+  - Blurred samples change by about 0.2 grey levels; every other output is identical.
+  - A "degraded" 12 MP anchor takes 1.1 s instead of 4.0 s.
+
+- **Prediction**:
+  - `EoMT.predict` / `predict()` take a PIL image, an RGB array or a list (of files, folders and images), not only a
+    path. Their results are on the CPU: a folder's full-resolution masks no longer pile up on the GPU (16 phone
+    photos held 18 GiB).
+  - Detections are always returned highest score first; before, that held only when `max_det` cut them.
+  - Image files are turned upright by their EXIF orientation (`eomt.preprocess.open_image`), so a portrait phone photo
+    is predicted and returned as a viewer shows it.
+  - `predict_image(array, augment=True)` works.
+  - `preprocess_numpy` resizes a PIL image as it is, and `open_image` decodes a photo with no copy when it needs no
+    turn: two to four fewer full-resolution copies per 12 MP photo (139 -> 77 ms end to end for one), identical output.
+- **Data**:
+  - A dataset image is turned upright only when its record proves the annotations were made upright (a portrait record
+    of landscape pixels, or the reverse); before, such masks were stretched onto the sideways pixels.
+  - A missing `iscrowd` is 0, and degenerate polygons are left out at load time, instead of failing in a worker.
+  - When every instance is cropped away, the photo has no target, instead of an invented class-0 one (a full-image box
+    for the detect family).
+  - Instances that mosaic / mixup / copy-paste paste into a negative image pass the keep filter.
+  - Attribute sidecar values that are bare numbers map to their labels.
+  - `flip_aware` swaps on a mirror image (one flip, horizontal or vertical), not on a horizontal flip.
+  - The set validation letterboxes with `round`, as inference does (it gave 643 for 644).
+  - `instances_val_retrain.json` is the `val` split.
+- **Training**:
+  - The Hungarian costs are computed in fp32 (under autocast their matmuls ran in bf16).
+  - A dataset smaller than one batch trains on a partial batch (the sample run trained 0 steps and reported success);
+    an empty loader raises.
+  - A resume without `name` continues in the resumed run's folder (it wrote into `runs/train/eomt-<size>`).
+  - Unknown `aux.per_head` heads raise.
+  - TF32 / cuDNN settings are restored when `train()` returns.
+  - `EoMT.train()` releases its loaded copy of the model during the run.
+- **Validation**:
+  - The val JSON's classes must be the model's, in the same order. Another order scored every class as another one.
+  - COCO's `-1` (no ground truth) is NaN.
+  - The best-F1 link threshold is found exactly over the observed similarities (a 0.01 grid gave `match_thres=0.02`).
+- **Checkpoints**:
+  - A bf16 checkpoint re-saves as bf16 (`dtype="fp32"` for full precision).
+  - Saving over an existing file works on Windows.
+  - `push_to_hub` refuses an existing repo of the other visibility and a file name with folders, and leaves out the
+    run's local data paths, provenance and per-field metrics.
+
+## 3.1.0 (2026-11-19)
 
 The multi-view post-training, rebuilt from what the 3.0 runs showed: the cross-view attention's null token never
 learned (its logit stayed at its starting value), the matching head linked hardly better than plain re-identification
@@ -39,6 +164,7 @@ before are refused** (their single-photo starting checkpoints load as before, wi
 - `predict_batch` / `predict_set` / `predict_subject` take RGB arrays as well as PIL images, already preprocessed inputs
   (`prepared`: numpy or tensors, from `preprocess_numpy` or `preprocess_torch`) and the size each result is returned at
   (`sizes`).
+
 
 ## 3.0.0 (2026-11-19)
 

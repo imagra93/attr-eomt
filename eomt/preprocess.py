@@ -23,6 +23,119 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _PIL_PRECISION_BITS = 32 - 8 - 2
 
 
+def open_image(path, record_size: tuple[int, int] | None = None):
+    """An image file as an RGB PIL image.
+
+    Without ``record_size`` (inference) the photo is turned upright as a viewer shows it (its EXIF orientation applied):
+    a phone photo stored sideways is predicted, and its masks returned, the way the user sees it. With ``record_size``
+    (a dataset image record's ``(width, height)``), the stored pixels are kept, as the annotations of most datasets
+    were made on them, unless the record proves the annotations were made on the upright photo (the orientation swaps
+    the axes and the record is portrait where the stored pixels are landscape, or the reverse).
+    """
+    from PIL import Image, ImageOps
+
+    img = Image.open(path)
+    orientation = img.getexif().get(0x0112, 1)  # read from the header, nothing decoded yet
+    if record_size is None:
+        turn = orientation != 1
+    else:
+        (w, h), (rw, rh) = img.size, (int(record_size[0]), int(record_size[1]))
+        turn = rw != rh and w != h and (rw > rh) != (w > h) and orientation in (5, 6, 7, 8)  # annotated upright
+    if turn:
+        img = ImageOps.exif_transpose(img)
+    if img.mode != "RGB":
+        return img.convert("RGB")
+    img.load()  # decoded once, no copy (exif_transpose and convert copy the photo even when they change nothing)
+    return img
+
+
+#: The chroma subsamplings whose torchvision decoding is checked to give PIL's pixels (each layer's ``(h, v)``
+#: sampling): 4:4:4, 4:2:2, 4:2:0. Rarer layouts (4:4:0, 4:1:1) are left to PIL: the two may link different
+#: libjpeg-turbo versions (here 2.1.5 and torchvision's own 2.0.0), whose chroma upsampling may differ there.
+_SAME_SAMPLINGS = {((1, 1), (1, 1), (1, 1)), ((2, 1), (1, 1), (1, 1)), ((2, 2), (1, 1), (1, 1))}
+#: PNG chunks that may carry an EXIF orientation (eXIf; text holding raw EXIF or XMP).
+_PNG_META = {b"eXIf", b"tEXt", b"zTXt", b"iTXt"}
+
+
+def _png_meta_after_pixels(data) -> bool:
+    """Whether a PNG file's bytes hold a chunk that may carry EXIF after its first pixel chunk (PIL reads those only
+    once it has decoded the photo)."""
+    import struct
+
+    pos, pixels = 8, False
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, pos)
+        if kind == b"IEND":
+            return False
+        pixels |= kind == b"IDAT"
+        if pixels and kind in _PNG_META:
+            return True
+        pos += 12 + length
+    return False
+
+
+def decode_image(path):
+    """``(stored (3, H, W) uint8 tensor, EXIF orientation)`` of an image file, decoded by torchvision on the CPU, where
+    its pixels are PIL's (8-bit RGB / grey JPEG of a 4:4:4, 4:2:2 or 4:2:0 layout, MPO; 8-bit RGB / grey PNG without
+    transparency), else ``None``. :func:`orient` turns the pixels upright: together, :func:`open_image`'s photo
+    without a PIL image (whose copy to an array costs as much again as the decoding)."""
+    import torch
+    from PIL import Image
+    from torchvision.io import ImageReadMode, decode_jpeg, decode_png, read_file
+
+    with Image.open(path) as img:  # the header only
+        fmt, mode, info = img.format, img.mode, img.info
+        if fmt in ("JPEG", "MPO"):
+            sampling = tuple(tuple(layer[1:3]) for layer in getattr(img, "layer", ()))
+            if not (mode == "L" or mode == "RGB" and sampling in _SAME_SAMPLINGS):
+                return None
+            data, decode = read_file(str(path)), decode_jpeg
+        elif fmt == "PNG" and mode in ("RGB", "L") and "transparency" not in info and \
+                not getattr(img, "is_animated", False):
+            data, decode = read_file(str(path)), decode_png
+            if int(data[24]) != 8:  # the bit depth: PIL keeps the high byte of 16-bit samples
+                return None
+        else:
+            return None
+        if fmt == "PNG" and "exif" not in info:  # PIL's getexif would decode the photo to look past the pixels
+            if "Raw profile type exif" in info or "XML:com.adobe.xmp" in info or _png_meta_after_pixels(data.numpy()):
+                return None
+            orientation = 1
+        else:
+            orientation = img.getexif().get(0x0112, 1)  # as open_image reads it: from the header
+    try:
+        x = decode(data, mode=ImageReadMode.RGB)
+    except RuntimeError:  # a file torchvision cannot decode
+        return None
+    return (x, orientation) if x.dtype == torch.uint8 and x.shape[0] == 3 else None
+
+
+def orient(x, orientation: int):
+    """A ``(C, H, W)`` image tensor turned as PIL's ``ImageOps.exif_transpose`` turns a photo of that EXIF
+    ``orientation`` (any other value: unchanged), on its device; a view where only the axes swap (5), else a copy."""
+    swap, flips = _ORIENTATIONS.get(orientation, (False, ()))
+    x = x.transpose(1, 2) if swap else x
+    return x.flip(flips) if flips else x
+
+
+#: EXIF orientation -> (whether the axes swap, the axes then flipped): exif_transpose's FLIP_LEFT_RIGHT, ROTATE_180,
+#: FLIP_TOP_BOTTOM, TRANSPOSE, ROTATE_270, TRANSVERSE, ROTATE_90.
+_ORIENTATIONS = {2: (False, (2,)), 3: (False, (1, 2)), 4: (False, (1,)), 5: (True, ()), 6: (True, (2,)),
+                 7: (True, (1, 2)), 8: (True, (1,))}
+
+
+def read_image(path, device="cpu"):
+    """An image file as an upright RGB ``(3, H, W)`` uint8 tensor on ``device``: the pixels of :func:`open_image`,
+    decoded by torchvision where they are PIL's (:func:`decode_image`, turned upright on ``device``), else by PIL."""
+    import torch
+
+    decoded = decode_image(path)
+    if decoded is None:
+        return torch.from_numpy(np.array(open_image(path))).permute(2, 0, 1).to(device)  # np.asarray's is read-only
+    x, orientation = decoded
+    return orient(x.to(device), orientation)
+
+
 def make_preprocess_meta(letterbox: bool, content_hw: tuple[int, int], input_size: int) -> dict:
     """Pack the info postprocessing needs to invert preprocessing.
 
@@ -40,7 +153,8 @@ def preprocess_numpy(
     mean=None,
     std=None,
 ):
-    """Resize an RGB HWC uint8 image to ``(C, input_size, input_size)``, normalized.
+    """Resize an RGB HWC uint8 image (or a PIL image, resized as it is: no copy to an array and back) to
+    ``(C, input_size, input_size)``, normalized.
 
     ``mean`` / ``std`` default to :data:`IMAGENET_MEAN` / :data:`IMAGENET_STD`; pass
     a model's stored ``pixel_mean`` / ``pixel_std`` to reproduce its exact training
@@ -53,9 +167,13 @@ def preprocess_numpy(
     mean = IMAGENET_MEAN if mean is None else np.asarray(mean, dtype=np.float32)
     std = IMAGENET_STD if std is None else np.asarray(std, dtype=np.float32)
 
-    h, w = img_rgb_hwc.shape[:2]
+    if isinstance(img_rgb_hwc, Image.Image):
+        pil = img_rgb_hwc if img_rgb_hwc.mode == "RGB" else img_rgb_hwc.convert("RGB")
+    else:
+        pil = Image.fromarray(img_rgb_hwc)
+    w, h = pil.size
     if not letterbox:
-        img = Image.fromarray(img_rgb_hwc).resize((input_size, input_size), Image.BILINEAR)
+        img = pil.resize((input_size, input_size), Image.BILINEAR)
         arr = np.asarray(img, dtype=np.float32) / 255.0
         arr = (arr - mean) / std
         chw = np.ascontiguousarray(arr.transpose(2, 0, 1))
@@ -63,7 +181,7 @@ def preprocess_numpy(
 
     scale = input_size / max(h, w)
     nh, nw = max(1, round(h * scale)), max(1, round(w * scale))
-    img = Image.fromarray(img_rgb_hwc).resize((nw, nh), Image.BILINEAR)
+    img = pil.resize((nw, nh), Image.BILINEAR)
     arr = (np.asarray(img, dtype=np.float32) / 255.0 - mean) / std  # (nh, nw, 3)
     canvas = np.zeros((input_size, input_size, 3), dtype=np.float32)  # 0 == mean post-normalize
     canvas[:nh, :nw] = arr
@@ -92,8 +210,8 @@ def _pil_bilinear_taps(in_size: int, out_size: int) -> tuple[np.ndarray, np.ndar
 
 
 def _pil_resize(x, nh: int, nw: int):
-    """Resize a ``(C, H, W)`` int32 image as PIL's ``Image.resize(..., BILINEAR)`` does an 8-bit one, bit for bit:
-    a horizontal then a vertical pass, each rounded to uint8."""
+    """Resize a ``(C, H, W)`` uint8 (or int32) image as PIL's ``Image.resize(..., BILINEAR)`` does an 8-bit one, bit
+    for bit: a horizontal then a vertical pass, each rounded to uint8 (in int32: the taps' products promote)."""
     import torch
 
     half = 1 << (_PIL_PRECISION_BITS - 1)
@@ -113,7 +231,7 @@ def _pil_resize(x, nh: int, nw: int):
 
 
 def preprocess_torch(
-    img_rgb_hwc: np.ndarray,
+    img_rgb_hwc,
     input_size: int,
     *,
     letterbox: bool = True,
@@ -123,18 +241,32 @@ def preprocess_torch(
 ):
     """:func:`preprocess_numpy` run with torch on ``device`` (e.g. the model's GPU), with the same result.
 
-    The resize reproduces PIL's fixed-point bilinear one, so the output equals :func:`preprocess_numpy`'s.
-    Returns ``(chw_float32_tensor, meta)``.
+    ``img_rgb_hwc``: an RGB ``(H, W, 3)`` uint8 array, or an RGB ``(3, H, W)`` uint8 tensor on any device (e.g.
+    :func:`read_image`'s). The resize reproduces PIL's fixed-point bilinear one, so the output equals
+    :func:`preprocess_numpy`'s (of the same pixels as an array). Returns ``(chw_float32_tensor, meta)``.
     """
     import torch
 
-    h, w = img_rgb_hwc.shape[:2]
+    if isinstance(img_rgb_hwc, torch.Tensor):
+        h, w = img_rgb_hwc.shape[1:]
+        x = img_rgb_hwc.to(device)
+    elif torch.device(device).type == "cuda" and img_rgb_hwc.dtype == np.uint8:
+        h, w = img_rgb_hwc.shape[:2]
+        # uploaded from pinned memory (the caching host allocator's): one copy, as a pageable upload makes anyway, and
+        # a read-only array (np.asarray of a PIL image) is fine
+        x = torch.empty(img_rgb_hwc.shape, dtype=torch.uint8, pin_memory=True)
+        x.numpy()[...] = img_rgb_hwc
+        x = x.to(device, non_blocking=True).permute(2, 0, 1)
+    else:
+        h, w = img_rgb_hwc.shape[:2]
+        x = torch.from_numpy(np.ascontiguousarray(img_rgb_hwc)).to(device).permute(2, 0, 1)
     if letterbox:
         scale = input_size / max(h, w)
         nh, nw = max(1, round(h * scale)), max(1, round(w * scale))
     else:
         nh, nw = input_size, input_size
-    x = torch.from_numpy(np.ascontiguousarray(img_rgb_hwc)).to(device).permute(2, 0, 1).to(torch.int32)
+    # uint8 is gathered as it is (a quarter of int32's traffic, and no full-resolution int32 copy)
+    x = x.contiguous() if x.dtype == torch.uint8 else x.to(torch.int32, memory_format=torch.contiguous_format)
     x = _pil_resize(x, nh, nw).float()
     mean = torch.as_tensor(IMAGENET_MEAN if mean is None else mean, dtype=torch.float32, device=device).view(3, 1, 1)
     std = torch.as_tensor(IMAGENET_STD if std is None else std, dtype=torch.float32, device=device).view(3, 1, 1)

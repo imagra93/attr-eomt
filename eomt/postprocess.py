@@ -171,7 +171,7 @@ def postprocess_detection(
                    "class_queries_logits": (1, Q, C+1)}``.
         conf_thres: minimum class confidence to keep a query.
         original_size: ``(width, height)`` of the source image.
-        max_det: cap on returned detections (highest scoring first).
+        max_det: cap on returned detections; they are returned highest score first.
         preprocess_meta: letterbox/stretch metadata from
             :func:`eomt.preprocess.preprocess_numpy` (used to map boxes back).
 
@@ -193,8 +193,7 @@ def postprocess_detection(
 
     orig_w, orig_h = original_size
     sel = (scores >= conf_thres).nonzero(as_tuple=True)[0]
-    if sel.numel() > max_det:
-        sel = sel[scores[sel].topk(max_det).indices]
+    sel = sel[scores[sel].sort(descending=True, stable=True).indices[:max_det]]  # highest score first, always
 
     scores, classes = scores[sel], classes[sel]
     boxes = boxes_to_original(pred_boxes[sel], orig_h, orig_w, preprocess_meta)
@@ -258,7 +257,7 @@ def postprocess_instance(
                    "class_queries_logits": (1, Q, C+1)}``.
         conf_thres: minimum class confidence to keep a query.
         original_size: ``(width, height)`` of the source image.
-        max_det: cap on returned instances (highest scoring first).
+        max_det: cap on returned instances; they are returned highest score first.
         mask_thresh: sigmoid threshold for binarizing masks.
         min_mask_area: drop binarized masks smaller than this many pixels (in the
             original image). ``0`` (default) keeps every non-empty mask — raise it
@@ -285,8 +284,7 @@ def postprocess_instance(
 
     orig_w, orig_h = original_size
     sel = (scores >= conf_thres).nonzero(as_tuple=True)[0]  # indices into Q
-    if sel.numel() > max_det:
-        sel = sel[scores[sel].topk(max_det).indices]
+    sel = sel[scores[sel].sort(descending=True, stable=True).indices[:max_det]]  # highest score first, always
 
     scores, classes = scores[sel], classes[sel]
     masks = masks_to_original(mask_logits[sel], orig_h, orig_w, preprocess_meta, mask_thresh)  # (N, H, W) bool
