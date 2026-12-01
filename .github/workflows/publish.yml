@@ -23,7 +23,7 @@ jobs:
       - name: Build sdist + wheel
         run: uv build
       - name: Check metadata
-        run: uvx twine==6.1.0 check dist/*
+        run: uvx twine==7.0.0 check dist/*  # 7.0: Metadata-Version 2.5 (hatchling >= 1.32); the PyPI action uses 7.0.0 too
       - uses: actions/upload-artifact@v4
         with:
           name: dist
