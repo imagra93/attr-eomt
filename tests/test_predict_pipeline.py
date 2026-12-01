@@ -83,6 +83,31 @@ def test_decoded_input_equals_pil_input(photos, device):
             assert meta == expected_meta and np.array_equal(chw.cpu().numpy(), expected), (p.name, size)
 
 
+@pytest.mark.parametrize("hw,out", [((211, 150), (98, 98)), ((150, 211), (98, 98)), ((300, 100), (50, 50)),
+                                    ((200, 200), (50, 100)), ((400, 500), (80, 300)), ((64, 64), (32, 128)),
+                                    ((64, 64), (128, 32)), ((120, 160), (240, 320)), ((1000, 700), (644, 644)),
+                                    ((211, 150), (140, 100)), ((37, 300), (12, 300)), ((300, 37), (300, 12))])
+def test_resize_is_the_installed_pils_bit_for_bit(hw, out):
+    """Pillow 13 runs its vertical pass first when the height shrinks by more than twice the width's pixels; the order
+    changes the rounding between the passes, and the torch resize follows the installed Pillow's."""
+    from eomt.preprocess import _pil_resize
+
+    arr = np.random.default_rng(sum(hw) + sum(out)).integers(0, 256, (*hw, 3), dtype=np.uint8)
+    pil = np.asarray(Image.fromarray(arr).resize(out[::-1], Image.BILINEAR))
+    got = _pil_resize(torch.from_numpy(arr).permute(2, 0, 1).contiguous(), *out).permute(1, 2, 0).numpy()
+    assert np.array_equal(got, pil)
+
+
+def test_pils_pass_order_by_version():
+    from eomt.preprocess import _pil_vertical_first
+
+    assert not any(_pil_vertical_first(211, 150, 98, 98, pil_major=m) for m in (10, 11, 12))
+    assert _pil_vertical_first(211, 150, 98, 98, pil_major=13)            # 113 > 2 x 52
+    assert not _pil_vertical_first(200, 200, 50, 100, pil_major=13)       # 150 < 2 x 100
+    assert _pil_vertical_first(64, 64, 32, 128, pil_major=13)             # the width grows
+    assert not _pil_vertical_first(120, 160, 240, 320, pil_major=13)      # the height grows
+
+
 @pytest.fixture(scope="module")
 def model():
     torch.manual_seed(0)

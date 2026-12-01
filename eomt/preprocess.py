@@ -209,24 +209,51 @@ def _pil_bilinear_taps(in_size: int, out_size: int) -> tuple[np.ndarray, np.ndar
     return np.minimum(x, in_size - 1), np.floor(0.5 + w * (1 << _PIL_PRECISION_BITS)).astype(np.int32)
 
 
-def _pil_resize(x, nh: int, nw: int):
-    """Resize a ``(C, H, W)`` uint8 (or int32) image as PIL's ``Image.resize(..., BILINEAR)`` does an 8-bit one, bit
-    for bit: a horizontal then a vertical pass, each rounded to uint8 (in int32: the taps' products promote)."""
+def _pil_major() -> int:
+    import PIL
+
+    try:
+        return int(PIL.__version__.split(".")[0])
+    except (AttributeError, ValueError):
+        return 0
+
+
+#: The installed Pillow's major version: its resize's pass order depends on it (:func:`_pil_vertical_first`).
+_PIL_MAJOR = _pil_major()
+
+
+def _pil_vertical_first(h: int, w: int, nh: int, nw: int, pil_major: int | None = None) -> bool:
+    """Whether PIL resizes ``(h, w)`` to ``(nh, nw)`` with its vertical pass first. From Pillow 13 it does when the
+    height shrinks by more than twice as many pixels as the width (``ImagingResampleInner``); before, never. The order
+    changes the rounding between the passes, so :func:`_pil_resize` follows the installed Pillow's."""
+    major = _PIL_MAJOR if pil_major is None else pil_major
+    return major >= 13 and h - nh > 0 and h - nh > 2 * (w - nw)
+
+
+def _pil_pass(x, n: int, axis: int):
+    """One pass of PIL's fixed-point bilinear resize along ``axis`` (1: rows, 2: columns) of a ``(C, H, W)`` image, to
+    ``n`` px, rounded to uint8 values (in int32: the taps' products promote)."""
     import torch
 
-    half = 1 << (_PIL_PRECISION_BITS - 1)
-    if nw != x.shape[2]:
-        idx, k = (torch.from_numpy(a).to(x.device) for a in _pil_bilinear_taps(x.shape[2], nw))
-        acc = torch.full((x.shape[0], x.shape[1], nw), half, dtype=torch.int32, device=x.device)
-        for t in range(k.shape[1]):
-            acc += x[:, :, idx[:, t]] * k[:, t]
-        x = (acc >> _PIL_PRECISION_BITS).clamp_(0, 255)
-    if nh != x.shape[1]:
-        idx, k = (torch.from_numpy(a).to(x.device) for a in _pil_bilinear_taps(x.shape[1], nh))
-        acc = torch.full((x.shape[0], nh, x.shape[2]), half, dtype=torch.int32, device=x.device)
-        for t in range(k.shape[1]):
-            acc += x[:, idx[:, t], :] * k[:, t, None]
-        x = (acc >> _PIL_PRECISION_BITS).clamp_(0, 255)
+    idx, k = (torch.from_numpy(a).to(x.device) for a in _pil_bilinear_taps(x.shape[axis], n))
+    shape = list(x.shape)
+    shape[axis] = n
+    acc = torch.full(shape, 1 << (_PIL_PRECISION_BITS - 1), dtype=torch.int32, device=x.device)
+    for t in range(k.shape[1]):
+        acc += x[:, :, idx[:, t]] * k[:, t] if axis == 2 else x[:, idx[:, t], :] * k[:, t, None]
+    return (acc >> _PIL_PRECISION_BITS).clamp_(0, 255)
+
+
+def _pil_resize(x, nh: int, nw: int):
+    """Resize a ``(C, H, W)`` uint8 (or int32) image as the installed PIL's ``Image.resize(..., BILINEAR)`` does an
+    8-bit one, bit for bit: a horizontal and a vertical pass, in PIL's order (:func:`_pil_vertical_first`), each
+    rounded to uint8."""
+    passes = [(nw, 2), (nh, 1)]
+    if _pil_vertical_first(x.shape[1], x.shape[2], nh, nw):
+        passes.reverse()
+    for n, axis in passes:
+        if n != x.shape[axis]:
+            x = _pil_pass(x, n, axis)
     return x
 
 

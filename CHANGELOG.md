@@ -64,7 +64,9 @@ whole package; no change to the models or checkpoints.
   - JPEG / PNG files are decoded by torchvision (`eomt.preprocess.decode_image` / `read_image`, the same pixels as
     PIL's, with the EXIF orientation applied as `open_image` does). A CUDA model gets them resized on its GPU,
     with `preprocess_torch`, whose input is `preprocess_numpy`'s bit for bit; it now also takes a `(3, H, W)` uint8
-    tensor. Other formats, and layouts the two decoders might not agree on, are decoded by PIL as before.
+    tensor. Other formats, and layouts the two decoders might not agree on, are decoded by PIL as before. Pillow 13
+    runs its vertical pass first when the height shrinks by more than twice as many pixels as the width; the GPU
+    resize follows the installed Pillow's order, so the input stays PIL's bit for bit with Pillow 12 and 13.
   - A folder is decoded with one job per photo (8 threads, two batches ahead) instead of one per batch.
   - Masks come to the CPU through two reused pinned buffers, in chunks, the transfer of one overlapping the copy of
     the one before: 10 masks of 12 MP take ~6 ms instead of ~50 ms. Every result keeps its own memory.
