@@ -48,7 +48,7 @@ from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig, build_val_transform
 from ..device import gpu_ids, resolve_device
 from ..ema import ModelEMA
-from ..model import DEFAULT_FPN_SCALES, DEFAULT_XVIEW, build_model, load_dinov2_backbone
+from ..model import DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, load_dinov2_backbone
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
@@ -88,6 +88,13 @@ class ModelConfig:
 
     ``fpn_scales``: the multi-scale pyramid read by the queries (``None`` = the original single-scale EoMT).
     ``num_upscale_blocks``: mask-head upsampling steps (``None`` = the size preset's, 2; 3 gives finer masks).
+    ``detail_width``: the pixel-detail branch (:class:`~eomt.model.DetailBranch`, ``None`` = off): a small CNN on the
+    pixels, at stride 2 and 4, read by every mask prediction; ``detail_fine`` also adds it to the FPN's fine level and
+    ``detail_upscale`` gives the final mask one more step (8x the patch grid) from its stride-2 features;
+    ``detail_deform`` gives every query block a deformable cross-attention (Deformable DETR) into its stride-4
+    features and the FPN's fine level, around where each query looks. A warm start
+    takes ``num_upscale_blocks`` and the detail branch from here when they are set (what fits loads; the rest starts
+    fresh: a new upscale step, the branch at zero output).
     The loss weights are those of the reference recipe; ``iou_aware_cls`` trains a matched query's class probability
     towards ``(1 + mask IoU) / 2`` so the score ranks masks by quality, and ``quality_weight > 0`` adds a head that
     predicts each mask's IoU (Mask Scoring R-CNN). ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
@@ -108,9 +115,19 @@ class ModelConfig:
     aux_head_layers: int = 2
     aux_head_hidden: int | None = None
     aux_head_dropout: float = 0.0
+    detail_width: int | None = None
+    detail_fine: bool = True
+    detail_upscale: bool = False
+    detail_deform: bool = False
 
     def __post_init__(self) -> None:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
+
+    def detail_branch(self) -> dict | None:
+        if not self.detail_width:
+            return None
+        return {"width": int(self.detail_width), "fine": bool(self.detail_fine), "upscale": bool(self.detail_upscale),
+                "deform": bool(self.detail_deform)}
 
     def loss_weights(self, family: str) -> dict:
         keys = ("no_object_weight", "class_weight") + (
@@ -764,7 +781,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, epochs, inferenc
     acfg, vcfg = _section(AuxConfig, aux, "aux"), _section(ValConfig, val, "val")
     mv = None if multiview is None else _section(MultiviewConfig, multiview, "multiview")
     aug_cfg = AugConfig.resolve(aug)
-    if imgsz % PATCH_SIZE or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
+    if (imgsz and imgsz % PATCH_SIZE) or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
         raise ValueError(f"imgsz={imgsz} and val.imgsz={vcfg.imgsz} must be divisible by {PATCH_SIZE} (DINOv2 grid)")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
@@ -825,7 +842,7 @@ def train(
     val_json: str | None = None,
     size: str = "l",
     family: str = "instance",
-    imgsz: int = DEFAULT_IMAGE_SIZE,
+    imgsz: int | None = None,
     epochs: int = 12,
     batch: int = 4,
     nominal_batch: int = 16,
@@ -912,9 +929,13 @@ def train(
         init_ckpt = migrate_checkpoint(load_raw(init_path))
     src = resume_ckpt if resume_ckpt is not None else init_ckpt
     if src is not None:
-        size, family, imgsz = src["size"], src["task"], int(src["imgsz"])
+        # a warm start trains at the imgsz given (its position embeddings resized); a resume or a multi-view
+        # post-training, and a warm start without one, at its checkpoint's
+        size, family = src["size"], src["task"]
+        imgsz = int(src["imgsz"]) if resume or multiview is not None or not imgsz else int(imgsz)
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
+    imgsz = int(imgsz or DEFAULT_IMAGE_SIZE)
     is_detect = family == "detect"
     if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
         run_dir = Path(resume_path).parent.parent  # a resume continues in the run's own folder
@@ -927,9 +948,15 @@ def train(
     # a warm start keeps its checkpoint's architecture and takes the loss weights of the model section
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
+    detail_branch = mcfg.detail_branch()
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
-        fpn_scales, num_upscale_blocks = src.get("fpn_scales"), src.get("num_upscale_blocks")
+        fpn_scales = src.get("fpn_scales")
+        warm = not resume and mv is None  # a warm start: the model section may add an upscale step or the detail branch
+        if not (warm and mcfg.num_upscale_blocks is not None):
+            num_upscale_blocks = src.get("num_upscale_blocks")
+        if not (warm and detail_branch is not None):
+            detail_branch = src.get("detail_branch")
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
     mask_anneal = ocfg.mask_anneal and not is_detect and mv is None
@@ -1016,7 +1043,8 @@ def train(
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
         "keep_empty": keep_empty,
         "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
-                  "num_upscale_blocks": num_upscale_blocks, "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
+                  "num_upscale_blocks": num_upscale_blocks, "detail_branch": detail_branch,
+                  "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
         "optim": {**_record(ocfg), "mask_anneal": mask_anneal},
         "aux": _record(acfg),
         "aug": aug_cfg.to_dict() if train_transform is None else "custom train_transform",
@@ -1042,9 +1070,10 @@ def train(
     # --- model
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
-                      fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg).to(dev)
+                      fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch).to(dev)
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
+          + (f"; detail branch {net.detail_cfg}" if net.detail_cfg else "")
           + (f"; attribute heads {net.aux_head_arch}" if aux_specs else ""))
     start_epoch, best_metric = 0, float("-inf")
     lora_cfg = None
@@ -1055,6 +1084,13 @@ def train(
         if has_lora(ckpt_sd):  # an exported training state: its LoRA factors merged
             lora = init_ckpt.get("lora") or {}
             ckpt_sd = merge_state(ckpt_sd, scale=float(lora.get("alpha", 1)) / float(lora.get("rank", 1)))
+        pos_key = "eomt.embeddings.position_embeddings.weight"
+        if pos_key in ckpt_sd and pos_key in cur and ckpt_sd[pos_key].shape != cur[pos_key].shape:
+            n_old, n_new = ckpt_sd[pos_key].shape[0], cur[pos_key].shape[0]
+            g_old, g_new = round(n_old ** 0.5), round(n_new ** 0.5)
+            ckpt_sd = {**ckpt_sd, pos_key: _interp_pos_grid(ckpt_sd[pos_key].float(), (g_old, g_old), (g_new, g_new))
+                       .to(ckpt_sd[pos_key].dtype)}
+            LOG.info(f"[init] position embeddings resized {g_old}x{g_old} -> {g_new}x{g_new} (imgsz {imgsz})")
         filtered = {k: v for k, v in ckpt_sd.items() if k in cur and cur[k].shape == v.shape}
         skipped = [k for k, v in ckpt_sd.items() if k in cur and cur[k].shape != v.shape]
         missing, unexpected = net.load_state_dict(filtered, strict=False)
@@ -1198,7 +1234,8 @@ def train(
         save_checkpoint(wrap_checkpoint(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
-            num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, norm_mean=net.pixel_mean,
+            num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
+            norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, **link,
             **extra,

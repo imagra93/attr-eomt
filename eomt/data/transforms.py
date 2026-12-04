@@ -122,7 +122,9 @@ class AugConfig:
       photo's own resolution) and the window is placed on a focus instance, kept whole when it fits, else a window
       inside it. ``zoom_attr`` restricts the focus to instances with a value of that attribute (e.g.
       ``"surface_cm2"``) and the zoom to samples that have one. A crop-aware value follows the kept share as in any
-      crop.
+      crop. ``zoom_small_px`` (``0`` = off) restricts the focus to small instances: those whose area, at the
+      whole-image view (the photo letterboxed to the input size), is under ``zoom_small_px``² (32: COCO's "small");
+      a sample without one is not zoomed.
 
     **Masks**
 
@@ -178,6 +180,7 @@ class AugConfig:
     zoom_prob: float = 0.0
     zoom_scale: tuple[float, float] = (4.0, 5.0)
     zoom_attr: str | None = None
+    zoom_small_px: float = 0.0
     # masks
     mask_resize: str = "area"
     min_mask_mass: float = 1.0
@@ -199,6 +202,8 @@ class AugConfig:
             raise ValueError(f"need 0 < min_scale <= max_scale, got {self.min_scale}, {self.max_scale}")
         if self.zoom_scale[0] <= 0:
             raise ValueError(f"AugConfig.zoom_scale must be positive, got {self.zoom_scale}")
+        if self.zoom_small_px < 0:
+            raise ValueError(f"AugConfig.zoom_small_px must be >= 0, got {self.zoom_small_px}")
         if self.mask_resize not in ("area", "nearest"):
             raise ValueError(f"AugConfig.mask_resize must be 'area' or 'nearest', got {self.mask_resize!r}")
         if self.gamma_range[0] <= 0:
@@ -725,11 +730,18 @@ class TrainAugment:
         if c.zoom_prob <= 0 or is_boxes or tgt.shape[0] == 0:
             return None
         if c.zoom_attr is None:
-            return torch.ones(tgt.shape[0], dtype=torch.bool)
-        v = (attrs or {}).get(c.zoom_attr)
-        if v is None:
-            return None
-        ok = ~torch.isnan(v) if v.is_floating_point() else v >= 0
+            ok = torch.ones(tgt.shape[0], dtype=torch.bool)
+        else:
+            v = (attrs or {}).get(c.zoom_attr)
+            if v is None:
+                return None
+            ok = ~torch.isnan(v) if v.is_floating_point() else v >= 0
+        if c.zoom_small_px > 0:  # small instances only: area at the whole-image view under zoom_small_px^2
+            H, W = tgt.shape[-2:]
+            fit = min(self.imgsz / H, self.imgsz / W)
+            on = tgt[:, ::4, ::4] > (127 if tgt.dtype == torch.uint8 else 0.5)  # every 4th pixel: x16 the area
+            area = on.flatten(1).sum(1).float() * 16.0 * fit * fit
+            ok = ok & (area > 0) & (area < c.zoom_small_px ** 2)
         return ok if bool(ok.any()) else None
 
     def _geometry(self, img, tgt, out_hw, weights, is_boxes, *, with_focus=True, zoom_ok=None):

@@ -310,6 +310,7 @@ def load_model(path: str | Path, *, device: str = "auto") -> EoMTModel:
         fpn_scales=ckpt.get("fpn_scales"),
         xview=ckpt.get("xview"),
         matcher=ckpt.get("matcher"),
+        detail_branch=ckpt.get("detail_branch"),
     )
     state = ckpt["model"]
     if has_lora(state):  # a trainer state (last.pt) of a post-training with LoRA: its factors merged
@@ -412,6 +413,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "loss_weights": ckpt.get("loss_weights"),
         "num_upscale_blocks": ckpt.get("num_upscale_blocks"),
         "fpn_scales": ckpt.get("fpn_scales"),
+        "detail_branch": ckpt.get("detail_branch"),
         "xview": ckpt.get("xview"),
         "matcher": ckpt.get("matcher"),
         "match_thres": ckpt.get("match_thres"),
@@ -463,6 +465,9 @@ def format_summary(summary: dict[str, Any]) -> str:
     arch = []
     if summary.get("fpn_scales"):
         arch.append(f"FPN{tuple(summary['fpn_scales'])}")
+    if summary.get("detail_branch"):
+        db = summary["detail_branch"]
+        arch.append(f"detail branch (width {db.get('width')}, fine {db.get('fine')}, upscale {db.get('upscale')})")
     if summary.get("xview"):
         arch.append(f"cross-view (<= {summary['xview'].get('max_views')} photos)")
     if summary.get("matcher"):

@@ -306,7 +306,7 @@ def predict_views(
     views = make_views(h, w, imgsz, cfg, model.patch_size)
     # The merge grid is the image (downscaled above _MAX_SIDE); matching pools it to ~one mask-logit cell of the
     # finest view (letterbox fits a view's long side to its input).
-    cells_per_px = 2**model.num_upscale_blocks / model.patch_size
+    cells_per_px = 2 ** getattr(model, "mask_steps", model.num_upscale_blocks) / model.patch_size
     fit = max if letterbox else min
     density = max(cells_per_px * v.size / fit(v.rect[2] - v.rect[0], v.rect[3] - v.rect[1]) for v in views)
     g = min(1.0, _MAX_SIDE / max(h, w))
