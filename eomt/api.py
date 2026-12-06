@@ -160,18 +160,22 @@ class EoMT:
 
     Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model with a pretrained DINOv2 backbone and
     randomly initialised heads) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the
-    size, classes, input size, attribute heads and settings are read from it).
+    size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
+    (``last.pt``) EMA weights instead of its raw ones.
     """
 
-    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, **build_kwargs):
+    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, ema: bool = False,
+                 **build_kwargs):
         self.device = device
         self._ckpt: str | None = None
         self._pretrained = pretrained
         self._build_kwargs = build_kwargs
         if isinstance(model, (str, Path)) and _looks_like_checkpoint(model):
-            self._model = load_model(model, device=device)
+            self._model = load_model(model, device=device, ema=ema)
             self._ckpt = str(model)
             self.size = self._model.size
+        elif ema:
+            raise ValueError("ema=True loads a trainer state's EMA weights: give a checkpoint, not a size")
         elif str(model) in SIZES:
             self.size = str(model)
             self._model = None  # built lazily (no wasted DINOv2 load before train())

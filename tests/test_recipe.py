@@ -104,6 +104,24 @@ def test_mask_annealing_is_staggered_per_block_and_polynomial():
         assert all(x >= y for x, y in zip(seq, seq[1:]))
 
 
+def test_mask_anneal_span_moves_the_windows():
+    from eomt.engine.train import OptimConfig
+
+    total = 60_000
+    ref = OptimConfig().mask_anneal_span
+    for i in range(0, total, 97):  # the default span is exactly the reference recipe
+        assert _attn_mask_probs(i, total, 0.9, ref) == _attn_mask_probs(i, total, 0.9)
+    early = (1 / 6, 4 / 6)  # masks end at 4/6: mask-free from there, the blocks still one after the other
+    assert _attn_mask_probs(int(4 / 6 * total), total, 0.9, early) == [0.0] * 4
+    assert _attn_mask_probs(int(0.25 * total), total, 0.9, early)[1:] == [1.0, 1.0, 1.0]  # block 1 starts at 0.29
+    p = _attn_mask_probs(int(0.6 * total), total, 0.9, early)
+    assert p[:3] == [0.0, 0.0, 0.0] and 0 < p[3] < 1
+    assert OptimConfig(mask_anneal_span=[0.1, 0.5]).mask_anneal_span == (0.1, 0.5)
+    for bad in ((0.5, 0.5), (0.6, 0.2), (-0.1, 0.5), (0.1, 1.2), (0.1,)):
+        with pytest.raises(ValueError, match="mask_anneal_span"):
+            OptimConfig(mask_anneal_span=bad)
+
+
 def test_train_applies_the_recipe_to_the_optimizer(tmp_path):
     from eomt.engine.train import train
 

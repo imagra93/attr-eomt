@@ -1144,6 +1144,10 @@ class EoMTModel(nn.Module):
             config.detail_branch = self.detail_cfg
         self.config = config
         self.num_upscale_blocks = int(config.num_upscale_blocks)
+        if self.detail_cfg and self.detail_cfg.get("upscale") and self.num_upscale_blocks != 2:
+            # its step goes to the stride-2 features' fixed 8x grid: one x2 step only after the head's 4x
+            raise ValueError(f"the detail branch's upscale needs num_upscale_blocks 2 (4x), not "
+                             f"{self.num_upscale_blocks}")
         #: Upscale steps of the final mask: the head's, plus one with the detail branch's ``upscale``.
         self.mask_steps = self.num_upscale_blocks + int(bool(self.detail_cfg and self.detail_cfg.get("upscale")))
         self.eomt = EoMTEncoder(config, family=family)

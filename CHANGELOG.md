@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.2.0 (unreleased)
+
+- **The deployable checkpoint, written by the trainer**: once the schedule is complete, `weights/final.pt` holds the
+  last epoch's EMA weights (mask-free, LoRA merged), for when the last epoch, not the best validation, is what gets
+  deployed. `EoMT(path, ema=True)`, `load_model(path, ema=True)` and `scripts/export.py --ema` take a trainer state's
+  (`last.pt`) EMA weights instead of its raw ones, for runs from before. Every checkpoint records how its weights were
+  chosen (`selection`: `best`, `last`, `epoch`), what they are (`weights`: `ema`, `raw`) and the EMA's memory then
+  (`ema_memory`).
+- **The EMA in the log**: how many optimizer steps it averages at the end of the run, and the share of the
+  masked-attention steps in it.
+- **`optim.mask_anneal_span`**: where the masked-attention annealing starts and ends, as fractions of training (default
+  the reference recipe's `[1/6, 5/6]`, split evenly between the query blocks). An earlier end leaves the EMA more
+  mask-free steps.
+- **The same photos and augmentations for every architecture**: with a seed, the train loader draws from its own random
+  generator, not from the global one the model's initialization has used, so runs with the same seed and data see the
+  same batches whatever their modules. A 3.2.0 run does not repeat a 3.1 run's augmentations with the same seed.
+- **Multi-view post-training**: the detail branch's deformable attention trains with the `query_blocks` group and its
+  readouts of the mask with `heads`; its CNN stays frozen, like the FPN.
+- **Refused**: the detail branch's `upscale` with `num_upscale_blocks` other than 2 (its step goes to a fixed 8x grid).
+
 ## 3.1.1 (2026-12-01)
 
 Faster training, validation, data loading and inference, new training options, and fixes from a review of the

@@ -189,7 +189,7 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 |---------|--------------------------------------|
 | `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
 | `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
-| `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `freeze_blocks` |
+| `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`) |
 | `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` |
@@ -261,7 +261,8 @@ sets first take those that show one of its linked instances). The horizontal fli
 right never mix within a subject. `p_hard` makes the anchor hard to read alone (shrunk, degraded, a close-up or
 occluded) while its companions stay as they are, so the evidence has to come from them. `trainable` also takes
 `{group or parameter-name prefix: LR multiplier}` (groups `xview`, `matcher`, `lora`, `query_blocks`, `heads`; e.g.
-`{xview: 1.0, aux_heads.price: 0.0}`).
+`{xview: 1.0, aux_heads.price: 0.0}`). The detail branch's deformable attention trains with `query_blocks` and its
+readouts of the mask with `heads`; its CNN stays frozen, like the FPN.
 
 When your application predicts fixed groups of photos (decided before the model sees them), train on those groups:
 `sets: {groups: <image field>, p_random: 0.25}` makes the photos of a subject sharing that field's value one set (split
@@ -336,9 +337,18 @@ layer-wise LR decay `0.8` (the top ViT block at the full LR: the last blocks pro
 sixth of training is mask-free, and an EMA of the weights. `epochs=12` is the official COCO instance recipe.
 
 Validation runs in the regime the model is trained in (masked attention at the epoch's annealing), so `best.pt` — the
-EMA weights, mask-free — is only chosen once the annealing is over. `last.pt` (the trainer state) is written before
-each validation, so a crash there costs only the validation. Every checkpoint records its epoch, metrics row and the
-resolved run, with the warm-start weights and the data files and their SHA-256.
+EMA weights, mask-free — is only chosen once the annealing is over. When the schedule is complete, `final.pt` holds the
+last epoch's EMA weights (mask-free, LoRA merged): the checkpoint to deploy when the rule is the last epoch, not the
+best validation. `last.pt` (the trainer state) is written before each validation, so a crash there costs only the
+validation; `EoMT("last.pt", ema=True)` (or `scripts/export.py --ema`) takes its EMA weights instead of the raw ones.
+Every checkpoint records its epoch, metrics row and the resolved run, with the warm-start weights and the data files
+and their SHA-256, how its weights were chosen (`selection`: `best`, `last`, `epoch`), what they are (`weights`: `ema`
+or `raw`) and the EMA's memory then (`ema_memory`, in optimizer steps).
+
+The EMA's memory grows with the run (`ema_decay` is ramped over `ema_tau` steps), so the log states what it averages at
+the end, and how much of it the masked-attention steps weigh: with the defaults, about `exp(-T / 60,000)` for a run of
+`T` optimizer steps, over half below ~40,000. When that share is large, `optim.mask_anneal_span` (default `[1/6, 5/6]` of training, split evenly between the query blocks) can end
+the annealing earlier, e.g. `[0.1667, 0.6667]`, or a lower `ema_decay` can shorten the memory.
 
 A **short fine-tune** wants its own recipe: a lower `optim.lr0`, a shorter `optim.warmup_steps`, a lower
 `optim.ema_decay`, and `optim.mask_anneal: false` for a model deployed mask-free.

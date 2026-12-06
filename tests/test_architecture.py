@@ -410,6 +410,41 @@ def test_save_epochs_keeps_the_ema_weights_of_chosen_epochs(tmp_path, monkeypatc
     assert back.nc == 1
 
 
+def test_the_last_epoch_is_written_as_final_pt_and_each_checkpoint_says_how_it_was_chosen(tmp_path):
+    from eomt.engine.train import train
+
+    kw = _quick(tmp_path, name="f", optim={"warmup_steps": (1, 1)})
+    kw.update(val_images=kw["train_images"], val_json=kw["train_json"])
+    res = train(epochs=2, **kw)
+    final, last = (torch.load(res[k], weights_only=True) for k in ("final", "last"))
+    assert final["epoch"] == 1 and final["selection"] == "last" and final["weights"] == "ema" and final["ema_memory"] >= 1
+    assert "optimizer" not in final and "ema" not in final
+    assert last["weights"] == "raw" and "selection" not in last and "ema" in last
+    if res["best"]:
+        assert torch.load(res["best"], weights_only=True)["selection"] == "best"
+    # final.pt is the trainer state's EMA, which load_model(ema=True) takes; the raw weights differ
+    ema = load_model(res["last"], device="cpu", ema=True)
+    assert ema.meta["weights"] == "ema"
+    want = load_model(res["final"], device="cpu").state_dict()
+    assert all(torch.equal(want[k], v) for k, v in ema.state_dict().items())
+    raw = load_model(res["last"], device="cpu").state_dict()
+    assert not all(torch.equal(want[k], v) for k, v in raw.items())
+    with pytest.raises(ValueError, match="no EMA"):
+        load_model(res["final"], device="cpu", ema=True)
+    # a run stopped before the end of its schedule has no final.pt
+    kw["name"] = "g"
+    assert train(epochs=3, stop_after_epochs=1, **kw)["final"] is None
+
+
+def test_the_ema_memory():
+    from eomt.ema import ModelEMA
+
+    ema = ModelEMA(torch.nn.Linear(2, 2), decay=0.9999, tau=2000)
+    assert ema.memory(10**6) == pytest.approx(10_000, rel=1e-6)  # ramped: 1 / (1 - decay)
+    assert ema.memory(13_422) == pytest.approx(780, rel=0.05)     # a short run: the ramp sets it
+    assert ema.memory(0) == 1.0
+
+
 def test_save_epochs_values():
     from eomt.engine.train import _save_epoch_set
 

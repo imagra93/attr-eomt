@@ -29,8 +29,10 @@ SCHEMA_VERSION = "2.0"
 
 #: Checkpoint metadata about where the weights come from, kept on a loaded model (``model.meta``) so that a re-save
 #: (:meth:`eomt.EoMT.save`) carries it over: the run that made them, the epoch and the metrics row it was saved at, and
-#: the key ``best.pt`` was chosen on.
-CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric", "dtype")
+#: the key ``best.pt`` was chosen on, how these weights were chosen (``selection``), what they are (``weights``: ``ema``
+#: or ``raw``) and the EMA's memory then.
+CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric", "dtype", "selection", "weights",
+                "ema_memory")
 
 
 def module_counts(keys) -> str:
@@ -289,11 +291,13 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     return ck
 
 
-def load_model(path: str | Path, *, device: str = "auto") -> EoMTModel:
+def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> EoMTModel:
     """Rebuild an :class:`EoMTModel` from a checkpoint and load its weights (strictly: every weight must fit).
 
     ``path`` may be a checkpoint file, a run/weights folder (``best.pt`` is preferred) or a ``hf://`` reference.
-    Checkpoints of older versions are upgraded first (:func:`migrate_checkpoint`).
+    Checkpoints of older versions are upgraded first (:func:`migrate_checkpoint`). ``ema``: from a trainer state
+    (``last.pt``), its EMA weights instead of the raw ones, LoRA merged alike (what the trainer writes as ``final.pt``
+    at the end of a run).
     """
     path = resolve_checkpoint(path, prefer="best")
     ckpt = migrate_checkpoint(load_raw(path))
@@ -313,6 +317,11 @@ def load_model(path: str | Path, *, device: str = "auto") -> EoMTModel:
         detail_branch=ckpt.get("detail_branch"),
     )
     state = ckpt["model"]
+    if ema:
+        if not ckpt.get("ema"):
+            raise ValueError(f"{path} holds no EMA weights: ema=True takes a trainer state (last.pt) of a run with "
+                             "optim.ema")
+        state = ckpt["ema"]["module"]
     if has_lora(state):  # a trainer state (last.pt) of a post-training with LoRA: its factors merged
         lora = ckpt.get("lora") or {}
         state = merge_state(state, scale=float(lora.get("alpha", 1)) / float(lora.get("rank", 1)))
@@ -321,6 +330,8 @@ def load_model(path: str | Path, *, device: str = "auto") -> EoMTModel:
     model.match_thres = ckpt.get("match_thres")  # the links' calibration (eomt.engine.predict.link_defaults)
     model.link_group_by = tuple(ckpt["link_group_by"]) if ckpt.get("link_group_by") else None
     model.meta = {k: ckpt[k] for k in CARRIED_KEYS if ckpt.get(k) is not None}
+    if ema:
+        model.meta["weights"] = "ema"
     model.preprocess_letterbox = bool(ckpt["letterbox"])
     model.pixel_mean = tuple(float(x) for x in ckpt["norm_mean"])
     model.pixel_std = tuple(float(x) for x in ckpt["norm_std"])
@@ -423,6 +434,9 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "epoch": ckpt.get("epoch"),
         "best_metric": ckpt.get("best_metric"),
         "best_key": ckpt.get("best_key"),
+        "selection": ckpt.get("selection"),
+        "weights": ckpt.get("weights"),
+        "ema_memory": ckpt.get("ema_memory"),
         "metrics": ckpt.get("metrics"),
         "provenance": (ckpt.get("run_config") or {}).get("provenance"),
         "has_optimizer": "optimizer" in ckpt,
