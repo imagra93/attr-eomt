@@ -640,7 +640,8 @@ class CrossViewAttention(nn.Module):
             vv = v[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2)
             rows = x[:, :nq]
             if self.patches:
-                pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(v_n, d, *grid), self.pool, ceil_mode=True)
+                pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(v_n, d, *grid), self.pool,
+                                      ceil_mode=any(side % self.pool for side in grid))  # exportable when it divides
                 pgrid = pooled.shape[-2:]
                 rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [V, Q + P, D]
             qh = a.q_proj(rows).view(v_n, rows.shape[1], h, dh).transpose(1, 2)  # [V, h, R, dh]
@@ -856,6 +857,7 @@ class EoMTEncoder(nn.Module):
         neg_weight: torch.Tensor | None = None,
         trunk: torch.Tensor | None = None,
         keep_xview_attn: bool = False,
+        one_set: bool = False,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -865,10 +867,18 @@ class EoMTEncoder(nn.Module):
 
         ``trunk``: the hidden states :meth:`encode_trunk` returned for ``pixel_values``, to run only the query blocks
         (e.g. a set predicted alone and together). ``keep_xview_attn`` keeps each cross-view sublayer's query rows and
-        keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`."""
+        keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`. ``one_set`` makes every photo of the
+        batch one set, as ``set_ids`` all equal would, without reading ids (so the forward exports, e.g. to
+        TensorRT)."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
-        groups = _set_groups(set_ids, pixel_values.device) if self.xview is not None else []
+        if self.xview is None:
+            groups = []
+        elif one_set:
+            n = pixel_values.shape[0]
+            groups = [torch.arange(n, device=pixel_values.device)] if n > 1 else []
+        else:
+            groups = _set_groups(set_ids, pixel_values.device)
         xview_cache = [] if keep_xview_attn and groups else None
         geom_per_layer, class_per_layer = (), ()
         is_detect = self.family == "detect"
@@ -1191,6 +1201,7 @@ class EoMTModel(nn.Module):
         neg_weight: torch.Tensor | None = None,
         trunk: torch.Tensor | None = None,
         keep_xview_attn: bool = False,
+        one_set: bool = False,
     ):
         out = self.eomt(
             pixel_values=pixel_values,
@@ -1202,6 +1213,7 @@ class EoMTModel(nn.Module):
             neg_weight=neg_weight,
             trunk=trunk,
             keep_xview_attn=keep_xview_attn,
+            one_set=one_set,
         )
         training = out.loss is not None
         if self.family == "detect":

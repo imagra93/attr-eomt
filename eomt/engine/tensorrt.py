@@ -1,0 +1,399 @@
+"""TensorRT engines for EoMT models (optional extra: ``pip install "attr-eomt[tensorrt]"``).
+
+The same network, its passes run by NVIDIA TensorRT in float16: ~1.9x faster on the model, ~1.5x on a whole predict
+call. :func:`install` builds one engine per input shape a use needs (:func:`plan` lists them), checks each against
+PyTorch on a seeded probe, and swaps the model's ``forward`` for a dispatcher: an input an engine takes runs there,
+anything else runs in PyTorch as before. :func:`uninstall` restores the model.
+
+Engines are float16 (TensorRT has no bfloat16 kernel for the FPN's transposed convolution), built with attention
+decomposed (torch-tensorrt 2.11 otherwise splits the model at the FPN cross-attention and the pieces come out wrong
+without an error), each with its own timing cache, and kept in an engine cache per GPU model and TensorRT version.
+"""
+
+from __future__ import annotations
+
+import collections
+import copy
+import os
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+from .._log import LOG
+
+#: An engine whose class logits stray from PyTorch float16's on a seeded probe by more than this share of their
+#: largest magnitude is refused. Right engines measured 0.004-0.035; engines the compiler built wrong 0.46-0.54 or NaN.
+MAX_GAP = 0.1
+#: The outputs an engine must give finite values for.
+_CHECKED = ("class_queries_logits", "masks_queries_logits")
+#: Keyword arguments a set engine understands; any other keyword sends the call to PyTorch.
+_SET_KWARGS = {"set_ids", "one_set"}
+
+
+@dataclass(frozen=True)
+class EngineShape:
+    """The inputs one engine takes: ``side`` x ``side`` images, ``min_batch`` to ``max_batch`` of them, its kernels
+    picked for ``opt_batch`` (default ``max_batch``); or, with ``set_size``, exactly that many photos of one multiview
+    set (cross-view sublayers on)."""
+
+    side: int
+    max_batch: int = 1
+    min_batch: int = 1
+    opt_batch: int | None = None
+    set_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.set_size is not None:
+            if self.set_size < 2:
+                raise ValueError(f"set_size {self.set_size}: a multiview set has 2 photos or more")
+            if (self.min_batch, self.max_batch, self.opt_batch) != (1, 1, None):
+                raise ValueError("a set engine takes exactly set_size photos: leave the batch fields out")
+            return
+        if not 1 <= self.min_batch <= self.opt <= self.max_batch:
+            raise ValueError(f"needs 1 <= min_batch <= opt_batch <= max_batch, got {self}")
+        if self.min_batch < self.max_batch and self.opt == 1:
+            # torch.export always specializes a dimension of size 1: a dynamic batch needs an example above 1
+            raise ValueError("a dynamic batch needs opt_batch >= 2; build a separate 1-photo engine")
+
+    @property
+    def opt(self) -> int:
+        """The batch the kernels are picked for (and the probe's)."""
+        return self.set_size or self.opt_batch or self.max_batch
+
+    @property
+    def batches(self) -> tuple[int, int]:
+        """The smallest and largest batch taken."""
+        return (self.set_size, self.set_size) if self.set_size else (self.min_batch, self.max_batch)
+
+    def takes(self, x: torch.Tensor, kw: dict) -> bool:
+        """Whether this engine runs a call with input ``x`` and keyword arguments ``kw``."""
+        n, _, h, w = x.shape
+        if h != self.side or w != self.side:
+            return False
+        if self.set_size is None:
+            return not kw and self.min_batch <= n <= self.max_batch
+        return n == self.set_size and _one_set(kw, n)
+
+    def __str__(self) -> str:
+        if self.set_size:
+            return f"{self.side}px set of {self.set_size}"
+        span = f"{self.min_batch}-{self.max_batch}" if self.max_batch > self.min_batch else f"{self.min_batch}"
+        return f"{self.side}px x{span}"
+
+
+def _one_set(kw: dict, n: int) -> bool:
+    """Whether a call's keyword arguments ask for one multiview set of all its ``n`` photos and nothing else:
+    ``one_set=True``, or ``set_ids`` all equal (what ``predict_set`` sends)."""
+    if set(kw) - _SET_KWARGS:
+        return False
+    if kw.get("one_set"):
+        return True
+    ids = kw.get("set_ids")
+    if ids is None:
+        return False
+    ids = torch.as_tensor(ids).flatten()
+    return ids.numel() == n and bool((ids == ids[0]).all())
+
+
+def _minor(version: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in re.findall(r"\d+", version)[:2])
+
+
+def available(device) -> tuple[bool, str]:
+    """Whether engines can be built for ``device``, and if not why: a CUDA device, torch-tensorrt installed, built for
+    the installed torch's minor version."""
+    if torch.device(device).type != "cuda":
+        return False, f"no CUDA device ({device})"
+    try:
+        import torch_tensorrt
+    except ImportError:
+        return False, 'torch-tensorrt is not installed: pip install "attr-eomt[tensorrt]" (the one matching your torch)'
+    if _minor(torch_tensorrt.__version__) != _minor(torch.__version__):
+        want = ".".join(map(str, _minor(torch.__version__)))
+        return False, (f"torch-tensorrt {torch_tensorrt.__version__} is for another torch than {torch.__version__}: "
+                       f"install torch-tensorrt {want}.* from torch's CUDA index")
+    return True, ""
+
+
+def default_cache_dir(device) -> Path:
+    """Where engines are kept: ``$EOMT_TENSORRT_CACHE`` (default ``~/.cache/attr-eomt/tensorrt``), one folder per GPU
+    model and TensorRT / torch-tensorrt versions (an engine fits only those)."""
+    import tensorrt
+    import torch_tensorrt
+
+    root = Path(os.environ.get("EOMT_TENSORRT_CACHE") or Path.home() / ".cache" / "attr-eomt" / "tensorrt")
+    major, minor = torch.cuda.get_device_capability(device)
+    gpu = re.sub(r"[^A-Za-z0-9]+", "-", torch.cuda.get_device_name(device)).strip("-")
+    return root / f"{gpu}-sm{major}{minor}-trt{tensorrt.__version__}-torch-tensorrt{torch_tensorrt.__version__}"
+
+
+def engine_gap(ref: dict, out: dict) -> float:
+    """How far an engine's class logits are from the reference's, as a share of the reference's largest magnitude;
+    NaN when any of the engine's class or mask logits is not finite."""
+    if not all(torch.isfinite(out[k]).all() for k in _CHECKED if k in out):
+        return float("nan")
+    a, b = ref["class_queries_logits"].float(), out["class_queries_logits"].float()
+    return float((a - b).abs().max() / a.abs().max().clamp(min=1e-6))
+
+
+class _OneSet(torch.nn.Module):
+    """The model on one multiview set of all its input photos: what a set engine is built from."""
+
+    def __init__(self, model: torch.nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x: torch.Tensor) -> dict:
+        return self.model(x, one_set=True)
+
+
+def build(model: torch.nn.Module, shape: EngineShape, *, cache_dir, workspace_gb: int = 4) -> tuple[object, float]:
+    """A float16 engine of ``model`` for the inputs ``shape`` describes, and its :func:`engine_gap` to PyTorch float16
+    (the same float16 copy) on a seeded probe of the optimal shape. ``model`` itself is left as it was."""
+    import torch_tensorrt
+
+    low = copy.deepcopy(model).half().eval()
+    net = _OneSet(low) if shape.set_size else low
+    device = next(low.parameters()).device
+    (lo, hi), opt, s = shape.batches, shape.opt, shape.side
+    seed = torch.Generator(device=device).manual_seed(0)
+    probe = torch.randn(opt, 3, s, s, generator=seed, device=device).half()
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    spec = torch_tensorrt.Input(min_shape=(lo, 3, s, s), opt_shape=(opt, 3, s, s), max_shape=(hi, 3, s, s),
+                                dtype=torch.float16)
+    with torch.no_grad():
+        ref = net(probe)  # before the build: offload_module_to_cpu moves the module off the GPU
+        engine = torch_tensorrt.compile(
+            net,
+            ir="dynamo",
+            inputs=[spec],
+            min_block_size=1,
+            workspace_size=workspace_gb << 30,
+            decompose_attention=True,  # one engine; 2.11 would split at the FPN cross-attention and come out wrong
+            offload_module_to_cpu=True,  # the build fits next to other GPU jobs
+            cache_built_engines=True,
+            reuse_cached_engines=True,
+            engine_cache_dir=str(cache_dir),
+            timing_cache_path=str(cache_dir / "timing_cache.bin"),  # never the shared default
+        )
+        gap = engine_gap(ref, engine(probe))
+    return engine, gap
+
+
+@dataclass(frozen=True)
+class SplitShape:
+    """Split engines at ``side`` for batches and sets: one trunk engine for 2..``max_batch`` photos (kernels picked
+    for ``opt_batch``), a head engine for 2..``head_batch`` independent photos (0: none) and one head engine per size
+    in ``set_sizes`` (one set of exactly that many photos). Single photos keep their whole-model engine."""
+
+    side: int
+    max_batch: int
+    opt_batch: int
+    head_batch: int = 0
+    set_sizes: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not 2 <= self.opt_batch <= self.max_batch:
+            raise ValueError(f"needs 2 <= opt_batch <= max_batch (the trunk's batch is dynamic), got {self}")
+        if self.head_batch == 1 or self.head_batch > self.max_batch or any(not 2 <= k <= self.max_batch
+                                                                           for k in self.set_sizes):
+            raise ValueError(f"head batches and set sizes must lie in 2..max_batch, got {self}")
+
+
+class _Trunk(torch.nn.Module):
+    """``encode_trunk``: the ViT blocks before the query blocks, each photo on its own (any batch)."""
+
+    def __init__(self, model: torch.nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.model.eomt.encode_trunk(x)
+
+
+class _Head(torch.nn.Module):
+    """The rest of the forward from the trunk's hidden states: query blocks, FPN bank, cross-view sublayers (one set
+    of all the photos when ``one_set``), mask and attribute heads."""
+
+    def __init__(self, model: torch.nn.Module, one_set: bool):
+        super().__init__()
+        self.model, self.one_set = model, one_set
+
+    def forward(self, x: torch.Tensor, hidden: torch.Tensor) -> dict:
+        return self.model(x, trunk=hidden, one_set=self.one_set)
+
+
+def _compile(net, specs: list, cache_dir: Path, workspace_gb: int):
+    import torch_tensorrt
+
+    return torch_tensorrt.compile(net, ir="dynamo", inputs=specs, min_block_size=1, workspace_size=workspace_gb << 30,
+                                  decompose_attention=True, offload_module_to_cpu=True, cache_built_engines=True,
+                                  reuse_cached_engines=True, engine_cache_dir=str(cache_dir),
+                                  timing_cache_path=str(cache_dir / "timing_cache.bin"))
+
+
+def _spec(lo: int, opt: int, hi: int, *rest: int):
+    import torch_tensorrt
+
+    return torch_tensorrt.Input(min_shape=(lo, *rest), opt_shape=(opt, *rest), max_shape=(hi, *rest),
+                                dtype=torch.float16)
+
+
+def build_split(model: torch.nn.Module, shape: SplitShape, *, cache_dir, workspace_gb: int = 4,
+                max_gap: float = MAX_GAP) -> dict:
+    """The engines ``shape`` describes; each head is checked through the trunk engine against PyTorch float16 on a
+    seeded probe, and kept only below ``max_gap``. Returns ``{"side", "max_batch", "trunk", "heads": [(set_size or
+    None, max_batch, engine, gap)], "passed": [(name, gap)], "failed": [(name, gap)]}``; ``trunk`` is None when no
+    head passed (a wrong trunk fails them all)."""
+    low = copy.deepcopy(model).half().eval()
+    device = next(low.parameters()).device
+    s, hi, opt = shape.side, shape.max_batch, shape.opt_batch
+    seed = torch.Generator(device=device).manual_seed(0)
+    probe = torch.randn(hi, 3, s, s, generator=seed, device=device).half()
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    jobs = ([(None, shape.head_batch)] if shape.head_batch else []) + [(k, k) for k in shape.set_sizes]
+    with torch.no_grad():
+        tokens, hidden = low.eomt.encode_trunk(probe[:1]).shape[1:]
+        refs = {k: low(probe[:n], one_set=k is not None) for k, n in jobs}  # before any build moves a copy off the GPU
+        trunk = _compile(_Trunk(copy.deepcopy(low)), [_spec(2, opt, hi, 3, s, s)], cache_dir, workspace_gb)
+        heads, passed, failed = [], [], []
+        for k, n in jobs:
+            lo = n if k else 2
+            head = _compile(_Head(copy.deepcopy(low), one_set=k is not None),
+                            [_spec(lo, n, n, 3, s, s), _spec(lo, n, n, tokens, hidden)], cache_dir, workspace_gb)
+            x = probe[:n]
+            gap = engine_gap(refs[k], head(x, trunk(x)))
+            name = f"{s}px set of {k}" if k else f"{s}px x2-{n} (split)"
+            if gap <= max_gap:
+                heads.append((k, n, head, gap))
+                passed.append((name, gap))
+            else:  # NaN too
+                failed.append((name, gap))
+                LOG.warning(f"[tensorrt] engine {name} off PyTorch by {gap:.3f} (> {max_gap}): not used")
+    return {"side": s, "max_batch": hi, "trunk": trunk if heads else None, "heads": heads, "passed": passed,
+            "failed": failed}
+
+
+def _split_head(split: dict, n: int, kw: dict):
+    """The head engine of ``split`` that takes ``n`` photos with keyword arguments ``kw``, or None."""
+    for k, m, engine, _ in split["heads"]:
+        if k is not None and n == k and _one_set(kw, n):
+            return engine
+        if k is None and not kw and 2 <= n <= m:
+            return engine
+    return None
+
+
+def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = MAX_GAP,
+            workspace_gb: int = 4) -> dict:
+    """Run ``model``'s passes through TensorRT engines, one per entry of ``shapes`` (see :func:`plan`), in place.
+
+    Each engine is checked against PyTorch first (:func:`build`) and refused above ``max_gap`` or NaN. A call whose
+    input an engine takes (:meth:`EngineShape.takes`) runs there, in float16 outside autocast; any other runs the model
+    as before. Without a CUDA device or a matching torch-tensorrt nothing changes (a warning says why).
+
+    Returns ``{"engines": [{"shape", "gap", "build_s"}], "refused": [...], "skipped": reason or None}``.
+    """
+    device = next(model.parameters()).device
+    report = {"engines": [], "refused": [], "skipped": None}
+    ok, why = available(device)
+    if not ok:
+        LOG.warning(f"[tensorrt] {why}: the model runs in PyTorch")
+        report["skipped"] = why
+        return report
+    uninstall(model)
+    cache_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir(device)
+    if device.type == "cuda":
+        free_gb = torch.cuda.mem_get_info(device)[0] / 2**30
+        if free_gb < workspace_gb + 2:
+            LOG.warning(f"[tensorrt] {free_gb:.1f} GB free on {device}: the build may run short, and so may other jobs")
+    started, engines, splits = time.perf_counter(), [], []
+    for shape in dict.fromkeys(shapes):
+        t = time.perf_counter()
+        if isinstance(shape, SplitShape):  # a trunk engine and head engines: multiview sets (see the extension below)
+            split = build_split(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, max_gap=max_gap)
+            took = round(time.perf_counter() - t, 1)
+            report["engines"] += [{"shape": name, "gap": round(gap, 4), "build_s": took} for name, gap in split["passed"]]
+            report["refused"] += [{"shape": name, "gap": round(gap, 4), "build_s": took} for name, gap in split["failed"]]
+            if split["heads"]:
+                splits.append(split)
+        else:
+            engine, gap = build(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb)
+            entry = {"shape": str(shape), "gap": round(gap, 4), "build_s": round(time.perf_counter() - t, 1)}
+            if gap <= max_gap:
+                engines.append((shape, engine))
+                report["engines"].append(entry)
+            else:  # NaN too
+                report["refused"].append(entry)
+                LOG.warning(f"[tensorrt] engine {shape} off PyTorch by {gap:.3f} (> {max_gap}): not used")
+                del engine
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    if engines or splits:
+        plain = model.forward
+
+        def forward(x, **kw):
+            if torch.is_tensor(x) and x.dim() == 4:
+                for shape, engine in engines:
+                    if shape.takes(x, kw):
+                        with torch.autocast(x.device.type, enabled=False):
+                            return engine(x.half())
+                n, _, h, w = x.shape
+                for split in splits:  # sets, and batches of independent photos, through the trunk and a head
+                    if h == w == split["side"] and 2 <= n <= split["max_batch"]:
+                        head = _split_head(split, n, kw)
+                        if head is not None:
+                            with torch.autocast(x.device.type, enabled=False):
+                                xh = x.half()
+                                return head(xh, split["trunk"](xh))
+            return plain(x, **kw)
+
+        model.forward = forward
+        model._tensorrt_report = report
+    used = ", ".join(e["shape"] for e in report["engines"]) or "none"
+    LOG.info(f"[tensorrt] engines in use: {used}; refused: {len(report['refused'])}; "
+             f"{time.perf_counter() - started:.0f} s")
+    return report
+
+
+def uninstall(model: torch.nn.Module) -> None:
+    """Back to PyTorch for every pass: the dispatcher and its engines go."""
+    for key in ("forward", "_tensorrt_report"):
+        model.__dict__.pop(key, None)
+
+
+def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_image_side: int | None = None,
+         set_sizes=()) -> list:
+    """The engines a use needs: one photo at ``imgsz`` (snapped to the patch); with ``batch`` > 1, 2 to ``batch``
+    photos; with ``tta`` (an :class:`eomt.tta.TTAConfig`), for each view size of an image up to ``max_image_side``
+    (default ``imgsz``) one photo and 2 to its views in one pass (at most ``tta.batch``); with ``set_sizes``, split
+    engines at ``imgsz`` (a :class:`SplitShape`: one trunk engine, a head engine per set size, and a head for the
+    batches it takes over from the whole-model batch engine)."""
+    ps = int(getattr(model, "patch_size", 14))
+    side = max(ps, (int(imgsz) // ps) * ps)
+    shapes = [EngineShape(side)]
+    if batch > 1:
+        shapes.append(EngineShape(side, max_batch=batch, min_batch=2, opt_batch=batch))
+    if tta is not None:
+        from ..tta import make_views
+
+        big = max(side, int(max_image_side or side))
+        for size, n in collections.Counter(v.size for v in make_views(big, big, side, tta, ps)).items():
+            n = min(n, tta.batch)
+            if size != side:
+                shapes.append(EngineShape(size))
+            if n > 1:
+                shapes.append(EngineShape(size, max_batch=n, min_batch=2, opt_batch=n))
+    if set_sizes:
+        sizes = tuple(sorted(set(set_sizes)))
+        batched = [x for x in shapes if x.side == side and x.max_batch > 1]
+        shapes = [x for x in shapes if x not in batched]
+        head_batch = max((x.max_batch for x in batched), default=0)
+        top = max(head_batch, *sizes)
+        shapes.append(SplitShape(side, max_batch=top, opt_batch=top, head_batch=head_batch, set_sizes=sizes))
+    return list(dict.fromkeys(shapes))

@@ -444,6 +444,38 @@ class EoMT:
         )
         save_checkpoint(ckpt, path)
 
+    # ---------------------------------------------------------------- compile
+    def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 1,
+                augment: bool | dict = False, tiles: bool | int | dict = False, max_image_side: int | None = None,
+                sets: bool | tuple[int, ...] = False, cache_dir: str | Path | None = None,
+                max_gap: float | None = None) -> dict:
+        """Run this model's passes through TensorRT engines (float16) built now for this GPU: one photo at ``imgsz``
+        (the checkpoint's by default), up to ``batch`` photos, the TTA passes ``augment`` / ``tiles`` make on images up
+        to ``max_image_side``, and with ``sets`` multiview sets (True: 2 to max_views photos; a tuple: those sizes),
+        through one trunk engine and a head engine per set size. Each engine is checked against PyTorch first; one
+        that strays is not used. Anything no engine takes runs in PyTorch as before. Needs a CUDA device and
+        ``pip install "attr-eomt[tensorrt]"`` (torch-tensorrt matching your torch). Returns the report of
+        :func:`eomt.engine.tensorrt.install`."""
+        if backend != "tensorrt":
+            raise ValueError(f"backend {backend!r}: only 'tensorrt'")
+        from .engine.predict import max_views
+        from .engine.tensorrt import MAX_GAP, install, plan
+        from .tta import TTAConfig
+
+        m = self.model
+        size = _resolve_imgsz(imgsz, m)
+        cfg = TTAConfig.resolve(augment, tiles)
+        set_sizes = tuple(range(2, max_views(m) + 1)) if sets is True else tuple(sets or ())
+        return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
+                       cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap)
+
+    def uncompile(self) -> None:
+        """Back to PyTorch for every pass (the engines are released)."""
+        from .engine.tensorrt import uninstall
+
+        if self._model is not None:
+            uninstall(self._model)
+
     # ------------------------------------------------------------------- info
     def info(self, *, verbose: bool = True) -> dict:
         """Summarize this model's checkpoint metadata (a model loaded from a checkpoint; :meth:`save` one first)."""
