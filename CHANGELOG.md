@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.2.0 (unreleased)
+## 3.2.0 (2026-12-08)
 
 - **TensorRT** (`EoMT.compile()`, `pip install "attr-eomt[tensorrt]"`): float16 engines for the passes a use makes,
   one photo and batches at the trained size by default, TTA passes with `augment` / `tiles`, multiview sets with
