@@ -1,9 +1,9 @@
 """TensorRT engines for EoMT models (optional extra: ``pip install "attr-eomt[tensorrt]"``).
 
-The same network, its passes run by NVIDIA TensorRT in float16: ~1.9x faster on the model, ~1.5x on a whole predict
-call. :func:`install` builds one engine per input shape a use needs (:func:`plan` lists them), checks each against
-PyTorch on a seeded probe, and swaps the model's ``forward`` for a dispatcher: an input an engine takes runs there,
-anything else runs in PyTorch as before. :func:`uninstall` restores the model.
+The same network, its passes run by NVIDIA TensorRT in float16: ~1.9x faster on the model, ~1.7x on predict's calls.
+:func:`install` builds one engine per input shape a use needs (:func:`plan` lists them), checks each against PyTorch
+on a seeded probe, and swaps the model's ``forward`` for a dispatcher: an input an engine takes runs there, anything
+else runs in PyTorch as before. :func:`uninstall` restores the model.
 
 Engines are float16 (TensorRT has no bfloat16 kernel for the FPN's transposed convolution), built with attention
 decomposed (torch-tensorrt 2.11 otherwise splits the model at the FPN cross-attention and the pieces come out wrong
@@ -12,6 +12,10 @@ one file per engine (about the size of the model's float16 weights), keyed by th
 version, so the next :func:`install` of the same model loads it in seconds instead of building it for a minute. Every
 engine, built or loaded, is checked against PyTorch before it is used. (torch-tensorrt's own engine cache needs
 refittable engines, and its refit cannot map the transposed convolution's bias.)
+
+Checked with torch-tensorrt 2.14 (TensorRT 11.1) and 2.15 with TensorRT 11.5. TensorRT 11.4, the one torch-tensorrt
+2.15 installs, can build wrong engines of a model with the pixel-detail branch (right again with the engine's
+intermediate tensors made outputs: one of its layer fusions); the check refuses them.
 """
 
 from __future__ import annotations

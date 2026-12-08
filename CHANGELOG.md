@@ -18,6 +18,9 @@
     loads; `eomt.engine.tensorrt.report(model)` gives the engines in use and the passes run in TensorRT and in PyTorch.
   - `scripts/tensorrt_check.py best.pt photos/ --tensorrt "<setting>"` checks every use of a setting on your photos:
     detections against float32 beside bfloat16, passes left in PyTorch, reruns, engines from disk, times, memory.
+  - Checked with torch-tensorrt 2.14 (TensorRT 11.1) and 2.15 with TensorRT 11.5. TensorRT 11.4, the one
+    torch-tensorrt 2.15 installs, can build wrong engines of the pixel-detail branch: the check refuses them (those
+    passes run in PyTorch); install TensorRT 11.5 in its place.
 - **The pixel-detail branch, on by default for new trainings** (`ModelConfig.detail_width`, 128): a small CNN on the
   pixels at stride 2 and 4 that every mask prediction reads and that also feeds the FPN's fine level
   (`detail_fine`), a last mask step at 8x the patch grid (`detail_upscale`: 368 px masks at 644 px input) and a

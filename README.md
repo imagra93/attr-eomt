@@ -435,6 +435,12 @@ Off, on, a mapping, `key=value` pairs and JSON are read alike (`eomt.engine.tens
 the load rather than leaving the service in PyTorch without a word. Without a CUDA device or torch-tensorrt the model
 loads in PyTorch with a warning saying why.
 
+Checked on an RTX 5090 with torch 2.14 + torch-tensorrt 2.14 (TensorRT 11.1) and torch 2.15 + torch-tensorrt 2.15
+with TensorRT 11.5. torch-tensorrt 2.15 installs TensorRT 11.4, which can build wrong engines of a model with the
+pixel-detail branch: the check refuses them, with a warning, and those passes run in PyTorch. With torch 2.15, put
+TensorRT 11.5 in its place: `pip install "tensorrt-cu13==11.5.0.63"` (pip warns that torch-tensorrt 2.15 asks for an
+older one; the engines are right and as fast).
+
 ## Checkpoints
 
 A checkpoint is a self-describing `torch.save` dict: the weights plus everything needed to rebuild and run the model
