@@ -160,18 +160,27 @@ class EoMT:
 
     Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model with a pretrained DINOv2 backbone and
     randomly initialised heads) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the
-    size, classes, input size, attribute heads and settings are read from it).
+    size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
+    (``last.pt``) EMA weights instead of its raw ones.
+
+    ``tensorrt`` compiles a checkpoint's model as it loads (:meth:`compile`), in any form a service keeps the setting
+    (:func:`eomt.engine.tensorrt.setting`: on / off, a mapping, ``"batch=1,tiles=on"``); left out, ``$EOMT_TENSORRT``
+    says the same, so a service turns TensorRT on from its environment alone. ``tensorrt=False`` keeps PyTorch.
     """
 
-    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, **build_kwargs):
+    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, ema: bool = False,
+                 tensorrt=None, **build_kwargs):
         self.device = device
         self._ckpt: str | None = None
         self._pretrained = pretrained
         self._build_kwargs = build_kwargs
         if isinstance(model, (str, Path)) and _looks_like_checkpoint(model):
-            self._model = load_model(model, device=device)
+            self._model = load_model(model, device=device, ema=ema)
             self._ckpt = str(model)
             self.size = self._model.size
+            self._compile_at_load(tensorrt)
+        elif ema:
+            raise ValueError("ema=True loads a trainer state's EMA weights: give a checkpoint, not a size")
         elif str(model) in SIZES:
             self.size = str(model)
             self._model = None  # built lazily (no wasted DINOv2 load before train())
@@ -181,15 +190,25 @@ class EoMT:
     # ----------------------------------------------------------- huggingface
     @classmethod
     def from_pretrained(cls, repo_id: str, *, filename: str = "model.pt", revision: str | None = None,
-                        device: str = "auto") -> EoMT:
+                        device: str = "auto", tensorrt=None) -> EoMT:
         """Load a model from a Hugging Face Hub repo (downloaded once, then cached): ``EoMT.from_pretrained(
-        "owner/eomt-l-coco")``. ``revision`` pins a branch, tag or commit; ``filename`` selects the checkpoint."""
+        "owner/eomt-l-coco")``. ``revision`` pins a branch, tag or commit; ``filename`` selects the checkpoint;
+        ``tensorrt`` as in the constructor."""
         self = cls.__new__(cls)
         self.device, self._pretrained, self._build_kwargs = device, True, {}
         self._model = load_model(download_from_hub(f"hf://{repo_id}/{filename}", revision=revision), device=device)
         self._ckpt = f"hf://{repo_id}/{filename}"
         self.size = self._model.size
+        self._compile_at_load(tensorrt)
         return self
+
+    def _compile_at_load(self, value) -> None:
+        """:meth:`compile` with the setting ``value``, else ``$EOMT_TENSORRT``'s, when it is on."""
+        from .engine.tensorrt import ENV, setting
+
+        spec = setting(os.environ.get(ENV) if value is None else value)
+        if spec is not None:
+            self.compile(**spec)
 
     def push_to_hub(self, repo_id: str, *, filename: str = "model.pt", private: bool = True,
                     commit_message: str = "Upload EoMT checkpoint") -> str:
@@ -434,11 +453,53 @@ class EoMT:
             aux_head_arch=m.aux_head_arch, letterbox=bool(getattr(m, "preprocess_letterbox", True)),
             loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
             norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, xview=m.xview_cfg,
-            matcher=m.matcher_cfg, match_thres=m.match_thres,
+            matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
             link_group_by=list(m.link_group_by) if m.link_group_by else None,
             inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
         )
         save_checkpoint(ckpt, path)
+
+    # ---------------------------------------------------------------- compile
+    def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 8,
+                augment: bool | dict = False, tiles: bool | int | dict = False, max_image_side: int | None = None,
+                sets: bool | tuple[int, ...] = False, cache_dir: str | Path | None = None,
+                max_gap: float | None = None, max_mask_gap: float | None = None) -> dict:
+        """Run this model's passes through TensorRT engines (float16) for this GPU: one photo at ``imgsz`` (the
+        checkpoint's by default), 2 to ``batch`` photos (8: :meth:`predict`'s default; 1 = the one-photo engine only),
+        the TTA passes ``augment`` / ``tiles`` make on images up to ``max_image_side``, and with ``sets`` multiview sets
+        (True: 2 to max_views photos; a tuple: those sizes), through one trunk engine and a head engine per set size.
+        Each engine is checked against PyTorch first, its class logits within ``max_gap`` of their largest magnitude
+        and its masks within ``max_mask_gap`` of their mean one (:data:`eomt.engine.tensorrt.MAX_GAP` and
+        ``MAX_MASK_GAP`` by default); one that strays is not used. Anything no engine takes runs in PyTorch as before,
+        with a warning the first time. Engines are kept on disk (``cache_dir``, default ``$EOMT_TENSORRT_CACHE`` or
+        ``~/.cache/attr-eomt/tensorrt``, about the float16 weights' size each): compiling the same model again loads
+        them in seconds. Needs a CUDA device and ``pip install "attr-eomt[tensorrt]"`` (torch-tensorrt matching your
+        torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
+
+        A service gives the same arguments from its config or environment instead: ``EoMT(path, tensorrt=...)`` or
+        ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model."""
+        if backend != "tensorrt":
+            raise ValueError(f"backend {backend!r}: only 'tensorrt'")
+        from .engine.predict import max_views
+        from .engine.tensorrt import MAX_GAP, MAX_MASK_GAP, install, plan
+        from .tta import TTAConfig
+
+        m = self.model
+        size = _resolve_imgsz(imgsz, m)
+        cfg = TTAConfig.resolve(augment, tiles)
+        set_sizes = tuple(range(2, max_views(m) + 1)) if sets is True else tuple(sets or ())
+        if not getattr(m, "xview_cfg", None):  # a single-photo model: no sets to build for
+            set_sizes = ()
+        return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
+                       cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
+                       max_mask_gap=MAX_MASK_GAP if max_mask_gap is None else max_mask_gap)
+
+    def uncompile(self) -> None:
+        """Back to PyTorch for every pass (the engines are released)."""
+        from .engine.tensorrt import uninstall
+
+        if self._model is not None:
+            uninstall(self._model)
 
     # ------------------------------------------------------------------- info
     def info(self, *, verbose: bool = True) -> dict:

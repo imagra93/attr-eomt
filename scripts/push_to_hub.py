@@ -64,7 +64,7 @@ def main() -> None:
 
     from eomt import EoMT
 
-    model = EoMT(args.weights, device="cpu")
+    model = EoMT(args.weights, device="cpu", tensorrt=False)
     url = model.push_to_hub(
         args.repo_id, filename=args.filename, private=args.private,
         commit_message=args.message,

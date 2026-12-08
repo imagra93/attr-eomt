@@ -1,5 +1,64 @@
 # Changelog
 
+## 3.2.0 (2026-12-08)
+
+- **TensorRT** (`EoMT.compile()`, `pip install "attr-eomt[tensorrt]"`): float16 engines for the passes a use makes,
+  one photo and batches at the trained size by default, TTA passes with `augment` / `tiles`, multiview sets with
+  `sets` (a trunk engine and a head engine per set size). The whole model goes in one engine, the pixel-detail branch
+  and the cross-view sublayers included; anything no engine takes runs in PyTorch, with a warning the first time;
+  `uncompile()` goes back to PyTorch.
+  - Each engine is checked against PyTorch before it is used, its class logits, its masks and its other outputs
+    (attribute heads, quality, embeddings), and refused if any strays or is not finite. The outputs are not
+    bit-identical to PyTorch (float16) but no further from float32 than PyTorch's own bfloat16, and bit-identical
+    across reruns and processes.
+  - Engines are kept on disk, in a folder per GPU model and TensorRT version, and loaded by the next compile of the
+    same model in seconds. On the GPU they take their working memory from PyTorch's allocator and share it (EoMT-L
+    with its two default engines: ~2.9 GB in all, 1.5 without).
+  - TensorRT never stops a model from loading: an engine whose build fails (e.g. out of GPU memory) is left out with a
+    warning and its passes run in PyTorch; a cache folder that cannot be written keeps the engines in memory.
+  - A service needs no TensorRT code: `EoMT(path, tensorrt=...)` or `$EOMT_TENSORRT` (`1`, `batch=1,tiles=on`, a
+    mapping or JSON: `compile()`'s arguments, read alike by `eomt.engine.tensorrt.setting`) compiles a checkpoint as it
+    loads; `eomt.engine.tensorrt.report(model)` gives the engines in use and the passes run in TensorRT and in PyTorch.
+  - `scripts/tensorrt_check.py best.pt photos/ --tensorrt "<setting>"` checks every use of a setting on your photos:
+    detections against float32 beside bfloat16, passes left in PyTorch, reruns, engines from disk, times, memory.
+  - Checked with torch-tensorrt 2.11 (TensorRT 10.15), 2.12 (10.16), 2.14 (11.1) and 2.15 with TensorRT 11.5.
+    TensorRT 11.4, the one torch-tensorrt 2.15 installs, can build wrong engines of the pixel-detail branch, so it is
+    not used: the model runs in PyTorch and the warning says to install TensorRT 11.5 in its place
+    (`eomt.engine.tensorrt.BAD_TENSORRT`).
+- **The pixel-detail branch, on by default for new trainings** (`ModelConfig.detail_width`, 128): a small CNN on the
+  pixels at stride 2 and 4 that every mask prediction reads and that also feeds the FPN's fine level
+  (`detail_fine`), a last mask step at 8x the patch grid (`detail_upscale`: 368 px masks at 644 px input) and a
+  deformable cross-attention (Deformable DETR) in every query block, around where the query looks (`detail_deform`).
+  For small and thin objects. `detail_fine` / `detail_upscale` follow the architecture by default (on with the FPN's 2x
+  level, with two mask-head upsampling steps). Checkpoints from before load without it, as they were; a warm start
+  from one adds the branch at zero output, and a warm start from a checkpoint with a branch keeps that one.
+  `detail_width: 0` trains the 3.1 architecture. The checkpoint records the branch (`detail_branch`). **A checkpoint
+  with the branch needs attr-eomt 3.2.0 or later to load** (3.1 refuses its weights): a service that loads one moves
+  to 3.2.0 first; `detail_width: 0` keeps a training loadable by 3.1.
+- **Close-ups of small instances** (`AugConfig.zoom_small_px`, off by default): the close-up (`zoom_prob`,
+  `zoom_scale`) centres on an instance smaller than `zoom_small_px`² at the whole-image view (32: COCO's small); a
+  photo without one is not zoomed. For small objects: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32`.
+- **Warm starts at another input size**: `train.imgsz` different from the checkpoint's resizes its position
+  embeddings; `model.num_upscale_blocks` set on a warm start adds an upscale step.
+- **The deployable checkpoint, written by the trainer**: once the schedule is complete, `weights/final.pt` holds the
+  last epoch's EMA weights (mask-free, LoRA merged), for when the last epoch, not the best validation, is what gets
+  deployed. `EoMT(path, ema=True)`, `load_model(path, ema=True)` and `scripts/export.py --ema` take a trainer state's
+  (`last.pt`) EMA weights instead of its raw ones, for runs from before. Every checkpoint records what its weights are
+  (`weights`: `ema`, `raw`) and the EMA's memory then (`ema_memory`); `best.pt`, `final.pt` and `epoch*.pt` also how
+  they were chosen (`selection`: `best`, `last` for the last epoch's, `epoch`).
+- **The EMA in the log**: how many optimizer steps it averages at the end of the run, and the share of the
+  masked-attention steps in it.
+- **`optim.mask_anneal_span`**: where the masked-attention annealing starts and ends, as fractions of training (default
+  the reference recipe's `[1/6, 5/6]`, split evenly between the query blocks). An earlier end leaves the EMA more
+  mask-free steps.
+- **The same photos and augmentations for every architecture**: with a seed, the train loader draws from its own random
+  generator, not from the global one the model's initialization has used, so runs with the same seed and data see the
+  same batches whatever their modules (with data workers, the default; with `workers: 0` the augmentations still draw
+  from the global generator). A 3.2.0 run does not repeat a 3.1 run's augmentations with the same seed.
+- **Multi-view post-training**: the detail branch's deformable attention trains with the `query_blocks` group and its
+  readouts of the mask with `heads`; its CNN stays frozen, like the FPN.
+- **Refused**: the detail branch's `upscale` with `num_upscale_blocks` other than 2 (its step goes to a fixed 8x grid).
+
 ## 3.1.1 (2026-12-01)
 
 Faster training, validation, data loading and inference, new training options, and fixes from a review of the

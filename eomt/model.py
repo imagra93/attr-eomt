@@ -24,6 +24,7 @@ wrapper around it:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -141,12 +142,21 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(self.embed_dim, self.embed_dim)
         self.out_proj = nn.Linear(self.embed_dim, self.embed_dim)
 
-    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
+                query_span: tuple[int, int] | None = None):
+        """With ``query_span`` ``(nq, start)``, also returns where the first ``nq`` tokens (the queries) look: their
+        attention over the tokens from ``start`` on (the patches), softmax per head then averaged ``(B, nq, P)``."""
         b, n, _ = hidden_states.shape
         shape = (b, n, self.num_heads, self.head_dim)
         q = self.q_proj(hidden_states).view(shape).transpose(1, 2)
         k = self.k_proj(hidden_states).view(shape).transpose(1, 2)
         v = self.v_proj(hidden_states).view(shape).transpose(1, 2)
+        looks = None
+        if query_span is not None:
+            nq, start = query_span
+            with torch.no_grad():
+                scores = torch.matmul(q[:, :, :nq], k[:, :, start:].transpose(-1, -2)).float() * self.scale
+                looks = scores.softmax(-1).mean(1)
         # Same op HF's sdpa path runs: an additive float mask (or None) is added to
         # the scaled QK^T scores. dropout only in training.
         attn = F.scaled_dot_product_attention(
@@ -157,6 +167,8 @@ class Attention(nn.Module):
             dropout_p=self.dropout if self.training else 0.0,
         )
         attn = attn.transpose(1, 2).reshape(b, n, self.embed_dim)
+        if query_span is not None:
+            return self.out_proj(attn), looks
         return self.out_proj(attn)
 
 
@@ -194,14 +206,20 @@ class Layer(nn.Module):
         self.mlp = MLP(config)
         self.layer_scale2 = LayerScale(config)
 
-    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
-        attn = self.attention(self.norm1(hidden_states), attention_mask)
+    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
+                query_span: tuple[int, int] | None = None):
+        """``query_span``: also return where the queries look (:class:`Attention`)."""
+        attn = self.attention(self.norm1(hidden_states), attention_mask, query_span)
+        looks = None
+        if query_span is not None:
+            attn, looks = attn
         attn = self.layer_scale1(attn)
         hidden_states = self.drop_path(attn) + hidden_states
         out = self.norm2(hidden_states)
         out = self.mlp(out)
         out = self.layer_scale2(out)
-        return self.drop_path(out) + hidden_states
+        out = self.drop_path(out) + hidden_states
+        return (out, looks) if query_span is not None else out
 
 
 class LayerNorm2d(nn.LayerNorm):
@@ -240,6 +258,160 @@ class ScaleBlock(nn.Module):
         for block in self.block[:steps]:
             hidden_states = block(hidden_states)
         return hidden_states
+
+
+#: The pixel-detail branch (``EoMTModel(detail_branch=...)``, saved in the checkpoint as ``detail_branch``): its width,
+#: whether it feeds the FPN's fine level (``fine``), whether the final mask gets one more upscale step from its
+#: stride-2 features (``upscale``: masks at 8x the patch grid, 368 x 368 at 644 px), and whether every query block gains
+#: a deformable cross-attention into its stride-4 features and the FPN's fine level (``deform``).
+DEFAULT_DETAIL_BRANCH: dict = {"width": 128, "fine": True, "upscale": False, "deform": False}
+
+
+def check_detail_branch(detail_branch: dict | None, *, fpn_scales, num_upscale_blocks: int | None) -> None:
+    """What the pixel-detail branch needs of the rest of the model, raised as building it would (and
+    :func:`eomt.engine.train.check_train` before a run): ``fine`` adds to the FPN's 2x level, ``upscale`` follows the
+    mask head's 4x (``num_upscale_blocks`` 2; ``None`` = the size presets', 2)."""
+    if not detail_branch:
+        return
+    if detail_branch.get("fine") and 2.0 not in (fpn_scales or ()):
+        raise ValueError("detail_branch fine=True adds to the FPN's 2x level: fpn_scales must include 2.0")
+    if detail_branch.get("upscale") and (num_upscale_blocks or 2) != 2:
+        # its step goes to the stride-2 features' fixed 8x grid: one x2 step only after the head's 4x
+        raise ValueError(f"the detail branch's upscale needs num_upscale_blocks 2 (4x), not {num_upscale_blocks}")
+
+#: The deformable cross-attention's shape: value width, heads, levels' sampling points per head.
+DEFORM_DIM, DEFORM_HEADS, DEFORM_POINTS = 256, 8, 4
+
+
+class DeformableQueryAttention(nn.Module):
+    """One query block's deformable cross-attention (Deformable DETR) into the detail levels: each query samples
+    ``points`` points per head and level around its reference point, at learned offsets (in cells of each level) and
+    with learned weights (softmax over the levels' points). The reference point is where the query looks in its block
+    (the centroid of its attention over the patches). Sampling is ``F.grid_sample`` (bilinear), which TensorRT
+    converts; the output projection starts at zero, so the sublayer starts as the identity."""
+
+    def __init__(self, hidden: int, levels: int, dim: int = DEFORM_DIM, heads: int = DEFORM_HEADS,
+                 points: int = DEFORM_POINTS):
+        super().__init__()
+        self.heads, self.levels, self.points, self.dim = heads, levels, points, dim
+        self.norm = nn.LayerNorm(hidden)
+        self.offsets = nn.Linear(hidden, heads * levels * points * 2)
+        self.weights = nn.Linear(hidden, heads * levels * points)
+        self.out = nn.Linear(dim, hidden)
+        with torch.no_grad():  # Deformable DETR's init: each head's points on a ray of its own, 1..points cells out
+            nn.init.zeros_(self.offsets.weight)
+            theta = torch.arange(heads, dtype=torch.float32) * (2.0 * math.pi / heads)
+            ray = torch.stack([theta.cos(), theta.sin()], -1)
+            ray = ray / ray.abs().max(-1, keepdim=True)[0]
+            grid = ray[:, None, None, :].repeat(1, levels, points, 1)
+            grid = grid * torch.arange(1, points + 1, dtype=torch.float32)[None, None, :, None]
+            self.offsets.bias.copy_(grid.flatten())
+            nn.init.zeros_(self.weights.weight)
+            nn.init.zeros_(self.weights.bias)
+            nn.init.zeros_(self.out.weight)
+            nn.init.zeros_(self.out.bias)
+
+    def forward(self, queries: torch.Tensor, ref: torch.Tensor, values: list[torch.Tensor]) -> torch.Tensor:
+        """``queries`` ``(B, Q, hidden)``; ``ref`` ``(B, Q, 2)``, (x, y) in [0, 1]; ``values`` one map per level,
+        ``(B * heads, dim / heads, H, W)``. Returns the queries plus what they sampled."""
+        b, nq, _ = queries.shape
+        h, lv, pt = self.heads, self.levels, self.points
+        x = self.norm(queries)
+        off = self.offsets(x).view(b, nq, h, lv, pt, 2)
+        w = self.weights(x).view(b, nq, h, lv * pt).softmax(-1).view(b, nq, h, lv, pt)
+        out = None
+        for i, v in enumerate(values):
+            hh, ww = v.shape[-2:]
+            loc = ref[:, :, None, None, :] + off[:, :, :, i] / off.new_tensor([ww, hh])  # (B, Q, heads, P, 2)
+            grid = (2.0 * loc - 1.0).permute(0, 2, 1, 3, 4).reshape(b * h, nq, pt, 2)
+            s = F.grid_sample(v, grid.to(v.dtype), mode="bilinear", padding_mode="zeros", align_corners=False)
+            s = (s * w[:, :, :, i].permute(0, 2, 1, 3).reshape(b * h, 1, nq, pt).to(s.dtype)).sum(-1)
+            out = s if out is None else out + s  # (B * heads, dim / heads, Q)
+        out = out.view(b, h, self.dim // h, nq).permute(0, 3, 1, 2).reshape(b, nq, self.dim)
+        return queries + self.out(out.to(queries.dtype))
+
+
+def _resize(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    if tuple(x.shape[-2:]) == tuple(size):
+        return x
+    return F.interpolate(x, size=tuple(size), mode="bilinear", align_corners=False)
+
+
+class DetailBranch(nn.Module):
+    """Pixels the ViT only sees through 14 px patches: a small CNN on the normalized image, at stride 2 and 4.
+
+    * Every mask prediction reads its stride-4 features: each query projects its mask embedding onto them (``q4``),
+      which is the same as adding a 1 x 1 projection of them to the mask features, at a fraction of the cost.
+    * ``fine``: a 1 x 1 projection of them is added to the FPN's fine level (stride 7), which the queries read.
+    * ``upscale``: the final mask gets one more step, to 8x the patch grid: its logits upsampled x2 (bilinear) plus
+      each query's readout of the stride-2 features (``q2``).
+
+    Every output projection starts at zero, so a model warm-started with the branch begins as its checkpoint (with
+    ``upscale``, its final masks upsampled x2). Plain convs, LayerNorm, GELU and bilinear resizes only: no transposed
+    conv, no attention (TensorRT-friendly)."""
+
+    def __init__(self, hidden: int, width: int = 128, fine: bool = True, upscale: bool = False,
+                 deform_blocks: int = 0, deform_levels: int = 2):
+        super().__init__()
+        if width < 2 or width % 2:
+            raise ValueError(f"detail_branch width must be even and >= 2, got {width}")
+        half = width // 2
+        self.s2 = nn.Sequential(
+            nn.Conv2d(3, half, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(half, half, 3, padding=1), LayerNorm2d(half), nn.GELU(),
+        )
+        self.s4 = nn.Sequential(
+            nn.Conv2d(half, width, 3, stride=2, padding=1), LayerNorm2d(width), nn.GELU(),
+            nn.Conv2d(width, width, 3, padding=1), LayerNorm2d(width), nn.GELU(),
+        )
+        self.q4 = nn.Linear(hidden, width)
+        self.to_fine = nn.Conv2d(width, hidden, 1) if fine else None
+        self.q2 = nn.Linear(hidden, half) if upscale else None
+        # deformable cross-attention of the queries: the values (stride-4 features; the FPN's fine level), projected
+        # once and shared by the query blocks, and one sublayer per block
+        self.deform = None
+        if deform_blocks:
+            self.v4 = nn.Conv2d(width, DEFORM_DIM, 1)
+            self.v_fine = nn.Conv2d(hidden, DEFORM_DIM, 1) if deform_levels > 1 else None
+            self.deform = nn.ModuleList([DeformableQueryAttention(hidden, deform_levels) for _ in range(deform_blocks)])
+        for proj in (self.q4, self.to_fine, self.q2):
+            if proj is not None:
+                nn.init.zeros_(proj.weight)
+                nn.init.zeros_(proj.bias)
+
+    def forward(self, pixel_values: torch.Tensor, grid: tuple[int, int]) -> dict[str, torch.Tensor]:
+        """The branch's features for an input whose patch grid is ``grid``: ``mask`` (stride-4 features on the 4x
+        grid), ``fine`` (the projection added to the FPN's 2x level) and ``mask2`` (stride-2 features on the 8x grid)."""
+        f2 = self.s2(pixel_values)
+        f4 = self.s4(f2)
+        out = {"mask": _resize(f4, (4 * grid[0], 4 * grid[1]))}
+        if self.deform is not None:
+            out["f4"] = f4
+        if self.to_fine is not None:
+            out["fine"] = self.to_fine(_resize(f4, (2 * grid[0], 2 * grid[1])))
+        if self.q2 is not None:
+            out["mask2"] = _resize(f2, (8 * grid[0], 8 * grid[1]))
+        return out
+
+    def deform_values(self, detail: dict[str, torch.Tensor], fine_level: torch.Tensor | None) -> list[torch.Tensor]:
+        """The deformable attention's value maps, ``(B * heads, dim / heads, H, W)``: the stride-4 features and, with
+        two levels, the FPN's fine level."""
+        maps = [self.v4(detail["f4"])]
+        if self.v_fine is not None:
+            maps.append(self.v_fine(fine_level))
+        return [m.reshape(m.shape[0] * DEFORM_HEADS, DEFORM_DIM // DEFORM_HEADS, *m.shape[-2:]) for m in maps]
+
+    def refine(self, mask_logits: torch.Tensor, mask_embed: torch.Tensor, detail: dict[str, torch.Tensor],
+               final: bool) -> torch.Tensor:
+        """Mask logits ``(B, Q, h, w)`` plus each query's readout of the stride-4 features; for the ``final`` mask
+        with ``upscale``, one more step: x2 bilinear plus the readout of the stride-2 features."""
+        feats = _resize(detail["mask"], mask_logits.shape[-2:])
+        mask_logits = mask_logits + torch.einsum("bqc, bchw -> bqhw", self.q4(mask_embed), feats)
+        if final and self.q2 is not None:
+            fine = detail["mask2"]
+            mask_logits = _resize(mask_logits, fine.shape[-2:])
+            mask_logits = mask_logits + torch.einsum("bqc, bchw -> bqhw", self.q2(mask_embed), fine)
+        return mask_logits
 
 
 class MaskHead(nn.Module):
@@ -481,7 +653,8 @@ class CrossViewAttention(nn.Module):
             vv = v[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2)
             rows = x[:, :nq]
             if self.patches:
-                pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(v_n, d, *grid), self.pool, ceil_mode=True)
+                pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(v_n, d, *grid), self.pool,
+                                      ceil_mode=any(side % self.pool for side in grid))  # exportable when it divides
                 pgrid = pooled.shape[-2:]
                 rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [V, Q + P, D]
             qh = a.q_proj(rows).view(v_n, rows.shape[1], h, dh).transpose(1, 2)  # [V, h, R, dh]
@@ -587,6 +760,19 @@ class EoMTEncoder(nn.Module):
             kw = {k: xv[k] for k in ("patches", "pool") if k in xv}
             self.xview = nn.ModuleList([CrossViewAttention(config, **kw) for _ in range(config.num_blocks)])
 
+        # Optional pixel-detail branch (instance family): built only when configured, so a model without it keeps its
+        # state dict. Named ``detail_branch``: ``eomt.detail.*`` was an older pathway that no longer loads.
+        db = getattr(config, "detail_branch", None)
+        self.detail_branch = None
+        if db and family != "detect":
+            if db.get("fine") and 2.0 not in (self.fpn_scales or ()):
+                raise ValueError("detail_branch fine=True adds to the FPN's 2x level: fpn_scales must include 2.0")
+            has_fine = 2.0 in (self.fpn_scales or ())
+            self.detail_branch = DetailBranch(config.hidden_size, int(db["width"]), bool(db.get("fine")),
+                                              bool(db.get("upscale")),
+                                              deform_blocks=config.num_blocks if db.get("deform") else 0,
+                                              deform_levels=2 if has_fine else 1)
+
     # --- loss plumbing (mirrors HF get_loss_dict / get_loss) ----------------
 
     def get_loss_dict(self, masks_queries_logits, class_queries_logits, mask_labels, class_labels,
@@ -616,12 +802,13 @@ class EoMTEncoder(nn.Module):
     # --- prediction heads (mirrors HF predict) ------------------------------
 
     def predict(self, logits: torch.Tensor, grid_size: tuple[int, int] | None = None,
-                upscale_steps: int | None = None):
+                upscale_steps: int | None = None, detail: dict | None = None):
         """Per-query heads. Returns ``(geometry, class_logits)``: mask logits
         ``(B, Q, h, w)`` for the instance family, box preds ``(B, Q, 4)`` for detect.
 
         ``grid_size`` is the actual patch grid of the current input (default: the trained one). ``upscale_steps``
-        limits the mask resolution (``None`` = the full head).
+        limits the mask resolution (``None`` = the full head). ``detail``: the pixel-detail branch's features of this
+        input (:class:`DetailBranch`), when the model has one.
         """
         grid_size = grid_size or self.grid_size
         num_queries = self.config.num_queries
@@ -639,6 +826,8 @@ class EoMTEncoder(nn.Module):
         query_tokens = self.mask_head(query_tokens)
         prefix_tokens = self.upscale_block(prefix_tokens, steps=upscale_steps)
         mask_logits = torch.einsum("bqc, bchw -> bqhw", query_tokens, prefix_tokens)
+        if detail is not None and self.detail_branch is not None:
+            mask_logits = self.detail_branch.refine(mask_logits, query_tokens, detail, final=upscale_steps is None)
         return mask_logits, class_logits
 
     def set_attn_mask_probs(self, probs) -> None:
@@ -681,6 +870,7 @@ class EoMTEncoder(nn.Module):
         neg_weight: torch.Tensor | None = None,
         trunk: torch.Tensor | None = None,
         keep_xview_attn: bool = False,
+        one_set: bool = False,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -690,10 +880,18 @@ class EoMTEncoder(nn.Module):
 
         ``trunk``: the hidden states :meth:`encode_trunk` returned for ``pixel_values``, to run only the query blocks
         (e.g. a set predicted alone and together). ``keep_xview_attn`` keeps each cross-view sublayer's query rows and
-        keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`."""
+        keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`. ``one_set`` makes every photo of the
+        batch one set, as ``set_ids`` all equal would, without reading ids (so the forward exports, e.g. to
+        TensorRT)."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
-        groups = _set_groups(set_ids, pixel_values.device) if self.xview is not None else []
+        if self.xview is None:
+            groups = []
+        elif one_set:
+            n = pixel_values.shape[0]
+            groups = [torch.arange(n, device=pixel_values.device)] if n > 1 else []
+        else:
+            groups = _set_groups(set_ids, pixel_values.device)
         xview_cache = [] if keep_xview_attn and groups else None
         geom_per_layer, class_per_layer = (), ()
         is_detect = self.family == "detect"
@@ -707,6 +905,10 @@ class EoMTEncoder(nn.Module):
         first_query_block = self.num_hidden_layers - self.config.num_blocks
         hidden_states = self.encode_trunk(pixel_values) if trunk is None else trunk
         bank_feats = bank_pos = None
+        detail = self.detail_branch(pixel_values, grid) if self.detail_branch is not None else None
+        deform = detail is not None and self.detail_branch.deform is not None
+        deform_values = None
+        query_span = (nq, nq + self.embeddings.num_prefix_tokens) if deform else None
 
         for idx, layer_module in enumerate(self.layers):
             if idx < first_query_block:
@@ -715,7 +917,16 @@ class EoMTEncoder(nn.Module):
                 if self.fpn_scales:  # the multi-scale bank, built once at the injection point
                     patch = hidden_states[:, self.embeddings.num_prefix_tokens:]  # [B, Hn*Wn, hidden]
                     patch2d = patch.transpose(1, 2).reshape(patch.shape[0], -1, *grid)
-                    bank_feats, bank_pos = self.bank(self.fpn(patch2d))
+                    levels = self.fpn(patch2d)
+                    if detail is not None and "fine" in detail:  # pixel detail into the 2x level
+                        i = self.fpn_scales.index(2.0)
+                        levels = [lv + detail["fine"].to(lv.dtype) if j == i else lv for j, lv in enumerate(levels)]
+                    bank_feats, bank_pos = self.bank(levels)
+                    if deform:
+                        fine_level = levels[self.fpn_scales.index(2.0)] if 2.0 in self.fpn_scales else None
+                        deform_values = self.detail_branch.deform_values(detail, fine_level)
+                elif deform:
+                    deform_values = self.detail_branch.deform_values(detail, None)
                 query = self.query.weight[None, :, :].expand(hidden_states.shape[0], -1, -1).to(hidden_states.device)
                 hidden_states = torch.cat((query, hidden_states), dim=1)
 
@@ -727,25 +938,37 @@ class EoMTEncoder(nn.Module):
                 if training or prob > 0:
                     norm_hidden_states = self.layernorm(hidden_states)
                     if training:  # deep supervision: every query block's prediction
-                        geom, cls = self.predict(norm_hidden_states, grid, None if is_detect else INTERMEDIATE_UPSCALE_STEPS)
+                        geom, cls = self.predict(norm_hidden_states, grid,
+                                                 None if is_detect else INTERMEDIATE_UPSCALE_STEPS, detail)
                         geom_per_layer += (geom,)
                         class_per_layer += (cls,)
                     else:  # masked inference: only the attention mask needs this prediction
                         with torch.no_grad():
-                            geom, _ = self.predict(norm_hidden_states, grid, INTERMEDIATE_UPSCALE_STEPS)
+                            geom, _ = self.predict(norm_hidden_states, grid, INTERMEDIATE_UPSCALE_STEPS, detail)
                     if prob > 0:  # a block whose annealing probability reached 0 builds no mask at all
                         attention_mask = self._build_attention_mask(hidden_states, geom.detach(), prob, grid)
 
-            hidden_states = layer_module(hidden_states, attention_mask)
+            looks = None
+            if deform and in_query_blocks:
+                hidden_states, looks = layer_module(hidden_states, attention_mask, query_span)
+            else:
+                hidden_states = layer_module(hidden_states, attention_mask)
             if self.fpn_scales and in_query_blocks:  # the queries gather fine / coarse context from the bank
                 refined = self.cross_blocks[block_idx](hidden_states[:, :nq], bank_feats, bank_pos)
+                hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
+            if looks is not None:  # the queries sample pixel detail around where they look (deformable attention)
+                ys = (torch.arange(grid[0], device=looks.device, dtype=looks.dtype) + 0.5) / grid[0]
+                xs = (torch.arange(grid[1], device=looks.device, dtype=looks.dtype) + 0.5) / grid[1]
+                cells = torch.stack([xs[None, :].expand(grid[0], -1), ys[:, None].expand(-1, grid[1])], -1).reshape(-1, 2)
+                ref = torch.matmul(looks, cells)  # (B, Q, 2): (x, y) in [0, 1]
+                refined = self.detail_branch.deform[block_idx](hidden_states[:, :nq], ref, deform_values)
                 hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
             if groups and in_query_blocks:  # cross-view: each photo takes what the other photos show
                 hidden_states = self.xview[block_idx](hidden_states, groups, nq, self.embeddings.num_prefix_tokens,
                                                       grid, xview_cache)
 
         sequence_output = self.layernorm(hidden_states)
-        geom_final, class_queries_logits = self.predict(sequence_output, grid)
+        geom_final, class_queries_logits = self.predict(sequence_output, grid, detail=detail)
         quality_logits = None
         if self.quality_head is not None:
             quality_logits = self.quality_head(sequence_output[:, :nq])[..., 0]
@@ -838,6 +1061,7 @@ def build_model(
     fpn_scales: tuple[float, ...] | list[float] | None = None,
     xview: dict | None = None,
     matcher: dict | None = None,
+    detail_branch: dict | None = None,
 ) -> "EoMTModel":
     """Build an :class:`EoMTModel`.
 
@@ -848,7 +1072,8 @@ def build_model(
     enables the multi-scale path (SimpleFPN + query cross-attention); ``None`` = the original single-scale model.
     ``xview`` (see :data:`DEFAULT_XVIEW`) adds the cross-view sublayers that let several photos of one subject be
     predicted together, and ``matcher`` (see :data:`~eomt.matcher.DEFAULT_MATCHER`) the set matcher that links the
-    instances of several photos (:class:`~eomt.matcher.SetMatcher`).
+    instances of several photos (:class:`~eomt.matcher.SetMatcher`). ``detail_branch`` (see
+    :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`; instance only).
     """
     if family not in FAMILIES:
         raise ValueError(f"family={family!r} is not one of {FAMILIES}.")
@@ -868,6 +1093,7 @@ def build_model(
         fpn_scales=fpn_scales,
         xview=xview,
         matcher=matcher,
+        detail_branch=detail_branch,
     )
 
 
@@ -895,6 +1121,7 @@ class EoMTModel(nn.Module):
         fpn_scales: tuple[float, ...] | list[float] | None = None,
         xview: dict | None = None,
         matcher: dict | None = None,
+        detail_branch: dict | None = None,
     ):
         super().__init__()
         self.size = size
@@ -935,8 +1162,14 @@ class EoMTModel(nn.Module):
         self.xview_cfg = {**DEFAULT_XVIEW, **xview} if xview is not None else None  # {}: the defaults
         if self.xview_cfg:
             config.xview = self.xview_cfg
+        self.detail_cfg = {**DEFAULT_DETAIL_BRANCH, **detail_branch} if detail_branch and family != "detect" else None
+        if self.detail_cfg:
+            config.detail_branch = self.detail_cfg
         self.config = config
         self.num_upscale_blocks = int(config.num_upscale_blocks)
+        check_detail_branch(self.detail_cfg, fpn_scales=self.fpn_scales, num_upscale_blocks=self.num_upscale_blocks)
+        #: Upscale steps of the final mask: the head's, plus one with the detail branch's ``upscale``.
+        self.mask_steps = self.num_upscale_blocks + int(bool(self.detail_cfg and self.detail_cfg.get("upscale")))
         self.eomt = EoMTEncoder(config, family=family)
 
         # Per-instance attribute heads. Each reads the per-query embedding — the leading ``num_queries`` rows of the
@@ -978,6 +1211,7 @@ class EoMTModel(nn.Module):
         neg_weight: torch.Tensor | None = None,
         trunk: torch.Tensor | None = None,
         keep_xview_attn: bool = False,
+        one_set: bool = False,
     ):
         out = self.eomt(
             pixel_values=pixel_values,
@@ -989,6 +1223,7 @@ class EoMTModel(nn.Module):
             neg_weight=neg_weight,
             trunk=trunk,
             keep_xview_attn=keep_xview_attn,
+            one_set=one_set,
         )
         training = out.loss is not None
         if self.family == "detect":

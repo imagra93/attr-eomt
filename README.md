@@ -53,6 +53,7 @@ identities = model.match("photos/subject_42/")     # one identity per physical i
 pip install attr-eomt                  # from PyPI
 pip install -e ".[dev]"                # from source (editable; [dev] adds pytest)
 pip install "attr-eomt[track]"         # + OpenCV and supervision, for examples/track.py
+pip install "attr-eomt[tensorrt]"      # + torch-tensorrt, for EoMT.compile (its 2.N goes with torch 2.N)
 ```
 
 Python 3.10+, PyTorch 2.6+. Training and inference run in bf16 on GPUs that support it.
@@ -87,6 +88,11 @@ What differs from the reference EoMT, all on by default and measured on real dat
   grid, and dice is computed on every GT pixel — so instances of a few pixels are matched and supervised.
 - **A multi-scale pyramid** (ViTDet-style FPN) that the queries cross-attend to.
 - **Scores that rank masks by quality**: IoU-aware class targets and a mask-quality head (Mask Scoring R-CNN).
+- **A pixel-detail branch** (3.2.0): a small CNN on the pixels, at stride 2 and 4, that every mask prediction reads
+  and that also feeds the pyramid's fine level; a last mask step at 8x the patch grid (368 px masks at 644 px input);
+  and in every query block a deformable cross-attention (Deformable DETR) into its features, around where the query
+  looks. It is for small and thin objects. New trainings get it (`model.detail_width: 0` leaves it out); a warm start
+  from a checkpoint without it adds it at zero output, and checkpoints from before it load without it.
 
 ---
 ## Factorizing the label space
@@ -188,10 +194,10 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
 | `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
-| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
-| `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `freeze_blocks` |
+| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
+| `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
-| `aug` | the augmentation (`AugConfig`) |
+| `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default) |
 | `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, below) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
@@ -261,7 +267,8 @@ sets first take those that show one of its linked instances). The horizontal fli
 right never mix within a subject. `p_hard` makes the anchor hard to read alone (shrunk, degraded, a close-up or
 occluded) while its companions stay as they are, so the evidence has to come from them. `trainable` also takes
 `{group or parameter-name prefix: LR multiplier}` (groups `xview`, `matcher`, `lora`, `query_blocks`, `heads`; e.g.
-`{xview: 1.0, aux_heads.price: 0.0}`).
+`{xview: 1.0, aux_heads.price: 0.0}`). The detail branch's deformable attention trains with `query_blocks` and its
+readouts of the mask with `heads`; its CNN stays frozen, like the FPN.
 
 When your application predicts fixed groups of photos (decided before the model sees them), train on those groups:
 `sets: {groups: <image field>, p_random: 0.25}` makes the photos of a subject sharing that field's value one set (split
@@ -336,9 +343,18 @@ layer-wise LR decay `0.8` (the top ViT block at the full LR: the last blocks pro
 sixth of training is mask-free, and an EMA of the weights. `epochs=12` is the official COCO instance recipe.
 
 Validation runs in the regime the model is trained in (masked attention at the epoch's annealing), so `best.pt` — the
-EMA weights, mask-free — is only chosen once the annealing is over. `last.pt` (the trainer state) is written before
-each validation, so a crash there costs only the validation. Every checkpoint records its epoch, metrics row and the
-resolved run, with the warm-start weights and the data files and their SHA-256.
+EMA weights, mask-free — is only chosen once the annealing is over. When the schedule is complete, `final.pt` holds the
+last epoch's EMA weights (mask-free, LoRA merged): the checkpoint to deploy when the rule is the last epoch, not the
+best validation. `last.pt` (the trainer state) is written before each validation, so a crash there costs only the
+validation; `EoMT("last.pt", ema=True)` (or `scripts/export.py --ema`) takes its EMA weights instead of the raw ones.
+Every checkpoint records its epoch, metrics row and the resolved run, with the warm-start weights and the data files
+and their SHA-256, how its weights were chosen (`selection`: `best`, `last`, `epoch`), what they are (`weights`: `ema`
+or `raw`) and the EMA's memory then (`ema_memory`, in optimizer steps).
+
+The EMA's memory grows with the run (`ema_decay` is ramped over `ema_tau` steps), so the log states what it averages at
+the end, and how much of it the masked-attention steps weigh: with the defaults, about `exp(-T / 60,000)` for a run of
+`T` optimizer steps, over half below ~40,000. When that share is large, `optim.mask_anneal_span` (default `[1/6, 5/6]` of training, split evenly between the query blocks) can end
+the annealing earlier, e.g. `[0.1667, 0.6667]`, or a lower `ema_decay` can shorten the memory.
 
 A **short fine-tune** wants its own recipe: a lower `optim.lr0`, a shorter `optim.warmup_steps`, a lower
 `optim.ema_decay`, and `optim.mask_anneal: false` for a model deployed mask-free.
@@ -369,6 +385,71 @@ m.save("best_bf16.pt", dtype="bf16")                       # half the file, the 
 photo's resolution; the network runs in bf16 on a GPU (`amp=False`: fp32). What the library reports goes to the
 standard `eomt` logger (stdout): `logging.getLogger("eomt").setLevel(logging.WARNING)` silences it.
 
+### TensorRT
+
+```python
+m = EoMT("best.pt")
+m.compile()                              # engines for one photo and batches of 2-8 at the trained size
+m.predict("folder/")                     # the same calls; the network passes run in TensorRT
+m.compile(tiles=True, max_image_side=2048)   # + the passes tiled inference makes on photos up to that side
+m.compile(sets=True)                     # a multiview model: sets of 2 to max_views photos (trunk + head engines)
+m.uncompile()                            # back to PyTorch
+```
+
+`compile` builds float16 engines for the passes a use makes (a 2.0x faster forward for EoMT-L at 644 px on an
+RTX 5090, 1.5x for a set of 4 photos), checks each against PyTorch on a seeded probe and refuses one whose class
+logits, masks or other outputs (attribute heads, quality, embeddings) stray or are not finite (the masks too: the
+pixel-detail branch only feeds them; limits `max_gap` / `max_mask_gap`), and swaps the model's forward for a
+dispatcher: a pass an engine takes runs there, any other runs in PyTorch as before,
+with a warning the first time. Every module of the model goes in one engine, the pixel-detail branch and the
+cross-view sublayers included. Engines are kept on disk, one file per engine about the size of the float16 weights
+(under `cache_dir`, `$EOMT_TENSORRT_CACHE` or `~/.cache/attr-eomt/tensorrt`, a folder per GPU model and TensorRT
+version, so machines sharing it never load each other's): compiling the same model again loads them in seconds instead
+of a minute or so per engine. On the GPU each engine holds its own
+float16 weights beside the PyTorch model's and takes its working memory from PyTorch's allocator at each call, so the
+engines share it: EoMT-L at 644 px with the one-photo and batch engines takes about 2.9 GB on an RTX 5090, against 1.5
+GB in PyTorch alone (a multiview model with its set engines too, about 3.8 GB).
+
+float16 engines are not bit-identical to PyTorch, whose own bfloat16 (predict's default) is not to float32 either:
+against float32, TensorRT's detections move about as much as bfloat16's or less. They are bit-identical from run to
+run and between the engines built and the same engines loaded from disk, so every process of a machine gives the same
+outputs. `scripts/tensorrt_check.py best.pt photos/ --tensorrt "<setting>"` checks it on your photos, in every use the
+setting covers: the detections against float32's beside bfloat16's, the passes that ran in PyTorch (any: a use the
+setting misses), reruns and engines from disk bit-identical, the time of each and the GPU memory the engines take.
+
+A service sets the same arguments from its config or its environment, with no TensorRT code of its own:
+
+```bash
+EOMT_TENSORRT=1                                          # every checkpoint EoMT(...) loads: compile()'s defaults
+EOMT_TENSORRT="batch=1,tiles=on,max_image_side=2048"     # compile()'s arguments as key=value pairs (or JSON)
+EOMT_TENSORRT="sets=on"                                  # multiview sets too (a single-photo model ignores it)
+```
+
+```python
+from eomt.engine.tensorrt import report
+
+m = EoMT("best.pt", tensorrt={"batch": 1, "tiles": True})   # from a service's YAML; wins over $EOMT_TENSORRT
+m = EoMT("best.pt", tensorrt=False)                          # PyTorch, whatever the environment says
+report(m.model)                                              # the engines in use (None: PyTorch), for the log
+```
+
+Off, on, a mapping, `key=value` pairs and JSON are read alike (`eomt.engine.tensorrt.setting`); an unknown key stops
+the load rather than leaving the service in PyTorch without a word. Without a CUDA device or torch-tensorrt the model
+loads in PyTorch with a warning saying why, and TensorRT never stops a load: an engine whose build fails (e.g. out of
+GPU memory) is left out with a warning (`report(...)["failed"]`) and its passes run in PyTorch; a cache folder that
+cannot be written keeps the engines in memory.
+
+Checked on an RTX 5090 with torch 2.11, 2.12 and 2.14, each with its torch-tensorrt (TensorRT 10.15, 10.16 and 11.1;
+with 2.11 the engines take about twice the GPU memory), and torch 2.15 + torch-tensorrt 2.15 with TensorRT 11.5.
+torch-tensorrt 2.15 installs TensorRT 11.4, which can build wrong engines of a model with the pixel-detail branch, so
+`compile` does not use it: the model runs in PyTorch, with a warning saying so. Put TensorRT 11.5 in its place:
+`pip install "tensorrt-cu13==11.5.0.63"` (pip warns that torch-tensorrt 2.15 asks for 11.4; the engines are right and
+as fast), or in a uv project `[tool.uv] override-dependencies = ["tensorrt-cu13==11.5.0.63",
+"tensorrt-cu13-bindings==11.5.0.63", "tensorrt-cu13-libs==11.5.0.63"]`. attr-eomt cannot pin it for you: each
+torch-tensorrt pins its own TensorRT, and a requirement outside that range makes pip fail or go back to an old torch.
+Pin torch-tensorrt to your torch's minor version (`"torch-tensorrt==2.14.*"` with torch 2.14), or pip may move torch to
+reach the newest.
+
 ## Checkpoints
 
 A checkpoint is a self-describing `torch.save` dict: the weights plus everything needed to rebuild and run the model
@@ -395,7 +476,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 
 - Pretrained COCO weights on the Hugging Face Hub (`EoMT.from_pretrained` is in place), a runnable sample dataset, and a
   public multi-photo dataset for `multiview` and matching.
-- ONNX / TensorRT export.
+- ONNX export.
 
 ## License
 

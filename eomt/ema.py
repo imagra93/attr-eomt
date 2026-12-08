@@ -41,11 +41,19 @@ class ModelEMA:
         if device is not None:
             self.module.to(device)
 
+    def decay_at(self, updates: int) -> float:
+        """The decay of update number ``updates`` (the ramp)."""
+        return self.decay * (1.0 - math.exp(-updates / self.tau)) if self.tau > 0 else self.decay
+
+    def memory(self, updates: int | None = None) -> float:
+        """The average's memory in updates, ``1 / (1 - d)``, now or at update number ``updates``."""
+        return 1.0 / max(1e-12, 1.0 - self.decay_at(self.updates if updates is None else updates))
+
     @torch.no_grad()
     def update(self, model) -> None:
         """Pull one EMA step from the live ``model`` (call once per optimizer step)."""
         self.updates += 1
-        d = self.decay * (1.0 - math.exp(-self.updates / self.tau)) if self.tau > 0 else self.decay
+        d = self.decay_at(self.updates)
         src = _unwrap(model)
         for ema_p, p in zip(self.module.parameters(), src.parameters()):
             if p.requires_grad:  # a frozen parameter never moves: averaging it would only add rounding drift

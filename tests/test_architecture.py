@@ -3,6 +3,8 @@ gate and bf16 inference (CPU, no network). The HF-parity of the default model is
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -410,6 +412,45 @@ def test_save_epochs_keeps_the_ema_weights_of_chosen_epochs(tmp_path, monkeypatc
     assert back.nc == 1
 
 
+def test_the_last_epoch_is_written_as_final_pt_and_each_checkpoint_says_how_it_was_chosen(tmp_path):
+    from eomt.engine.train import train
+
+    kw = _quick(tmp_path, name="f", optim={"warmup_steps": (1, 1)})
+    kw.update(val_images=kw["train_images"], val_json=kw["train_json"])
+    res = train(epochs=2, **kw)
+    final, last = (torch.load(res[k], weights_only=True) for k in ("final", "last"))
+    assert final["epoch"] == 1 and final["selection"] == "last" and final["weights"] == "ema" and final["ema_memory"] >= 1
+    assert "optimizer" not in final and "ema" not in final
+    assert last["weights"] == "raw" and "selection" not in last and "ema" in last
+    if res["best"]:
+        assert torch.load(res["best"], weights_only=True)["selection"] == "best"
+    # final.pt is the trainer state's EMA, which load_model(ema=True) takes; the raw weights differ
+    ema = load_model(res["last"], device="cpu", ema=True)
+    assert ema.meta["weights"] == "ema"
+    want = load_model(res["final"], device="cpu").state_dict()
+    assert all(torch.equal(want[k], v) for k, v in ema.state_dict().items())
+    raw = load_model(res["last"], device="cpu").state_dict()
+    assert not all(torch.equal(want[k], v) for k, v in raw.items())
+    with pytest.raises(ValueError, match="no EMA"):
+        load_model(res["final"], device="cpu", ema=True)
+    folder = load_model(Path(res["weights_dir"]).parent, device="cpu", ema=True)  # a run folder: its last.pt's EMA
+    assert all(torch.equal(want[k], v) for k, v in folder.state_dict().items())
+    # a run stopped before the end of its schedule has no final.pt
+    kw["name"] = "g"
+    assert train(epochs=3, stop_after_epochs=1, **kw)["final"] is None
+    kw["name"] = "f"  # nor has one stopped early in the folder of a run that had one: that one is not this run's
+    assert train(epochs=3, stop_after_epochs=1, **kw)["final"] is None and Path(res["final"]).is_file()
+
+
+def test_the_ema_memory():
+    from eomt.ema import ModelEMA
+
+    ema = ModelEMA(torch.nn.Linear(2, 2), decay=0.9999, tau=2000)
+    assert ema.memory(10**6) == pytest.approx(10_000, rel=1e-6)  # ramped: 1 / (1 - decay)
+    assert ema.memory(13_422) == pytest.approx(780, rel=0.05)     # a short run: the ramp sets it
+    assert ema.memory(0) == 1.0
+
+
 def test_save_epochs_values():
     from eomt.engine.train import _save_epoch_set
 
@@ -448,6 +489,7 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
     out = check_train(path, model="s", save_epochs=2)
     assert out["size"] == "s" and out["epochs"] == 4 and out["save_epochs"] == [1, 3]
     assert out["optim"]["lr0"] == 5e-5 and out["val"]["interval"] == 2 and out["init_weights"] is None
+    assert out["imgsz"] == 644  # resolved as train() would: the default size
     assert not (tmp_path / "runs").exists()                                  # nothing written
     with pytest.raises(ValueError, match="unknown keys"):
         check_train(_run_yaml(tmp_path / "a", optim={"lr00": 1}), model="s")
@@ -463,6 +505,10 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
         check_train(path, model="s", multiview={"xview": True})
     with pytest.raises(ValueError, match="outside"):
         check_train(path, model="s", save_epochs=[4])
+    with pytest.raises(ValueError, match="num_upscale_blocks 2"):  # what building the model would refuse
+        check_train(_run_yaml(tmp_path / "c", model={"detail_upscale": True, "num_upscale_blocks": 3}), model="s")
+    with pytest.raises(ValueError, match="must include 2.0"):
+        check_train(_run_yaml(tmp_path / "d", model={"detail_fine": True, "fpn_scales": None}), model="s")
 
 
 def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
@@ -473,4 +519,5 @@ def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
     save_checkpoint(wrap_checkpoint(build_model("s", nc=1, imgsz=112).state_dict(), size="s", nc=1, imgsz=112,
                                     names={0: "object"}), ck)
     path = _run_yaml(tmp_path / "b", train={"epochs": 2, "init_weights": str(ck)})
-    assert check_train(path)["init_weights"] == str(ck)
+    out = check_train(path)
+    assert out["init_weights"] == str(ck) and out["imgsz"] is None  # a warm start without one: the checkpoint's

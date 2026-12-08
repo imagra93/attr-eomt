@@ -48,7 +48,8 @@ from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig, build_val_transform
 from ..device import gpu_ids, resolve_device
 from ..ema import ModelEMA
-from ..model import DEFAULT_FPN_SCALES, DEFAULT_XVIEW, build_model, load_dinov2_backbone
+from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, check_detail_branch,
+                     load_dinov2_backbone)
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
@@ -88,6 +89,15 @@ class ModelConfig:
 
     ``fpn_scales``: the multi-scale pyramid read by the queries (``None`` = the original single-scale EoMT).
     ``num_upscale_blocks``: mask-head upsampling steps (``None`` = the size preset's, 2; 3 gives finer masks).
+    ``detail_width``: the pixel-detail branch (:class:`~eomt.model.DetailBranch`; on by default, ``0`` or ``None`` =
+    off): a small CNN on the pixels, at stride 2 and 4, read by every mask prediction; ``detail_fine`` also adds it to
+    the FPN's fine level, ``detail_upscale`` gives the final mask one more step (8x the patch grid) from its stride-2
+    features, and ``detail_deform`` gives every query block a deformable cross-attention (Deformable DETR) into its
+    stride-4 features and the FPN's fine level, around where each query looks. ``detail_fine`` / ``detail_upscale``
+    ``None`` (the default) = on when the architecture has room for them: an FPN with its 2x level, two mask-head
+    upsampling steps. A warm start takes ``num_upscale_blocks`` from here when it is set; it keeps its checkpoint's
+    detail branch when the checkpoint has one, else adds the one set here (``0`` = none). What fits loads; the rest
+    starts fresh: a new upscale step, the branch at zero output. Checkpoints from before the branch load without it.
     The loss weights are those of the reference recipe; ``iou_aware_cls`` trains a matched query's class probability
     towards ``(1 + mask IoU) / 2`` so the score ranks masks by quality, and ``quality_weight > 0`` adds a head that
     predicts each mask's IoU (Mask Scoring R-CNN). ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
@@ -108,9 +118,23 @@ class ModelConfig:
     aux_head_layers: int = 2
     aux_head_hidden: int | None = None
     aux_head_dropout: float = 0.0
+    detail_width: int | None = 128
+    detail_fine: bool | None = None
+    detail_upscale: bool | None = None
+    detail_deform: bool = True
 
     def __post_init__(self) -> None:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
+
+    def detail_branch(self, fpn_scales: tuple[float, ...] | None = None,
+                      num_upscale_blocks: int | None = None) -> dict | None:
+        """The branch for a model with this FPN and mask-head depth (``None`` = the size presets', 2)."""
+        if not self.detail_width:
+            return None
+        fine = self.detail_fine if self.detail_fine is not None else 2.0 in (fpn_scales or ())
+        upscale = self.detail_upscale if self.detail_upscale is not None else (num_upscale_blocks or 2) == 2
+        return {"width": int(self.detail_width), "fine": bool(fine), "upscale": bool(upscale),
+                "deform": bool(self.detail_deform)}
 
     def loss_weights(self, family: str) -> dict:
         keys = ("no_object_weight", "class_weight") + (
@@ -138,8 +162,10 @@ class OptimConfig:
     Gradients are clipped to ``clip_norm``. ``ema``: the validated and exported weights are an exponential moving
     average (``ema_decay``, ramped up over ``ema_tau`` steps). ``mask_anneal``: masked attention is annealed away block by
     block over the run, as in the reference recipe (the last sixth is mask-free); ``False`` trains mask-free from the
-    first step, e.g. to fine-tune a model deployed mask-free. A short fine-tune wants a lower ``lr0``, a shorter
-    warmup and a lower ``ema_decay``."""
+    first step, e.g. to fine-tune a model deployed mask-free. ``mask_anneal_span``: the fractions of training the
+    annealing starts and ends at (default the reference recipe's 1/6 and 5/6), split evenly between the query blocks;
+    an earlier end leaves more mask-free steps for the EMA before the end. A short fine-tune wants a lower ``lr0``, a
+    shorter warmup and a lower ``ema_decay``."""
 
     lr0: float = 1e-4
     weight_decay: float = 0.05
@@ -152,6 +178,7 @@ class OptimConfig:
     ema_decay: float = 0.9999
     ema_tau: float = 2000.0
     mask_anneal: bool = True
+    mask_anneal_span: tuple[float, float] = (1 / 6, 5 / 6)
     #: Freeze the patch embedding and the first ``freeze_blocks`` ViT blocks (0: none). With ``llrd`` they learn little
     #: anyway (block 0 at ``llrd ** 23`` of the head's LR: 0.6 % at 0.8); frozen, they need no backward, no optimizer
     #: state and no stored activations. Only blocks below the query blocks; not with ``multiview`` (``trainable``).
@@ -163,6 +190,10 @@ class OptimConfig:
         self.warmup_steps = tuple(int(x) for x in self.warmup_steps)
         if len(self.warmup_steps) != 2:
             raise ValueError("optim.warmup_steps must be (head_steps, vit_steps)")
+        self.mask_anneal_span = tuple(float(x) for x in self.mask_anneal_span)
+        if len(self.mask_anneal_span) != 2 or not 0 <= self.mask_anneal_span[0] < self.mask_anneal_span[1] <= 1:
+            raise ValueError(f"optim.mask_anneal_span must be (start, end) with 0 <= start < end <= 1, "
+                             f"got {self.mask_anneal_span}")
 
 
 @dataclass
@@ -346,13 +377,16 @@ def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: flo
     return opt
 
 
-#: Parameter groups of a multi-view post-training -> name prefixes (the query blocks are added per model).
+#: Parameter groups of a multi-view post-training -> name prefixes (the query blocks are added per model). The detail
+#: branch: its deformable attention goes with the query blocks it lives in, its readouts of the mask with the heads; its
+#: CNN stays frozen, like the FPN.
 _MULTIVIEW_GROUPS = {
     "xview": ("eomt.xview.",),
     "matcher": ("matcher.",),
-    "query_blocks": ("eomt.cross_blocks.", "eomt.query."),
+    "query_blocks": ("eomt.cross_blocks.", "eomt.query.", "eomt.detail_branch.deform.", "eomt.detail_branch.v4.",
+                     "eomt.detail_branch.v_fine."),
     "heads": ("eomt.class_predictor.", "eomt.mask_head.", "eomt.upscale_block.", "eomt.quality_head.",
-              "eomt.layernorm.", "aux_heads."),
+              "eomt.layernorm.", "aux_heads.", "eomt.detail_branch.q4.", "eomt.detail_branch.q2."),
 }
 
 
@@ -421,11 +455,23 @@ EOMT_MASK_ANNEAL_START = (1 / 6, 2 / 6, 3 / 6, 4 / 6)
 EOMT_MASK_ANNEAL_END = (2 / 6, 3 / 6, 4 / 6, 5 / 6)
 
 
-def _attn_mask_probs(it: int, total_iters: int, power: float = 0.9) -> list[float]:
+def _attn_mask_windows(span=None) -> list[tuple[float, float]]:
+    """The query blocks' annealing windows (fractions of training): ``span`` = (start, end) split evenly between them;
+    the reference recipe's windows when ``span`` is ``None`` or theirs."""
+    ref = (EOMT_MASK_ANNEAL_START[0], EOMT_MASK_ANNEAL_END[-1])
+    if span is None or tuple(span) == ref:  # exactly the reference fractions, not a recomputed split
+        return list(zip(EOMT_MASK_ANNEAL_START, EOMT_MASK_ANNEAL_END))
+    a, b = span
+    n = len(EOMT_MASK_ANNEAL_START)
+    edges = [a + (b - a) * i / n for i in range(n + 1)]
+    return list(zip(edges[:-1], edges[1:]))
+
+
+def _attn_mask_probs(it: int, total_iters: int, power: float = 0.9, span=None) -> list[float]:
     """Masked-attention probability of every query block at iteration ``it``: 1 until the start of the block's window,
-    ``(1 - progress) ** power`` inside it, 0 after it."""
+    ``(1 - progress) ** power`` inside it, 0 after it. ``span``: as :func:`_attn_mask_windows`."""
     out = []
-    for a, b in zip(EOMT_MASK_ANNEAL_START, EOMT_MASK_ANNEAL_END):
+    for a, b in _attn_mask_windows(span):
         start, end = a * total_iters, b * total_iters
         out.append(1.0 if it < start else 0.0 if it >= end else (1.0 - (it - start) / max(1.0, end - start)) ** power)
     return out
@@ -764,7 +810,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, epochs, inferenc
     acfg, vcfg = _section(AuxConfig, aux, "aux"), _section(ValConfig, val, "val")
     mv = None if multiview is None else _section(MultiviewConfig, multiview, "multiview")
     aug_cfg = AugConfig.resolve(aug)
-    if imgsz % PATCH_SIZE or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
+    if (imgsz and imgsz % PATCH_SIZE) or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
         raise ValueError(f"imgsz={imgsz} and val.imgsz={vcfg.imgsz} must be divisible by {PATCH_SIZE} (DINOv2 grid)")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
@@ -781,7 +827,8 @@ def check_train(**kw) -> dict:
     section as :func:`train` checks it (unknown keys, bad values, conflicts), and the files it reads (the data, the
     checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded). Raises on the first
     problem, else returns the run's settings as :func:`train` would record them (``args.yaml``) before the data:
-    ``size``, ``family``, ``imgsz``, ``epochs``, ``save_epochs``, the start checkpoint and each section."""
+    ``size``, ``family``, ``imgsz`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start checkpoint and
+    each section."""
     params = inspect.signature(train).parameters
     unknown = sorted(set(kw) - set(params))
     if unknown:
@@ -796,6 +843,10 @@ def check_train(**kw) -> dict:
         init_weights=a["init_weights"], save_epochs=a["save_epochs"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
         raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
+    if not (a["init_weights"] or a["resume"]) and a["family"] != "detect":
+        # a new model's architecture is the model section's: its detail branch can be checked now
+        check_detail_branch(mcfg.detail_branch(mcfg.fpn_scales, mcfg.num_upscale_blocks),
+                            fpn_scales=mcfg.fpn_scales, num_upscale_blocks=mcfg.num_upscale_blocks)
     if mv is not None and a["train_transform"] is not None:
         raise ValueError("multiview uses the built-in augmentation: train_transform is not supported")
     for key, want_dir in (("train_images", True), ("train_json", False), ("val_images", True), ("val_json", False)):
@@ -810,7 +861,11 @@ def check_train(**kw) -> dict:
             start = str(resolve_checkpoint(a[key], prefer=prefer))  # FileNotFoundError when it is not there
         elif a[key]:
             start = str(a[key])
-    return {"size": a["size"], "family": a["family"], "imgsz": a["imgsz"], "epochs": a["epochs"],
+    # the input size as train() resolves it; None: the start checkpoint's (a resume, a multi-view post-training, or a
+    # warm start without one given)
+    imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
+             None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
+    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "epochs": a["epochs"],
             "save_epochs": sorted(keep_epochs) or None, "resume" if a["resume"] else "init_weights": start,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
             "aug": aug_cfg.to_dict() if a["train_transform"] is None else "custom train_transform",
@@ -825,7 +880,7 @@ def train(
     val_json: str | None = None,
     size: str = "l",
     family: str = "instance",
-    imgsz: int = DEFAULT_IMAGE_SIZE,
+    imgsz: int | None = None,
     epochs: int = 12,
     batch: int = 4,
     nominal_batch: int = 16,
@@ -869,13 +924,17 @@ def train(
 
     The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``
     and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written before each validation, so a crash
-    there costs only the validation) and ``best.pt`` (the EMA weights, mask-free, of the best validation on
-    ``val.best_key``; only once the masked-attention annealing is over, so it runs as predict runs it). ``save_epochs``
+    there costs only the validation), ``best.pt`` (the EMA weights, mask-free, of the best validation on
+    ``val.best_key``; only once the masked-attention annealing is over, so it runs as predict runs it) and, once the
+    schedule is complete, ``final.pt`` (the last epoch's EMA weights, mask-free, LoRA merged: the checkpoint to deploy
+    when the last epoch, not the best validation, is the rule). ``save_epochs``
     also keeps the EMA weights of chosen epochs, as ``best.pt`` is stored, in ``weights/epoch<N>.pt``: a list of epochs
     (numbered from 0, as ``metrics.csv`` and the log number them) or ``k``, every ``k``-th epoch (``k - 1``,
     ``2k - 1``, ...), so that models can be compared on a test the validation does not stand for. Every checkpoint
     records its epoch, metrics row and the resolved run, with the warm-start weights and the data files and their
-    SHA-256 (``run_config.provenance``). :func:`check_train` checks the same settings without training.
+    SHA-256 (``run_config.provenance``), and how its weights were chosen (``selection``: ``best``, ``last`` or
+    ``epoch``), what they are (``weights``: ``ema`` or ``raw``) and the EMA's memory then (``ema_memory``, in optimizer
+    steps). :func:`check_train` checks the same settings without training.
     """
     gpus = gpu_ids(device)
     if len(gpus) > 1 and not dist.is_initialized():  # one process per GPU, each running this function on its own
@@ -912,9 +971,13 @@ def train(
         init_ckpt = migrate_checkpoint(load_raw(init_path))
     src = resume_ckpt if resume_ckpt is not None else init_ckpt
     if src is not None:
-        size, family, imgsz = src["size"], src["task"], int(src["imgsz"])
+        # a warm start trains at the imgsz given (its position embeddings resized); a resume or a multi-view
+        # post-training, and a warm start without one, at its checkpoint's
+        size, family = src["size"], src["task"]
+        imgsz = int(src["imgsz"]) if resume or multiview is not None or not imgsz else int(imgsz)
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
+    imgsz = int(imgsz or DEFAULT_IMAGE_SIZE)
     is_detect = family == "detect"
     if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
         run_dir = Path(resume_path).parent.parent  # a resume continues in the run's own folder
@@ -927,11 +990,21 @@ def train(
     # a warm start keeps its checkpoint's architecture and takes the loss weights of the model section
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
+    detail_branch, own_branch = None, False
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
-        fpn_scales, num_upscale_blocks = src.get("fpn_scales"), src.get("num_upscale_blocks")
+        fpn_scales = src.get("fpn_scales")
+        warm = not resume and mv is None  # a warm start: the model section may add an upscale step or the detail branch
+        if not (warm and mcfg.num_upscale_blocks is not None):
+            num_upscale_blocks = src.get("num_upscale_blocks")
+        # the checkpoint's detail branch stays, except on a warm start from one without it (the model section's is
+        # added) or with the branch set off (0): a resume and a multi-view post-training keep their checkpoint's
+        if not warm or (src.get("detail_branch") and mcfg.detail_width):
+            detail_branch, own_branch = src.get("detail_branch"), True
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
+    if not own_branch and not is_detect:  # the branch is the instance family's
+        detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
     mask_anneal = ocfg.mask_anneal and not is_detect and mv is None
     if mv is not None:
         if src is None or is_detect:
@@ -971,8 +1044,11 @@ def train(
                                     if aux_specs else ""))
     drop_last = len(train_ds) >= batch * world  # a dataset smaller than one batch trains on a partial one
     sampler = DistributedSampler(train_ds, shuffle=True, seed=seed or 0, drop_last=drop_last) if world > 1 else None
+    # with a seed, the loader draws from its own RNG (the photo order without DDP, the workers' augmentation seeds), not
+    # from the global one the model's init has consumed: every architecture sees the same photos and augmentations
+    loader_rng = torch.Generator().manual_seed(seed + rank()) if seed is not None else None
     train_loader = DataLoader(
-        train_ds, batch_size=batch, shuffle=sampler is None, sampler=sampler, num_workers=workers,
+        train_ds, batch_size=batch, shuffle=sampler is None, sampler=sampler, num_workers=workers, generator=loader_rng,
         collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda", drop_last=drop_last,
         persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None,
         timeout=LOADER_TIMEOUT if workers > 0 else 0,
@@ -1016,7 +1092,8 @@ def train(
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
         "keep_empty": keep_empty,
         "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
-                  "num_upscale_blocks": num_upscale_blocks, "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
+                  "num_upscale_blocks": num_upscale_blocks, "detail_branch": detail_branch,
+                  "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
         "optim": {**_record(ocfg), "mask_anneal": mask_anneal},
         "aux": _record(acfg),
         "aug": aug_cfg.to_dict() if train_transform is None else "custom train_transform",
@@ -1042,9 +1119,10 @@ def train(
     # --- model
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
-                      fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg).to(dev)
+                      fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch).to(dev)
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
+          + (f"; detail branch {net.detail_cfg}" if net.detail_cfg else "")
           + (f"; attribute heads {net.aux_head_arch}" if aux_specs else ""))
     start_epoch, best_metric = 0, float("-inf")
     lora_cfg = None
@@ -1055,6 +1133,13 @@ def train(
         if has_lora(ckpt_sd):  # an exported training state: its LoRA factors merged
             lora = init_ckpt.get("lora") or {}
             ckpt_sd = merge_state(ckpt_sd, scale=float(lora.get("alpha", 1)) / float(lora.get("rank", 1)))
+        pos_key = "eomt.embeddings.position_embeddings.weight"
+        if pos_key in ckpt_sd and pos_key in cur and ckpt_sd[pos_key].shape != cur[pos_key].shape:
+            n_old, n_new = ckpt_sd[pos_key].shape[0], cur[pos_key].shape[0]
+            g_old, g_new = round(n_old ** 0.5), round(n_new ** 0.5)
+            ckpt_sd = {**ckpt_sd, pos_key: _interp_pos_grid(ckpt_sd[pos_key].float(), (g_old, g_old), (g_new, g_new))
+                       .to(ckpt_sd[pos_key].dtype)}
+            LOG.info(f"[init] position embeddings resized {g_old}x{g_old} -> {g_new}x{g_new} (imgsz {imgsz})")
         filtered = {k: v for k, v in ckpt_sd.items() if k in cur and cur[k].shape == v.shape}
         skipped = [k for k, v in ckpt_sd.items() if k in cur and cur[k].shape != v.shape]
         missing, unexpected = net.load_state_dict(filtered, strict=False)
@@ -1173,11 +1258,17 @@ def train(
     total_iters = epochs * iters_per_epoch
     total_opt_steps = max(1, math.ceil(total_iters / accum_steps))
     if main and "photos" in val_parts and mask_anneal:
-        free = max(EOMT_MASK_ANNEAL_END) * epochs
-        windows = ", ".join(f"{a * epochs:.1f}-{b * epochs:.1f}" for a, b in zip(EOMT_MASK_ANNEAL_START, EOMT_MASK_ANNEAL_END))
+        free = ocfg.mask_anneal_span[1] * epochs
+        windows = ", ".join(f"{a * epochs:.1f}-{b * epochs:.1f}" for a, b in _attn_mask_windows(ocfg.mask_anneal_span))
         LOG.info(f"[val] every {vcfg.interval} epoch(s) and after the last, in the training regime (as the official EoMT): "
               f"masked attention at the current annealing (query-block windows at epochs {windows}). best.pt runs "
               f"mask-free: it is chosen from epoch {free:.1f} on.")
+    if main and ema_model is not None:  # what the exported EMA averages at the end, and the masked steps' share of it
+        mem = ema_model.memory(total_opt_steps)
+        masked = ema_model.decay_at(total_opt_steps) ** ((1 - ocfg.mask_anneal_span[1]) * total_opt_steps)
+        LOG.info(f"[ema] decay {ema_model.decay:g}, ramped over {ema_model.tau:g} steps: at the end it averages "
+                 f"~{mem:,.0f} optimizer steps (~{mem * epochs / total_opt_steps:.1f} epochs)"
+                 + (f"; the masked-attention steps weigh ~{masked:.0%} of it" if mask_anneal else ""))
     head_group = next((g for g in reversed(optimizer.param_groups) if not g.get("is_backbone")), optimizer.param_groups[-1])
     tb = _Logger(logger, run_dir, run_dir.name) if main else None
 
@@ -1186,8 +1277,13 @@ def train(
     link = {"match_thres": (src or {}).get("match_thres") if net.matcher is not None or cross_view else None,
             "link_group_by": list(mv.gate) if mv is not None and mv.gate else None}
 
-    def _save(path: Path, *, state_dict, trainer_state: bool, row: dict, best: float):
-        extra = {"epoch": epoch, "best_metric": best, "best_key": best_key, "metrics": row}
+    def _save(path: Path, *, state_dict, trainer_state: bool, row: dict, best: float, selection: str | None = None):
+        extra = {"epoch": epoch, "best_metric": best, "best_key": best_key, "metrics": row,
+                 "weights": "ema" if ema_model is not None and not trainer_state else "raw"}
+        if selection:
+            extra["selection"] = selection
+        if ema_model is not None:
+            extra["ema_memory"] = round(ema_model.memory())
         if trainer_state:
             extra["optimizer"] = optimizer.state_dict()
             if ema_model is not None:
@@ -1198,7 +1294,8 @@ def train(
         save_checkpoint(wrap_checkpoint(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
-            num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, norm_mean=net.pixel_mean,
+            num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
+            norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, **link,
             **extra,
@@ -1225,7 +1322,7 @@ def train(
         raise ValueError(f"val.best_key {best_key!r}: not a validation metric of this run (e.g. {val_keys[:3]} ...)")
 
     # --- epochs
-    epoch = start_epoch
+    epoch, written = start_epoch, set()  # written: the deployable checkpoints ("best", "final") this call wrote
     for epoch in range(start_epoch, epochs):
         step_model.train()
         if sampler is not None:
@@ -1249,7 +1346,7 @@ def train(
             for g in optimizer.param_groups:
                 g["lr"] = g["initial_lr"] * (vit_factor if g.get("is_backbone") else head_factor)
             if mask_anneal:
-                net.eomt.set_attn_mask_probs(_attn_mask_probs(it, total_iters, ocfg.poly_power))
+                net.eomt.set_attn_mask_probs(_attn_mask_probs(it, total_iters, ocfg.poly_power, ocfg.mask_anneal_span))
             pixel_values = pixel_values.to(dev, non_blocking=True)
             geom_labels = [g.to(dev, non_blocking=True) for g in geom_labels]
             class_labels = [c.to(dev, non_blocking=True) for c in class_labels]
@@ -1334,8 +1431,8 @@ def train(
         # --- validation, in the regime the model is trained in (official EoMT): masked attention at the annealing
         # probabilities of the epoch's end; the EMA is what is validated and exported as best.pt
         eval_model = ema_model.module if ema_model is not None else net
-        val_probs = (_attn_mask_probs((epoch + 1) * iters_per_epoch, total_iters, ocfg.poly_power) if mask_anneal
-                     else [0.0] * net.config.num_blocks)
+        val_probs = (_attn_mask_probs((epoch + 1) * iters_per_epoch, total_iters, ocfg.poly_power,
+                                      ocfg.mask_anneal_span) if mask_anneal else [0.0] * net.config.num_blocks)
         deployable = not any(val_probs)  # best.pt must run mask-free, as predict runs it
         last_epoch = epoch + 1 in (epochs, stop_after_epochs)
         if main:  # the trainer state first: a crash in the validation then costs only the validation
@@ -1376,13 +1473,20 @@ def train(
             if deployable and cur is not None and math.isfinite(cur) and cur > best_metric:
                 best_metric = cur
                 _save(weights_dir / "best.pt", state_dict=eval_model.state_dict(), trainer_state=False, row=row,
-                      best=best_metric)
+                      best=best_metric, selection="best")
+                written.add("best")
                 LOG.info(f"[epoch {epoch}] new best {best_key} {best_metric:.4f} -> best.pt")
             if epoch in keep_epochs:
                 _save(weights_dir / f"epoch{epoch}.pt", state_dict=eval_model.state_dict(), trainer_state=False,
-                      row=row, best=best_metric)
+                      row=row, best=best_metric, selection="epoch")
                 LOG.info(f"[epoch {epoch}] weights -> epoch{epoch}.pt" + ("" if deployable else
                          " (masked attention still annealing: predict runs it mask-free, unlike its training)"))
+            if epoch + 1 == epochs:  # the schedule complete: its last epoch, deployed when the last epoch is the rule
+                _save(weights_dir / "final.pt", state_dict=eval_model.state_dict(), trainer_state=False, row=row,
+                      best=best_metric, selection="last")
+                written.add("final")
+                LOG.info(f"[epoch {epoch}] the last epoch's {'EMA' if ema_model is not None else 'raw'} weights "
+                         f"-> final.pt")
             csv_log.append(row)
             try:  # plots never stop a run
                 plot_metrics_csv(run_dir / "metrics.csv", run_dir / "metrics.png")
@@ -1399,6 +1503,8 @@ def train(
         tb.close()
     # the process's own numerics again (a predict() after train() in the same process runs without TF32)
     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark = numerics
-    best = weights_dir / "best.pt"
+    # this run's: written by this call, or by the run it resumes (an earlier run in the same folder left its own)
+    best, final = (str(weights_dir / f"{k}.pt") if (k in written or resume_path) and (weights_dir / f"{k}.pt").exists()
+                   else None for k in ("best", "final"))
     return {"best_metric": best_metric, "best_key": best_key, "last": str(weights_dir / "last.pt"),
-            "best": str(best) if best.exists() else None, "weights_dir": str(weights_dir)}
+            "best": best, "final": final, "weights_dir": str(weights_dir)}
