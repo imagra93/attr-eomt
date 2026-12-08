@@ -398,12 +398,14 @@ m.uncompile()                            # back to PyTorch
 
 `compile` builds float16 engines for the passes a use makes (a 2.0x faster forward for EoMT-L at 644 px on an
 RTX 5090, 1.5x for a set of 4 photos), checks each against PyTorch on a seeded probe and refuses one whose class
-logits or masks stray (the masks too: the pixel-detail branch only feeds them; limits `max_gap` / `max_mask_gap`), and
-swaps the model's forward for a dispatcher: a pass an engine takes runs there, any other runs in PyTorch as before,
+logits, masks or other outputs (attribute heads, quality, embeddings) stray or are not finite (the masks too: the
+pixel-detail branch only feeds them; limits `max_gap` / `max_mask_gap`), and swaps the model's forward for a
+dispatcher: a pass an engine takes runs there, any other runs in PyTorch as before,
 with a warning the first time. Every module of the model goes in one engine, the pixel-detail branch and the
 cross-view sublayers included. Engines are kept on disk, one file per engine about the size of the float16 weights
-(`$EOMT_TENSORRT_CACHE`, default `~/.cache/attr-eomt/tensorrt`, a folder per GPU model and TensorRT version): compiling
-the same model again loads them in seconds instead of a minute or so per engine. On the GPU each engine holds its own
+(under `cache_dir`, `$EOMT_TENSORRT_CACHE` or `~/.cache/attr-eomt/tensorrt`, a folder per GPU model and TensorRT
+version, so machines sharing it never load each other's): compiling the same model again loads them in seconds instead
+of a minute or so per engine. On the GPU each engine holds its own
 float16 weights beside the PyTorch model's and takes its working memory from PyTorch's allocator at each call, so the
 engines share it: EoMT-L at 644 px with the one-photo and batch engines takes about 2.9 GB on an RTX 5090, against 1.5
 GB in PyTorch alone (a multiview model with its set engines too, about 3.8 GB).
@@ -433,7 +435,9 @@ report(m.model)                                              # the engines in us
 
 Off, on, a mapping, `key=value` pairs and JSON are read alike (`eomt.engine.tensorrt.setting`); an unknown key stops
 the load rather than leaving the service in PyTorch without a word. Without a CUDA device or torch-tensorrt the model
-loads in PyTorch with a warning saying why.
+loads in PyTorch with a warning saying why, and TensorRT never stops a load: an engine whose build fails (e.g. out of
+GPU memory) is left out with a warning (`report(...)["failed"]`) and its passes run in PyTorch; a cache folder that
+cannot be written keeps the engines in memory.
 
 Checked on an RTX 5090 with torch 2.14 + torch-tensorrt 2.14 (TensorRT 11.1) and torch 2.15 + torch-tensorrt 2.15
 with TensorRT 11.5. torch-tensorrt 2.15 installs TensorRT 11.4, which can build wrong engines of a model with the
@@ -442,6 +446,8 @@ pixel-detail branch, so `compile` does not use it: the model runs in PyTorch, wi
 engines are right and as fast), or in a uv project `[tool.uv] override-dependencies = ["tensorrt-cu13==11.5.0.63",
 "tensorrt-cu13-bindings==11.5.0.63", "tensorrt-cu13-libs==11.5.0.63"]`. attr-eomt cannot pin it for you: each
 torch-tensorrt pins its own TensorRT, and a requirement outside that range makes pip fail or go back to an old torch.
+Pin torch-tensorrt to your torch's minor version (`"torch-tensorrt==2.14.*"` with torch 2.14), or pip may move torch to
+reach the newest.
 
 ## Checkpoints
 
