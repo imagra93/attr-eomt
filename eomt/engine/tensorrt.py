@@ -15,7 +15,8 @@ refittable engines, and its refit cannot map the transposed convolution's bias.)
 
 Checked with torch-tensorrt 2.14 (TensorRT 11.1) and 2.15 with TensorRT 11.5. TensorRT 11.4, the one torch-tensorrt
 2.15 installs, can build wrong engines of a model with the pixel-detail branch (right again with the engine's
-intermediate tensors made outputs: one of its layer fusions); the check refuses them.
+intermediate tensors made outputs: one of its layer fusions): it is not used (:data:`BAD_TENSORRT`), and the message
+says how to put 11.5 in its place.
 """
 
 from __future__ import annotations
@@ -216,9 +217,18 @@ def _minor(version: str) -> tuple[int, ...]:
     return tuple(int(p) for p in re.findall(r"\d+", version)[:2])
 
 
+# TensorRT versions not used, and why: a package cannot pin around them (each torch-tensorrt pins its own TensorRT
+# range, so a requirement outside it makes pip fail, or go back to an old torch).
+BAD_TENSORRT = {
+    (11, 4): ("TensorRT {v} (torch-tensorrt 2.15's) builds wrong engines of models with the pixel-detail branch: "
+              'pip install "tensorrt-cu13==11.5.0.63" (pip warns that torch-tensorrt asks for 11.4; 11.5 builds them '
+              "right and as fast), or use torch 2.14 with torch-tensorrt 2.14"),
+}
+
+
 def available(device) -> tuple[bool, str]:
     """Whether engines can be built for ``device``, and if not why: a CUDA device, torch-tensorrt installed, built for
-    the installed torch's minor version."""
+    the installed torch's minor version, and a TensorRT not in :data:`BAD_TENSORRT`."""
     if torch.device(device).type != "cuda":
         return False, f"no CUDA device ({device})"
     try:
@@ -229,7 +239,12 @@ def available(device) -> tuple[bool, str]:
         want = ".".join(map(str, _minor(torch.__version__)))
         return False, (f"torch-tensorrt {torch_tensorrt.__version__} is for another torch than {torch.__version__}: "
                        f"install torch-tensorrt {want}.* from torch's CUDA index")
-    return True, ""
+    try:
+        import tensorrt
+    except ImportError:  # torch-tensorrt imports it: only a stand-in torch-tensorrt comes without
+        return True, ""
+    bad = BAD_TENSORRT.get(_minor(tensorrt.__version__))
+    return (False, bad.format(v=tensorrt.__version__)) if bad else (True, "")
 
 
 def default_cache_dir(device) -> Path:

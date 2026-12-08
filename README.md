@@ -437,9 +437,11 @@ loads in PyTorch with a warning saying why.
 
 Checked on an RTX 5090 with torch 2.14 + torch-tensorrt 2.14 (TensorRT 11.1) and torch 2.15 + torch-tensorrt 2.15
 with TensorRT 11.5. torch-tensorrt 2.15 installs TensorRT 11.4, which can build wrong engines of a model with the
-pixel-detail branch: the check refuses them, with a warning, and those passes run in PyTorch. With torch 2.15, put
-TensorRT 11.5 in its place: `pip install "tensorrt-cu13==11.5.0.63"` (pip warns that torch-tensorrt 2.15 asks for an
-older one; the engines are right and as fast).
+pixel-detail branch, so `compile` does not use it: the model runs in PyTorch, with a warning saying so. Put TensorRT
+11.5 in its place: `pip install "tensorrt-cu13==11.5.0.63"` (pip warns that torch-tensorrt 2.15 asks for 11.4; the
+engines are right and as fast), or in a uv project `[tool.uv] override-dependencies = ["tensorrt-cu13==11.5.0.63",
+"tensorrt-cu13-bindings==11.5.0.63", "tensorrt-cu13-libs==11.5.0.63"]`. attr-eomt cannot pin it for you: each
+torch-tensorrt pins its own TensorRT, and a requirement outside that range makes pip fail or go back to an old torch.
 
 ## Checkpoints
 

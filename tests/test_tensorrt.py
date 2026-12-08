@@ -295,6 +295,18 @@ def test_without_a_gpu_nothing_changes():
     assert report["skipped"] and "forward" not in vars(net)
 
 
+def test_a_tensorrt_that_builds_wrong_engines_is_not_used(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(__version__=torch.__version__))
+    monkeypatch.setitem(sys.modules, "tensorrt", types.SimpleNamespace(__version__="11.4.0.106"))
+    ok, why = trt.available("cuda")
+    assert not ok and "11.4.0.106" in why and "tensorrt-cu13==11.5" in why
+    for right in ("11.1.0.106", "11.5.0.63", "10.16.1.11"):
+        monkeypatch.setitem(sys.modules, "tensorrt", types.SimpleNamespace(__version__=right))
+        assert trt.available("cuda") == (True, "")
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(__version__="2.1.0"))
+    assert not trt.available("cuda")[0]  # another torch's
+
+
 
 # ----------------------------------------------------------------------------------- the model, with every module live
 
@@ -326,6 +338,9 @@ def _live(detail_branch):
                     reason="needs a GPU and torch-tensorrt")
 @pytest.mark.parametrize("db", ARCHS)
 def test_real_engines_agree_with_pytorch(tmp_path, db):
+    ok, why = trt.available("cuda")
+    if not ok:
+        pytest.skip(why)  # e.g. a TensorRT known to build wrong engines
     model = _live(db).cuda()
     x = torch.randn(3, 3, 224, 224, device="cuda")
     low = copy.deepcopy(model).half()
