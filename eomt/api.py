@@ -162,10 +162,14 @@ class EoMT:
     randomly initialised heads) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the
     size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
     (``last.pt``) EMA weights instead of its raw ones.
+
+    ``tensorrt`` compiles a checkpoint's model as it loads (:meth:`compile`), in any form a service keeps the setting
+    (:func:`eomt.engine.tensorrt.setting`: on / off, a mapping, ``"batch=1,tiles=on"``); left out, ``$EOMT_TENSORRT``
+    says the same, so a service turns TensorRT on from its environment alone. ``tensorrt=False`` keeps PyTorch.
     """
 
     def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, ema: bool = False,
-                 **build_kwargs):
+                 tensorrt=None, **build_kwargs):
         self.device = device
         self._ckpt: str | None = None
         self._pretrained = pretrained
@@ -174,6 +178,7 @@ class EoMT:
             self._model = load_model(model, device=device, ema=ema)
             self._ckpt = str(model)
             self.size = self._model.size
+            self._compile_at_load(tensorrt)
         elif ema:
             raise ValueError("ema=True loads a trainer state's EMA weights: give a checkpoint, not a size")
         elif str(model) in SIZES:
@@ -185,15 +190,25 @@ class EoMT:
     # ----------------------------------------------------------- huggingface
     @classmethod
     def from_pretrained(cls, repo_id: str, *, filename: str = "model.pt", revision: str | None = None,
-                        device: str = "auto") -> EoMT:
+                        device: str = "auto", tensorrt=None) -> EoMT:
         """Load a model from a Hugging Face Hub repo (downloaded once, then cached): ``EoMT.from_pretrained(
-        "owner/eomt-l-coco")``. ``revision`` pins a branch, tag or commit; ``filename`` selects the checkpoint."""
+        "owner/eomt-l-coco")``. ``revision`` pins a branch, tag or commit; ``filename`` selects the checkpoint;
+        ``tensorrt`` as in the constructor."""
         self = cls.__new__(cls)
         self.device, self._pretrained, self._build_kwargs = device, True, {}
         self._model = load_model(download_from_hub(f"hf://{repo_id}/{filename}", revision=revision), device=device)
         self._ckpt = f"hf://{repo_id}/{filename}"
         self.size = self._model.size
+        self._compile_at_load(tensorrt)
         return self
+
+    def _compile_at_load(self, value) -> None:
+        """:meth:`compile` with the setting ``value``, else ``$EOMT_TENSORRT``'s, when it is on."""
+        from .engine.tensorrt import ENV, setting
+
+        spec = setting(os.environ.get(ENV) if value is None else value)
+        if spec is not None:
+            self.compile(**spec)
 
     def push_to_hub(self, repo_id: str, *, filename: str = "model.pt", private: bool = True,
                     commit_message: str = "Upload EoMT checkpoint") -> str:
@@ -457,7 +472,10 @@ class EoMT:
         PyTorch as before, with a warning the first time. Engines are kept on disk (``cache_dir``, default
         ``$EOMT_TENSORRT_CACHE`` or ``~/.cache/attr-eomt/tensorrt``, about the float16 weights' size each): compiling
         the same model again loads them in seconds. Needs a CUDA device and ``pip install "attr-eomt[tensorrt]"``
-        (torch-tensorrt matching your torch). Returns the report of :func:`eomt.engine.tensorrt.install`."""
+        (torch-tensorrt matching your torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
+
+        A service gives the same arguments from its config or environment instead: ``EoMT(path, tensorrt=...)`` or
+        ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model."""
         if backend != "tensorrt":
             raise ValueError(f"backend {backend!r}: only 'tensorrt'")
         from .engine.predict import max_views

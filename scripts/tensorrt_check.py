@@ -1,145 +1,186 @@
 #!/usr/bin/env python
-"""Check a checkpoint's TensorRT engines on real images: the same detections as PyTorch, and how much faster.
+"""Check a checkpoint's TensorRT engines on your photos, in every use a TensorRT setting covers: the outputs against
+PyTorch's, every pass run in TensorRT, the same outputs every time, and how much faster.
 
-    python scripts/tensorrt_check.py runs/train/x/weights/best.pt images/
-    python scripts/tensorrt_check.py runs/train/x/weights/best.pt images/ --tiles --scales 1.0 1.5 --max-side 1024
-    python scripts/tensorrt_check.py runs/train/x/weights/best.pt images/ --sets 4   # multiview sets of 4 photos
+    python scripts/tensorrt_check.py best.pt photos/                    # $EOMT_TENSORRT's setting, else compile's defaults
+    python scripts/tensorrt_check.py best.pt photos/ --tensorrt "batch=1,tiles=on,max_image_side=2048"
+    python scripts/tensorrt_check.py best.pt subjects/ --tensorrt "sets=on"   # multiview: a subfolder of photos each
 
-For each image (or set of consecutive images): PyTorch bfloat16 (predict's default), PyTorch float32 (the precision
-noise every run already has) and TensorRT float16. Prints, for TensorRT vs bf16 and for float32 vs bf16: the images
-with the same classes, the largest score move, the lowest / mean mask IoU over instances matched by class and score
-order; with ``--sets``, the sets whose detections are linked the same way; then the median time of each. TensorRT
-should stay within about twice float32's noise.
+The setting is the one a service gives ``EoMT(path, tensorrt=...)`` or ``$EOMT_TENSORRT``
+(:func:`eomt.engine.tensorrt.setting`). The uses it covers: one photo; with ``batch`` > 1, predict's batches; with
+``augment`` / ``tiles``, that test-time augmentation; with ``sets`` and a multiview model, each subject's photos
+predicted together and linked. Each use runs in PyTorch float32 (the reference), PyTorch bfloat16 (predict's default)
+and TensorRT float16 (one compile for all of them), and prints, for bfloat16 and for TensorRT against float32:
+
+- the photos whose detections all match float32's (same class, mask IoU >= 0.5), the detections without a match, the
+  largest score move and the mean mask IoU of the matched ones (and with sets, the subjects linked the same way).
+  float16 engines are not bit-identical to PyTorch; TensorRT should be about as close to float32 as bfloat16 is;
+- the passes that ran in TensorRT and in PyTorch (any in PyTorch: a use the setting does not cover);
+- whether a second run gives bit-identical outputs, and the median time per photo of each.
+
+Last, the engines are loaded back from disk and their outputs checked bit-identical to the first ones': every process
+that loads the same engines gives the same outputs.
 """
 
 from __future__ import annotations
 
 import argparse
 import itertools
+import os
 import statistics
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
 
 from eomt import EoMT
-from eomt.engine.predict import link_results, predict_image, predict_set
-from eomt.engine.tensorrt import install, plan
-from eomt.tta import TTAConfig
+from eomt.engine.predict import link_results, max_views
+from eomt.engine.tensorrt import ENV, report, setting
+
+SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 
 
-def detections(res: dict) -> list:
-    """A result's detections as (class, score, mask, index), by class then score."""
-    if res["num_detections"] == 0:
-        return []
-    dets = zip(res["classes"].tolist(), res["scores"].float().tolist(), res["masks"].cpu().numpy(), itertools.count())
-    return sorted(dets, key=lambda d: (d[0], -d[1]))
+def match(ref: dict, out: dict) -> tuple[int, list, list]:
+    """Greedy one-to-one matching of ``out``'s detections to ``ref``'s, same class and mask IoU >= 0.5, best IoU
+    first: (unmatched detections of both, [score move], [mask IoU]) of the matched pairs."""
+    n, k = int(ref["num_detections"]), int(out["num_detections"])
+    if not n or not k:
+        return n + k, [], []
+    a = torch.as_tensor(np.asarray(ref["masks"])).reshape(n, -1).float()
+    b = torch.as_tensor(np.asarray(out["masks"])).reshape(k, -1).float()
+    inter = a @ b.T
+    iou = inter / (a.sum(1)[:, None] + b.sum(1)[None, :] - inter).clamp(min=1)
+    iou[torch.as_tensor(ref["classes"])[:, None] != torch.as_tensor(out["classes"])[None, :]] = 0
+    moves, ious, used_a, used_b = [], [], set(), set()
+    for flat in torch.argsort(iou.flatten(), descending=True).tolist():
+        i, j = divmod(flat, k)
+        if iou[i, j] < 0.5:
+            break
+        if i in used_a or j in used_b:
+            continue
+        used_a.add(i)
+        used_b.add(j)
+        moves.append(abs(float(ref["scores"][i]) - float(out["scores"][j])))
+        ious.append(float(iou[i, j]))
+    return n + k - 2 * len(used_a), moves, ious
 
 
-def compare(a: list, b: list) -> tuple[bool, float, list]:
-    same = [d[0] for d in a] == [d[0] for d in b]
-    moves, ious = [], []
-    if same:
-        for (_, sa, ma, _), (_, sb, mb, _) in zip(a, b):
-            moves.append(abs(sa - sb))
-            union = np.logical_or(ma, mb).sum()
-            ious.append(np.logical_and(ma, mb).sum() / union if union else 1.0)
-    return same, max(moves, default=0.0), ious
+def compare(refs: list, outs: list) -> dict:
+    same, unmatched, moves, ious = 0, 0, [], []
+    for ref, out in zip(refs, outs):
+        u, m, i = match(ref, out)
+        same += u == 0
+        unmatched += u
+        moves += m
+        ious += i
+    return {"same": same, "unmatched": unmatched, "move": max(moves, default=0.0),
+            "iou": float(np.mean(ious)) if ious else 1.0}
 
 
-def links(results: list) -> set:
-    """The pairs of detections of different photos linked into one identity, each detection named by its photo and
-    its place in :func:`detections`' order (comparable across runs that found the same classes)."""
-    name = {}
-    for p, res in enumerate(results):
-        for rank, d in enumerate(detections(res)):
-            name[(p, d[3])] = (p, rank)
-    by_id: dict = {}
-    for p, res in enumerate(results):
-        for j, ident in enumerate(res.get("identity_ids", torch.zeros(0)).tolist()):
-            by_id.setdefault(ident, []).append(name[(p, j)])
-    return {(a, b) for members in by_id.values() for a, b in itertools.combinations(sorted(members), 2) if a[0] != b[0]}
+def identical(xs: list, ys: list) -> bool:
+    keys = ("num_detections", "classes", "scores", "boxes", "masks")
+    return len(xs) == len(ys) and all(
+        torch.equal(torch.as_tensor(np.asarray(x[k])), torch.as_tensor(np.asarray(y[k])))
+        for x, y in zip(xs, ys) for k in keys if k in x)
 
 
-def summary(name: str, rows: list) -> None:
-    ious = [i for _, _, r in rows for i in r]
-    print(f"{name:30} same classes {sum(s for s, _, _ in rows)}/{len(rows)}, largest score move "
-          f"{max((m for _, m, _ in rows), default=0):.3f}, mask IoU lowest {min(ious, default=1):.3f} "
-          f"mean {np.mean(ious or [1]):.4f}")
+def links(model, results: list) -> set:
+    """Each subject's links (:func:`link_results`): pairs of detections of different photos given one identity, a
+    detection named by its photo and its class and rank by score (comparable across runs that found the same)."""
+    pairs = set()
+    for subject, group in itertools.groupby(results, key=lambda r: Path(r["path"]).parent):
+        group = [dict(r) for r in group]
+        link_results(model, group)
+        members: dict = {}
+        for p, r in enumerate(group):
+            classes, scores = torch.as_tensor(r["classes"]).tolist(), torch.as_tensor(r["scores"]).float().tolist()
+            order = sorted(range(len(classes)), key=lambda j: (classes[j], -scores[j]))
+            name = {j: (p, classes[j], order.index(j)) for j in order}
+            for j, ident in enumerate(torch.as_tensor(r.get("identity_ids", torch.zeros(0))).tolist()):
+                members.setdefault(ident, []).append(name[j])
+        pairs |= {(str(subject), a, b) for ms in members.values() for a, b in itertools.combinations(sorted(ms), 2)
+                  if a[0] != b[0]}
+    return pairs
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("weights")
-    p.add_argument("images")
-    p.add_argument("--imgsz", type=int, default=None, help="input size (default: the checkpoint's)")
-    p.add_argument("--tiles", action="store_true", help="TTA tiles")
-    p.add_argument("--scales", type=float, nargs="*", default=None, help="TTA scales, e.g. 1.0 1.5")
-    p.add_argument("--max-side", type=int, default=None, help="resize images to this long side first (TTA crops)")
-    p.add_argument("--sets", type=int, default=0, help="predict consecutive images in multiview sets of this size")
-    p.add_argument("--limit", type=int, default=None, help="the first N images only")
+    p.add_argument("photos", help="a folder of photos (with sets: a subfolder of photos per subject)")
+    p.add_argument("--tensorrt", default=None, help=f"the setting (default: ${ENV}, else on with compile's defaults)")
+    p.add_argument("--limit", type=int, default=64, help="at most this many photos (default 64)")
     a = p.parse_args()
-    m = EoMT(a.weights, device="cuda").model
-    imgsz = a.imgsz or int(m.image_size)
-    augment = {"flip": False, "scales": a.scales} if a.scales else False
-    cfg = TTAConfig.resolve(augment, a.tiles)
-    paths = sorted(x for x in Path(a.images).iterdir() if x.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"))
-    imgs = []
-    for x in paths[: a.limit]:
-        im = Image.open(x).convert("RGB")
-        if a.max_side and max(im.size) > a.max_side:
-            s = a.max_side / max(im.size)
-            im = im.resize((round(im.width * s), round(im.height * s)), Image.BILINEAR)
-        imgs.append(im)
-    if a.sets:
-        units = [imgs[i:i + a.sets] for i in range(0, len(imgs) - a.sets + 1, a.sets)]
+    spec = setting(a.tensorrt if a.tensorrt is not None else os.environ.get(ENV) or "on")
+    if spec is None:
+        raise SystemExit("the setting is off: nothing to check")
+    model = EoMT(a.weights, device="cuda", tensorrt=False)
+    m = model.model
+    root = Path(a.photos)
+    photos = sorted(str(x) for x in root.rglob("*") if x.suffix.lower() in SUFFIXES)[: a.limit]
+    if not photos:
+        raise SystemExit(f"no photos in {root}")
+    batch = int(spec.get("batch", 8))
+    uses = {"one photo": {"batch": 1}}
+    if batch > 1:
+        uses[f"batches of {batch}"] = {"batch": batch}
+    if spec.get("augment"):
+        uses["augment"] = {"batch": 1, "augment": spec["augment"]}
+    if spec.get("tiles"):
+        uses["tiles"] = {"batch": 1, "tiles": spec["tiles"]}
+    sets = spec.get("sets") and max_views(m) > 1
+    if sets:
+        uses["subjects"] = {"subject": True}
 
-        def run(unit, amp):
-            res = predict_set(m, unit, device="cuda", imgsz=imgsz, amp=amp)
-            link_results(m, res)
-            return res
-    else:
-        units = imgs
-
-        def run(unit, amp):
-            return [predict_image(m, unit, device="cuda", imgsz=imgsz, amp=amp, augment=augment, tiles=a.tiles)]
+    def run(use: str, amp) -> tuple[list, float]:
+        kw = uses[use]
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        res = model.predict(str(root) if kw.get("subject") else photos, save=None, amp=amp, **kw)
+        torch.cuda.synchronize()
+        return res, (time.perf_counter() - t) * 1000 / max(len(res), 1)
 
     with torch.no_grad():
-        bf16 = [run(u, "bf16") for u in units]
-        fp32 = [run(u, False) for u in units]
-        report = install(m, plan(m, imgsz, tta=cfg, max_image_side=a.max_side,
-                                 set_sizes=(a.sets,) if a.sets > 1 else ()))
-        print("engines:", report["engines"], "refused:", report["refused"], "skipped:", report["skipped"])
-        trt = [run(u, "bf16") for u in units]
-        for name, other in (("TensorRT vs PyTorch bf16", trt), ("PyTorch fp32 vs bf16 (noise)", fp32)):
-            summary(name, [compare(detections(x), detections(y))
-                           for us, vs in zip(bf16, other) for x, y in zip(us, vs)])
-            if a.sets:
-                same = sum(all(compare(detections(x), detections(y))[0] for x, y in zip(us, vs))
-                           and links(us) == links(vs) for us, vs in zip(bf16, other))
-                print(f"{'':30} sets with the same detections and links {same}/{len(units)}")
-        engine_forward = m.__dict__.get("forward")
-        times = {"bf16": [], "tensorrt": []}
-        for r in range(3):
-            for i, u in enumerate(units):
-                for mode in (("bf16", "tensorrt") if (i + r) % 2 == 0 else ("tensorrt", "bf16")):
-                    if mode == "tensorrt" and engine_forward is not None:
-                        m.forward = engine_forward
-                    else:
-                        m.__dict__.pop("forward", None)
-                    torch.cuda.synchronize()
-                    t = time.perf_counter()
-                    run(u, "bf16")
-                    torch.cuda.synchronize()
-                    if r:
-                        times[mode].append((time.perf_counter() - t) * 1000)
-        if engine_forward is not None:
-            m.forward = engine_forward
-    b, t = statistics.median(times["bf16"]), statistics.median(times["tensorrt"])
-    unit = f"set of {a.sets}" if a.sets else "image"
-    print(f"median per {unit}: bf16 {b:.1f} ms, TensorRT {t:.1f} ms ({b / t:.2f}x)")
+        fp32, bf16, ms, twice = {}, {}, {}, {}
+        for use in uses:
+            fp32[use] = run(use, False)[0]
+            bf16[use], _ = run(use, "auto")
+            again, ms[use, "bf16"] = run(use, "auto")
+            twice[use, "bf16"] = identical(bf16[use], again)
+        t = time.perf_counter()
+        built = model.compile(**spec)
+        print(f"compile: {time.perf_counter() - t:.0f} s, engines: "
+              + ", ".join(f"{e['shape']} (gap {e['gap']}{', from disk' if e['loaded'] else ''})"
+                          for e in built["engines"])
+              + (f"; refused: {[e['shape'] for e in built['refused']]}" if built["refused"] else "")
+              + (f"; skipped: {built['skipped']}" if built["skipped"] else ""))
+        if report(m) is None:
+            raise SystemExit("no engine in use")
+        trt = {}
+        print(f"\n{'':26} {'photos':>6} | {'same as fp32':>12} {'unmatched':>9} {'max move':>8} {'mask IoU':>8} | "
+              f"{'passes in TRT':>13} {'in PyTorch':>10} | {'run twice':>9} {'ms/photo':>8}")
+        for use in uses:
+            before = dict(report(m)["passes"])
+            trt[use], _ = run(use, "auto")
+            again, ms[use, "trt"] = run(use, "auto")
+            twice[use, "trt"] = identical(trt[use], again)
+            passes = {k: (v - before[k]) // 2 for k, v in report(m)["passes"].items()}
+            for name, key, out in (("PyTorch bf16", "bf16", bf16[use]), ("TensorRT", "trt", trt[use])):
+                c = compare(fp32[use], out)
+                where = f"{passes['tensorrt']:>13} {passes['pytorch']:>10}" if key == "trt" else f"{'':>24}"
+                linked = ""
+                if use == "subjects":
+                    linked = f"  links as fp32's: {'yes' if links(m, fp32[use]) == links(m, out) else 'no'}"
+                print(f"{use + ', ' + name:26} {len(out):>6} | {c['same']:>12} {c['unmatched']:>9} {c['move']:>8.3f} "
+                      f"{c['iou']:>8.4f} | {where} | {'identical' if twice[use, key] else 'DIFFERS':>9} "
+                      f"{ms[use, key]:>8.1f}{linked}")
+        model.uncompile()
+        loaded = model.compile(**spec)
+        same = {use: identical(trt[use], run(use, "auto")[0]) for use in uses}
+        print(f"\nfrom disk: {sum(e['loaded'] for e in loaded['engines'])}/{len(loaded['engines'])} engines loaded; "
+              f"outputs bit-identical to the first: {', '.join(f'{u} {s}' for u, s in same.items())}")
+        b, t = statistics.median(ms[u, "bf16"] for u in uses), statistics.median(ms[u, "trt"] for u in uses)
+        print(f"median over the uses: bf16 {b:.1f} ms/photo, TensorRT {t:.1f} ms/photo ({b / t:.2f}x)")
 
 
 if __name__ == "__main__":

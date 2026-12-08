@@ -36,6 +36,107 @@ MAX_GAP = 0.1
 _CHECKED = ("class_queries_logits", "masks_queries_logits")
 #: Keyword arguments a set engine understands; any other keyword sends the call to PyTorch.
 _SET_KWARGS = {"set_ids", "one_set"}
+#: The environment variable that compiles every checkpoint :class:`eomt.EoMT` loads (read by :func:`setting`).
+ENV = "EOMT_TENSORRT"
+
+_ON, _OFF = {"1", "on", "true", "yes"}, {"", "0", "off", "false", "no", "none"}
+
+
+def _flag(key: str, value) -> bool:
+    if isinstance(value, bool):
+        return value
+    word = str(value).strip().lower()
+    if word in _ON | _OFF:
+        return word in _ON
+    raise ValueError(f"tensorrt {key}={value!r}: on or off")
+
+
+def _whole(key: str, value) -> int:
+    if not isinstance(value, bool):
+        try:
+            return int(str(value).strip())
+        except ValueError:
+            pass
+    raise ValueError(f"tensorrt {key}={value!r}: a whole number")
+
+
+def _tta(key: str, value):
+    """``augment`` / ``tiles``: on / off or a mapping (:class:`eomt.tta.TTAConfig`), and for tiles a tile size."""
+    if isinstance(value, dict):
+        return dict(value)
+    if key == "tiles" and not isinstance(value, bool) and str(value).strip().isdigit() and int(value) > 1:
+        return int(value)
+    return _flag(key, value)
+
+
+def _sets(key: str, value):
+    """``sets``: on / off, or the set sizes: ``4``, ``"2+4"``, ``"2-4"``, ``[2, 3, 4]``."""
+    if isinstance(value, (list, tuple)):
+        return tuple(_whole(key, v) for v in value)
+    if isinstance(value, bool) or str(value).strip().lower() in _ON | _OFF:
+        return _flag(key, value)
+    text = str(value).strip()
+    if re.fullmatch(r"\d+-\d+", text):
+        lo, hi = map(int, text.split("-"))
+        return tuple(range(lo, hi + 1))
+    if re.fullmatch(r"\d+(\+\d+)*", text):
+        return tuple(int(v) for v in text.split("+"))
+    raise ValueError(f"tensorrt {key}={value!r}: on, off, or set sizes such as 4, 2+4 or 2-4")
+
+
+def _gap(key: str, value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"tensorrt {key}={value!r}: a number") from None
+
+
+#: How each key of a setting is read: :meth:`eomt.EoMT.compile`'s keyword arguments.
+_KEYS = {"imgsz": _whole, "batch": _whole, "augment": _tta, "tiles": _tta, "max_image_side": _whole, "sets": _sets,
+         "cache_dir": lambda key, value: str(value), "max_gap": _gap}
+
+
+def setting(value) -> dict | None:
+    """A TensorRT setting, in whatever form a service keeps it, as :meth:`eomt.EoMT.compile`'s keyword arguments; None
+    means off. The keys are ``compile``'s (``imgsz``, ``batch``, ``augment``, ``tiles``, ``max_image_side``, ``sets``,
+    ``cache_dir``, ``max_gap``); the forms:
+
+    - off: ``None``, ``False``, ``""``, ``"0"``, ``"off"``, ``"false"``, ``"no"``, ``"none"``;
+    - on with ``compile``'s defaults: ``True``, ``"1"``, ``"on"``, ``"true"``, ``"yes"``;
+    - a mapping (a service's YAML or JSON): ``{"batch": 1, "tiles": True, "max_image_side": 2048}``;
+    - a string (an environment variable): ``"batch=1,tiles=on,max_image_side=2048,sets=2-4"`` (commas or spaces
+      between the pairs), or the mapping as JSON.
+
+    An unknown key or a value of the wrong kind raises ValueError, so a typo stops the service instead of leaving it in
+    PyTorch without a word."""
+    if value is None or isinstance(value, bool):
+        return {} if value else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower() in _ON | _OFF:
+            return {} if text.lower() in _ON else None
+        if text.startswith("{"):
+            import json
+
+            value = json.loads(text)
+        else:
+            pairs = [p for p in re.split(r"[,\s]+", text) if p]
+            if not all("=" in p for p in pairs):
+                raise ValueError(f"tensorrt setting {value!r}: on, off, key=value pairs or JSON")
+            value = dict(p.split("=", 1) for p in pairs)
+    if not isinstance(value, dict):  # ValueError like every other wrong setting, whatever is wrong with it
+        raise ValueError(f"tensorrt setting {value!r}: on, off, a mapping, key=value pairs or JSON")  # noqa: TRY004
+    value = {str(k).strip(): v for k, v in value.items()}
+    unknown = sorted(set(value) - set(_KEYS))
+    if unknown:
+        raise ValueError(f"tensorrt setting: unknown key(s) {unknown}; the keys are {sorted(_KEYS)}")
+    return {k: _KEYS[k](k, v) for k, v in value.items() if v is not None}  # None: compile's default
+
+
+def report(model: torch.nn.Module) -> dict | None:
+    """The :func:`install` report of the engines ``model`` runs through, None when it runs in PyTorch: for a service's
+    log or operating point (the engines are float16, so the scores move as between bfloat16 and float32)."""
+    return model.__dict__.get("_tensorrt_report")
 
 
 @dataclass(frozen=True)
@@ -137,7 +238,8 @@ def default_cache_dir(device) -> Path:
 
 def fingerprint(model: torch.nn.Module) -> str:
     """What an engine on disk is built from: the model's weights (names, shapes, dtypes, bytes) and attr-eomt's
-    version (the forward's code), hashed."""
+    version (the forward's code), hashed. An installed attr-eomt keeps it from start to start; from a source checkout
+    the version names the commit and whether the tree has changes, so a commit builds the engines again."""
     from .. import __version__
 
     h = hashlib.sha256(str(__version__).encode())
@@ -348,7 +450,9 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
     Engines are kept in ``cache_dir`` (default :func:`default_cache_dir`), keyed by the model's :func:`fingerprint`:
     the next install of the same model loads them (``"loaded": True``, seconds) and checks them again.
 
-    Returns ``{"engines": [{"shape", "gap", "build_s", "loaded"}], "refused": [...], "skipped": reason or None}``.
+    Returns ``{"engines": [{"shape", "gap", "build_s", "loaded"}], "refused": [...], "skipped": reason or None}``,
+    and once an engine is in use ``"passes": {"tensorrt": n, "pytorch": n}``, the inference passes run since, counted
+    as they run (:func:`report` gives it back later).
     """
     device = next(model.parameters()).device
     report = {"engines": [], "refused": [], "skipped": None}
@@ -392,11 +496,13 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
             torch.cuda.empty_cache()
     if engines or splits:
         plain, told = model.forward, set()
+        passes = report["passes"] = {"tensorrt": 0, "pytorch": 0}  # the inference passes since, by where they ran
 
         def forward(x, **kw):
             if torch.is_tensor(x) and x.dim() == 4 and not model.training:  # training passes stay in PyTorch
                 for shape, engine in engines:
                     if shape.takes(x, kw):
+                        passes["tensorrt"] += 1
                         with torch.autocast(x.device.type, enabled=False):
                             return engine(x.half())
                 n, _, h, w = x.shape
@@ -404,9 +510,11 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
                     if h == w == split["side"] and 2 <= n <= split["max_batch"]:
                         head = _split_head(split, n, kw)
                         if head is not None:
+                            passes["tensorrt"] += 1
                             with torch.autocast(x.device.type, enabled=False):
                                 xh = x.half()
                                 return head(xh, split["trunk"](xh))
+                passes["pytorch"] += 1
                 call = (n, h, w, _one_set(kw, n), tuple(sorted(kw)))
                 if call not in told:  # once per kind of call: a use the engines were not built for
                     told.add(call)
@@ -436,7 +544,7 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
     photos; with ``tta`` (an :class:`eomt.tta.TTAConfig`), for each view size of an image up to ``max_image_side``
     (default ``imgsz``) one photo and 2 to its views in one pass (at most ``tta.batch``); with ``set_sizes``, split
     engines at ``imgsz`` (a :class:`SplitShape`: one trunk engine, a head engine per set size, and a head for the
-    batches it takes over from the whole-model batch engine)."""
+    batches it takes over from the whole-model batch engine). An engine whose batches another one takes is left out."""
     ps = int(getattr(model, "patch_size", 14))
     side = max(ps, (int(imgsz) // ps) * ps)
     shapes = [EngineShape(side)]
@@ -459,4 +567,13 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
         head_batch = max((x.max_batch for x in batched), default=0)
         top = max(head_batch, *sizes)
         shapes.append(SplitShape(side, max_batch=top, opt_batch=top, head_batch=head_batch, set_sizes=sizes))
-    return list(dict.fromkeys(shapes))
+    shapes = list(dict.fromkeys(shapes))
+    # an engine whose batches another engine of the same size takes too would never run (the first that takes a call
+    # runs it): not built
+    return [x for x in shapes if not any(_covers(y, x) for y in shapes if y != x)]
+
+
+def _covers(y, x) -> bool:
+    """Whether engine ``y`` takes every batch engine ``x`` takes (both of whole-model batches, of one size)."""
+    return (isinstance(x, EngineShape) and isinstance(y, EngineShape) and x.set_size is None and y.set_size is None
+            and x.side == y.side and y.min_batch <= x.min_batch and x.max_batch <= y.max_batch)

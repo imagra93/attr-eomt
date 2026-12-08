@@ -403,8 +403,34 @@ with a warning the first time. Every module of the model goes in one engine, the
 cross-view sublayers included. Engines are kept on disk, one file per engine about the size of the float16 weights
 (`$EOMT_TENSORRT_CACHE`, default `~/.cache/attr-eomt/tensorrt`, a folder per GPU model and TensorRT version): compiling
 the same model again loads them in seconds instead of a minute or so per engine. On the GPU each engine holds its own
-float16 weights beside the PyTorch model's. `scripts/tensorrt_check.py weights.pt images/` compares the detections
-with PyTorch's on your photos (against bf16, beside float32's own difference to it) and times both.
+float16 weights beside the PyTorch model's.
+
+float16 engines are not bit-identical to PyTorch, whose own bfloat16 (predict's default) is not to float32 either:
+against float32, TensorRT's detections move about as much as bfloat16's or less. They are bit-identical from run to
+run and between the engines built and the same engines loaded from disk, so every process of a machine gives the same
+outputs. `scripts/tensorrt_check.py best.pt photos/ --tensorrt "<setting>"` checks it on your photos, in every use the
+setting covers: the detections against float32's beside bfloat16's, the passes that ran in PyTorch (any: a use the
+setting misses), reruns and engines from disk bit-identical, and the time of each.
+
+A service sets the same arguments from its config or its environment, with no TensorRT code of its own:
+
+```bash
+EOMT_TENSORRT=1                                          # every checkpoint EoMT(...) loads: compile()'s defaults
+EOMT_TENSORRT="batch=1,tiles=on,max_image_side=2048"     # compile()'s arguments as key=value pairs (or JSON)
+EOMT_TENSORRT="sets=on"                                  # multiview sets too (a single-photo model ignores it)
+```
+
+```python
+from eomt.engine.tensorrt import report
+
+m = EoMT("best.pt", tensorrt={"batch": 1, "tiles": True})   # from a service's YAML; wins over $EOMT_TENSORRT
+m = EoMT("best.pt", tensorrt=False)                          # PyTorch, whatever the environment says
+report(m.model)                                              # the engines in use (None: PyTorch), for the log
+```
+
+Off, on, a mapping, `key=value` pairs and JSON are read alike (`eomt.engine.tensorrt.setting`); an unknown key stops
+the load rather than leaving the service in PyTorch without a word. Without a CUDA device or torch-tensorrt the model
+loads in PyTorch with a warning saying why.
 
 ## Checkpoints
 

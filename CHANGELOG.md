@@ -7,8 +7,13 @@
   `sets`, through a trunk engine and a head engine per set size), each checked against PyTorch before it is used;
   anything no engine takes runs in PyTorch, with a warning the first time. The whole model goes in one engine, the
   pixel-detail branch and the cross-view sublayers included. Engines are kept on disk and loaded by the next compile
-  of the same model. `scripts/tensorrt_check.py` compares detections and times with PyTorch on your photos.
-  `uncompile()` goes back to PyTorch.
+  of the same model. Not bit-identical to PyTorch (float16), but no further from float32 than PyTorch's bfloat16, and
+  bit-identical across reruns and processes; `scripts/tensorrt_check.py` checks every use of a setting on your photos
+  (detections against float32 beside bfloat16, passes left in PyTorch, reruns, engines from disk, times).
+  `uncompile()` goes back to PyTorch. A service needs no TensorRT code: `EoMT(path, tensorrt=...)` or
+  `$EOMT_TENSORRT` (`1`, `batch=1,tiles=on`, a mapping or JSON: `compile()`'s arguments, read alike by
+  `eomt.engine.tensorrt.setting`) compiles a checkpoint as it loads; `eomt.engine.tensorrt.report(model)` lists the
+  engines in use.
 - **The pixel-detail branch, on by default for new trainings** (`ModelConfig.detail_width`, 128): a small CNN on the
   pixels at stride 2 and 4 that every mask prediction reads and that also feeds the FPN's fine level
   (`detail_fine`), a last mask step at 8x the patch grid (`detail_upscale`: 368 px masks at 644 px input) and a

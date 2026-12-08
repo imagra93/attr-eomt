@@ -81,8 +81,46 @@ def test_engines_take_their_inputs_and_the_rest_stays_in_pytorch(fake, tmp_path)
     assert net(torch.zeros(1, 3, 96, 96))["by"] == "pytorch"  # another size
     assert net(torch.zeros(1, 3, 64, 96))["by"] == "pytorch"  # not square
     assert net(torch.zeros(2, 3, 64, 64), set_ids=torch.zeros(2))["by"] == "pytorch"  # a set, no set engine
+    assert trt.report(net) is report and report["passes"] == {"tensorrt": 2, "pytorch": 4}
     uninstall(net)
-    assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"
+    assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch" and trt.report(net) is None
+
+
+def test_a_setting_is_read_from_every_form_a_service_keeps_it_in():
+    s = trt.setting
+    for off in (None, False, "", "0", "off", "OFF", "no", "none", " false "):
+        assert s(off) is None
+    for on in (True, "1", "on", "true", "Yes"):
+        assert s(on) == {}
+    assert s("batch=1,tiles=on max_image_side=2048") == {"batch": 1, "tiles": True, "max_image_side": 2048}
+    assert s('{"batch": 4, "tiles": {"size": 644}, "imgsz": null}') == {"batch": 4, "tiles": {"size": 644}}
+    assert s({"sets": "2-4", "augment": "off", "max_gap": "0.05", "cache_dir": Path("/x")}) == {
+        "sets": (2, 3, 4), "augment": False, "max_gap": 0.05, "cache_dir": "/x"}
+    assert s("sets=2+4") == {"sets": (2, 4)} and s("sets=on") == {"sets": True} and s({"sets": [3]}) == {"sets": (3,)}
+    assert s("tiles=644") == {"tiles": 644} and s("tiles=1") == {"tiles": True}
+    for bad in ("batch=two", "tilse=on", "batch", {"batch": True}, "sets=x", "augment=maybe", 3):
+        with pytest.raises(ValueError):
+            s(bad)
+
+
+def test_a_checkpoint_compiles_as_it_loads_from_the_argument_or_the_environment(monkeypatch, tmp_path):
+    from eomt import EoMT
+
+    ckpt = tmp_path / "m.pt"
+    EoMT("s", device="cpu", pretrained=False, nc=3, imgsz=140).save(ckpt)
+    calls = []
+    monkeypatch.setattr(EoMT, "compile", lambda self, **kw: calls.append(kw))
+    monkeypatch.delenv(trt.ENV, raising=False)
+    EoMT(ckpt, device="cpu")  # off unless asked
+    monkeypatch.setenv(trt.ENV, "batch=1,tiles=on")
+    EoMT(ckpt, device="cpu")
+    EoMT(ckpt, device="cpu", tensorrt={"batch": 4})  # the argument wins over the environment
+    EoMT(ckpt, device="cpu", tensorrt=False)
+    EoMT("s", device="cpu", pretrained=False, nc=3, imgsz=140)  # a new model: nothing to serve yet
+    assert calls == [{"batch": 1, "tiles": True}, {"batch": 4}]
+    monkeypatch.setenv(trt.ENV, "bacth=1")
+    with pytest.raises(ValueError, match="unknown key"):  # a typo stops the service
+        EoMT(ckpt, device="cpu")
 
 
 def test_engines_are_kept_on_disk_and_the_next_install_loads_them(fake, tmp_path):
@@ -198,6 +236,8 @@ def test_the_plan_of_tta_tiles_and_scales():
     assert plan(Tiny(), 644, tta=cfg, max_image_side=1024) == [
         EngineShape(644), EngineShape(644, max_batch=5, min_batch=2, opt_batch=5), EngineShape(966)]
     assert plan(Tiny(), 644, tta=cfg) == [EngineShape(644), EngineShape(966)]  # an image no larger than 644
+    assert plan(Tiny(), 644, batch=8, tta=cfg, max_image_side=1024) == [  # the tiles' 2-5 go to the 2-8 engine
+        EngineShape(644), EngineShape(644, max_batch=8, min_batch=2, opt_batch=8), EngineShape(966)]
     assert plan(Tiny(), 650, batch=8, set_sizes=(3, 2)) == [
         EngineShape(644), trt.SplitShape(644, max_batch=8, opt_batch=8, head_batch=8, set_sizes=(2, 3))]
     assert plan(Tiny(), 644, set_sizes=(2, 3, 4)) == [
