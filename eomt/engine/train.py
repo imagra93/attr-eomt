@@ -88,13 +88,15 @@ class ModelConfig:
 
     ``fpn_scales``: the multi-scale pyramid read by the queries (``None`` = the original single-scale EoMT).
     ``num_upscale_blocks``: mask-head upsampling steps (``None`` = the size preset's, 2; 3 gives finer masks).
-    ``detail_width``: the pixel-detail branch (:class:`~eomt.model.DetailBranch`, ``None`` = off): a small CNN on the
-    pixels, at stride 2 and 4, read by every mask prediction; ``detail_fine`` also adds it to the FPN's fine level and
-    ``detail_upscale`` gives the final mask one more step (8x the patch grid) from its stride-2 features;
-    ``detail_deform`` gives every query block a deformable cross-attention (Deformable DETR) into its stride-4
-    features and the FPN's fine level, around where each query looks. A warm start
-    takes ``num_upscale_blocks`` and the detail branch from here when they are set (what fits loads; the rest starts
-    fresh: a new upscale step, the branch at zero output).
+    ``detail_width``: the pixel-detail branch (:class:`~eomt.model.DetailBranch`; on by default, ``0`` or ``None`` =
+    off): a small CNN on the pixels, at stride 2 and 4, read by every mask prediction; ``detail_fine`` also adds it to
+    the FPN's fine level, ``detail_upscale`` gives the final mask one more step (8x the patch grid) from its stride-2
+    features, and ``detail_deform`` gives every query block a deformable cross-attention (Deformable DETR) into its
+    stride-4 features and the FPN's fine level, around where each query looks. ``detail_fine`` / ``detail_upscale``
+    ``None`` (the default) = on when the architecture has room for them: an FPN with its 2x level, two mask-head
+    upsampling steps. A warm start takes ``num_upscale_blocks`` from here when it is set; it keeps its checkpoint's
+    detail branch when the checkpoint has one, else adds the one set here (``0`` = none). What fits loads; the rest
+    starts fresh: a new upscale step, the branch at zero output. Checkpoints from before the branch load without it.
     The loss weights are those of the reference recipe; ``iou_aware_cls`` trains a matched query's class probability
     towards ``(1 + mask IoU) / 2`` so the score ranks masks by quality, and ``quality_weight > 0`` adds a head that
     predicts each mask's IoU (Mask Scoring R-CNN). ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
@@ -115,18 +117,22 @@ class ModelConfig:
     aux_head_layers: int = 2
     aux_head_hidden: int | None = None
     aux_head_dropout: float = 0.0
-    detail_width: int | None = None
-    detail_fine: bool = True
-    detail_upscale: bool = False
-    detail_deform: bool = False
+    detail_width: int | None = 128
+    detail_fine: bool | None = None
+    detail_upscale: bool | None = None
+    detail_deform: bool = True
 
     def __post_init__(self) -> None:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
 
-    def detail_branch(self) -> dict | None:
+    def detail_branch(self, fpn_scales: tuple[float, ...] | None = None,
+                      num_upscale_blocks: int | None = None) -> dict | None:
+        """The branch for a model with this FPN and mask-head depth (``None`` = the size presets', 2)."""
         if not self.detail_width:
             return None
-        return {"width": int(self.detail_width), "fine": bool(self.detail_fine), "upscale": bool(self.detail_upscale),
+        fine = self.detail_fine if self.detail_fine is not None else 2.0 in (fpn_scales or ())
+        upscale = self.detail_upscale if self.detail_upscale is not None else (num_upscale_blocks or 2) == 2
+        return {"width": int(self.detail_width), "fine": bool(fine), "upscale": bool(upscale),
                 "deform": bool(self.detail_deform)}
 
     def loss_weights(self, family: str) -> dict:
@@ -974,17 +980,21 @@ def train(
     # a warm start keeps its checkpoint's architecture and takes the loss weights of the model section
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
-    detail_branch = mcfg.detail_branch()
+    detail_branch, own_branch = None, False
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
         fpn_scales = src.get("fpn_scales")
         warm = not resume and mv is None  # a warm start: the model section may add an upscale step or the detail branch
         if not (warm and mcfg.num_upscale_blocks is not None):
             num_upscale_blocks = src.get("num_upscale_blocks")
-        if not (warm and detail_branch is not None):
-            detail_branch = src.get("detail_branch")
+        # the checkpoint's detail branch stays, except on a warm start from one without it (the model section's is
+        # added) or with the branch set off (0): a resume and a multi-view post-training keep their checkpoint's
+        if not warm or (src.get("detail_branch") and mcfg.detail_width):
+            detail_branch, own_branch = src.get("detail_branch"), True
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
+    if not own_branch and not is_detect:  # the branch is the instance family's
+        detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
     mask_anneal = ocfg.mask_anneal and not is_detect and mv is None
     if mv is not None:
         if src is None or is_detect:

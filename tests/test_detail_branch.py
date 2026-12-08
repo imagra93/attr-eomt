@@ -154,7 +154,7 @@ def test_every_architecture_sees_the_same_photos_and_augmentations(tmp_path, mon
                 yield batch
 
     monkeypatch.setattr(tr, "DataLoader", Spy)
-    for name, model in (("plain", {}), ("branch", {"detail_width": 16, "detail_deform": True})):
+    for name, model in (("plain", {"detail_width": 0}), ("branch", {"detail_width": 16, "detail_deform": True})):
         tr.train(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=IMGSZ, epochs=1, batch=2,
                  nominal_batch=2, workers=1, device="cpu", amp=False, pretrained=False, seed=0,
                  project=str(tmp_path / "runs"), name=name, optim={"ema": False}, model=model)
@@ -171,15 +171,46 @@ def test_a_warm_start_adds_the_branch_an_upscale_step_or_another_input_size(tmp_
     _warm(tmp_path, img_dir, jf, init, "d", detail_width=16, detail_upscale=True, detail_deform=True)
     m = load_model(tmp_path / "runs" / "d" / "weights" / "last.pt", device="cpu")
     assert m.detail_cfg == {"width": 16, "fine": True, "upscale": True, "deform": True}
-    _warm(tmp_path, img_dir, jf, init, "u3", num_upscale_blocks=3)
+    _warm(tmp_path, img_dir, jf, init, "u3", num_upscale_blocks=3, detail_width=0)
     assert load_model(tmp_path / "runs" / "u3" / "weights" / "last.pt", device="cpu").num_upscale_blocks == 3
-    _warm(tmp_path, img_dir, jf, init, "plain")  # nothing set: the checkpoint's architecture and size
+    _warm(tmp_path, img_dir, jf, init, "plain", detail_width=0)  # the branch off: the checkpoint's architecture and size
     plain = load_model(tmp_path / "runs" / "plain" / "weights" / "last.pt", device="cpu")
     assert plain.num_upscale_blocks == 2 and plain.detail_cfg is None and plain.image_size == IMGSZ
-    _warm(tmp_path, img_dir, jf, init, "big", imgsz=IMGSZ + 28)  # another input size: position embeddings resized
+    _warm(tmp_path, img_dir, jf, init, "big", imgsz=IMGSZ + 28, detail_width=0)  # position embeddings resized
     big = load_model(tmp_path / "runs" / "big" / "weights" / "last.pt", device="cpu")
     assert big.image_size == IMGSZ + 28
     assert big.eomt.embeddings.position_embeddings.weight.shape[0] == ((IMGSZ + 28) // 14) ** 2
+
+
+def test_the_branch_is_on_by_default_where_it_fits_and_a_warm_start_keeps_a_checkpoints_own(tmp_path):
+    """3.2.0: new trainings get the whole branch (fine level, 368 mask, deformable attention) where the architecture has
+    room for it; a warm start from a checkpoint without it adds it, one from a checkpoint with it keeps that one, and
+    checkpoints from before the branch still load without it."""
+    from eomt.engine.train import ModelConfig
+
+    full = {"width": 128, "fine": True, "upscale": True, "deform": True}
+    assert ModelConfig().detail_branch(FPN, None) == full
+    assert ModelConfig().detail_branch(None, 3) == {**full, "fine": False, "upscale": False}  # no 2x level, 3 steps
+    assert ModelConfig(detail_width=0).detail_branch(FPN, None) is None
+    with pytest.raises(ValueError, match="fpn_scales must include 2.0"):  # asked for where it cannot be
+        build_model("s", nc=2, imgsz=IMGSZ, fpn_scales=None,
+                    detail_branch=ModelConfig(detail_fine=True).detail_branch(None, None))
+
+    img_dir, jf = _coco(tmp_path)
+    torch.manual_seed(0)
+    start = build_model("s", nc=2, imgsz=IMGSZ, fpn_scales=FPN)
+    init = tmp_path / "init.pt"  # a checkpoint from before the branch: no detail_branch key
+    save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=IMGSZ, fpn_scales=start.fpn_scales,
+                                    loss_weights=start.loss_weights, num_upscale_blocks=2), init)
+    assert load_model(init, device="cpu").detail_cfg is None
+    _warm(tmp_path, img_dir, jf, init, "added", detail_width=16)  # added: the defaults where it fits
+    added = tmp_path / "runs" / "added" / "weights" / "last.pt"
+    assert load_model(added, device="cpu").detail_cfg == {**full, "width": 16}
+    _warm(tmp_path, img_dir, jf, added, "kept", detail_width=32, detail_deform=False)  # the checkpoint's branch stays
+    kept = load_model(tmp_path / "runs" / "kept" / "weights" / "last.pt", device="cpu")
+    assert kept.detail_cfg == {**full, "width": 16}
+    _warm(tmp_path, img_dir, jf, added, "dropped", detail_width=0)
+    assert load_model(tmp_path / "runs" / "dropped" / "weights" / "last.pt", device="cpu").detail_cfg is None
 
 
 # ----------------------------------------------------------------------------------------- close-ups of small ones

@@ -87,6 +87,11 @@ What differs from the reference EoMT, all on by default and measured on real dat
   grid, and dice is computed on every GT pixel — so instances of a few pixels are matched and supervised.
 - **A multi-scale pyramid** (ViTDet-style FPN) that the queries cross-attend to.
 - **Scores that rank masks by quality**: IoU-aware class targets and a mask-quality head (Mask Scoring R-CNN).
+- **A pixel-detail branch** (3.2.0): a small CNN on the pixels, at stride 2 and 4, that every mask prediction reads
+  and that also feeds the pyramid's fine level; a last mask step at 8x the patch grid (368 px masks at 644 px input);
+  and in every query block a deformable cross-attention (Deformable DETR) into its features, around where the query
+  looks. It is for small and thin objects. New trainings get it (`model.detail_width: 0` leaves it out); a warm start
+  from a checkpoint without it adds it at zero output, and checkpoints from before it load without it.
 
 ---
 ## Factorizing the label space
@@ -188,10 +193,10 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
 | `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
-| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
+| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
-| `aug` | the augmentation (`AugConfig`) |
+| `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default) |
 | `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, below) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |

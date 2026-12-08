@@ -2,6 +2,19 @@
 
 ## 3.2.0 (unreleased)
 
+- **The pixel-detail branch, on by default for new trainings** (`ModelConfig.detail_width`, 128): a small CNN on the
+  pixels at stride 2 and 4 that every mask prediction reads and that also feeds the FPN's fine level
+  (`detail_fine`), a last mask step at 8x the patch grid (`detail_upscale`: 368 px masks at 644 px input) and a
+  deformable cross-attention (Deformable DETR) in every query block, around where the query looks (`detail_deform`).
+  For small and thin objects. `detail_fine` / `detail_upscale` follow the architecture by default (on with the FPN's 2x
+  level, with two mask-head upsampling steps). Checkpoints from before load without it, as they were; a warm start
+  from one adds the branch at zero output, and a warm start from a checkpoint with a branch keeps that one.
+  `detail_width: 0` trains the 3.1 architecture. The checkpoint records the branch (`detail_branch`).
+- **Close-ups of small instances** (`AugConfig.zoom_small_px`, off by default): the close-up (`zoom_prob`,
+  `zoom_scale`) centres on an instance smaller than `zoom_small_px`² at the whole-image view (32: COCO's small); a
+  photo without one is not zoomed. For small objects: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32`.
+- **Warm starts at another input size**: `train.imgsz` different from the checkpoint's resizes its position
+  embeddings; `model.num_upscale_blocks` set on a warm start adds an upscale step.
 - **The deployable checkpoint, written by the trainer**: once the schedule is complete, `weights/final.pt` holds the
   last epoch's EMA weights (mask-free, LoRA merged), for when the last epoch, not the best validation, is what gets
   deployed. `EoMT(path, ema=True)`, `load_model(path, ema=True)` and `scripts/export.py --ema` take a trainer state's
