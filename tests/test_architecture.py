@@ -3,6 +3,8 @@ gate and bf16 inference (CPU, no network). The HF-parity of the default model is
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -431,9 +433,13 @@ def test_the_last_epoch_is_written_as_final_pt_and_each_checkpoint_says_how_it_w
     assert not all(torch.equal(want[k], v) for k, v in raw.items())
     with pytest.raises(ValueError, match="no EMA"):
         load_model(res["final"], device="cpu", ema=True)
+    folder = load_model(Path(res["weights_dir"]).parent, device="cpu", ema=True)  # a run folder: its last.pt's EMA
+    assert all(torch.equal(want[k], v) for k, v in folder.state_dict().items())
     # a run stopped before the end of its schedule has no final.pt
     kw["name"] = "g"
     assert train(epochs=3, stop_after_epochs=1, **kw)["final"] is None
+    kw["name"] = "f"  # nor has one stopped early in the folder of a run that had one: that one is not this run's
+    assert train(epochs=3, stop_after_epochs=1, **kw)["final"] is None and Path(res["final"]).is_file()
 
 
 def test_the_ema_memory():
@@ -498,6 +504,10 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
         check_train(path, model="s", multiview={"xview": True})
     with pytest.raises(ValueError, match="outside"):
         check_train(path, model="s", save_epochs=[4])
+    with pytest.raises(ValueError, match="num_upscale_blocks 2"):  # what building the model would refuse
+        check_train(_run_yaml(tmp_path / "c", model={"detail_upscale": True, "num_upscale_blocks": 3}), model="s")
+    with pytest.raises(ValueError, match="must include 2.0"):
+        check_train(_run_yaml(tmp_path / "d", model={"detail_fine": True, "fpn_scales": None}), model="s")
 
 
 def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):

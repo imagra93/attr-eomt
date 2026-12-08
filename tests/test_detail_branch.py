@@ -229,6 +229,14 @@ def test_close_ups_focus_on_small_instances_only():
         AugConfig(zoom_small_px=-1.0)
 
 
+def test_a_thin_instance_is_small_wherever_it_lies():
+    aug = TrainAugment(160, AugConfig(zoom_prob=1.0, zoom_scale=(3.0, 3.0), zoom_small_px=32.0))
+    for offset in range(4):  # a 1 px line, on the pixels the area's sample reads or between them
+        thin = torch.zeros(1, 400, 400, dtype=torch.uint8)
+        thin[0, 50:350, 100 + offset] = 255
+        assert aug._zoom_ok(thin, None, False).tolist() == [True]
+
+
 # ----------------------------------------------------------------------------- multi-view post-training with the branch
 # (upscale blocks, detail branch): every option of the branch (2 blocks + its upscale step = 8x), 3 plain blocks (8x)
 MV_ARCHS = [(2, {"width": 16, "fine": True, "upscale": True, "deform": True}), (3, None)]

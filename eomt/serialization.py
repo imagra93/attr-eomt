@@ -294,12 +294,13 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
 def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> EoMTModel:
     """Rebuild an :class:`EoMTModel` from a checkpoint and load its weights (strictly: every weight must fit).
 
-    ``path`` may be a checkpoint file, a run/weights folder (``best.pt`` is preferred) or a ``hf://`` reference.
+    ``path`` may be a checkpoint file, a run/weights folder (``best.pt`` is preferred; ``last.pt`` with ``ema``) or a
+    ``hf://`` reference.
     Checkpoints of older versions are upgraded first (:func:`migrate_checkpoint`). ``ema``: from a trainer state
     (``last.pt``), its EMA weights instead of the raw ones, LoRA merged alike (what the trainer writes as ``final.pt``
     at the end of a run).
     """
-    path = resolve_checkpoint(path, prefer="best")
+    path = resolve_checkpoint(path, prefer="last" if ema else "best")  # the EMA is in the trainer state
     ckpt = migrate_checkpoint(load_raw(path))
     model = build_model(
         ckpt["size"],

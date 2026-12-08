@@ -739,8 +739,12 @@ class TrainAugment:
         if c.zoom_small_px > 0:  # small instances only: area at the whole-image view under zoom_small_px^2
             H, W = tgt.shape[-2:]
             fit = min(self.imgsz / H, self.imgsz / W)
-            on = tgt[:, ::4, ::4] > (127 if tgt.dtype == torch.uint8 else 0.5)  # every 4th pixel: x16 the area
-            area = on.flatten(1).sum(1).float() * 16.0 * fit * fit
+            thr = 127 if tgt.dtype == torch.uint8 else 0.5
+            area = (tgt[:, ::4, ::4] > thr).flatten(1).sum(1).float() * 16.0  # every 4th pixel: x16 the area
+            missed = area == 0  # thinner than the rows / columns read (a 1-3 px line between them): every pixel then
+            if bool(missed.any()):
+                area[missed] = (tgt[missed] > thr).flatten(1).sum(1).float()
+            area = area * fit * fit
             ok = ok & (area > 0) & (area < c.zoom_small_px ** 2)
         return ok if bool(ok.any()) else None
 

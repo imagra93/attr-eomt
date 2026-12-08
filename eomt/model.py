@@ -266,6 +266,19 @@ class ScaleBlock(nn.Module):
 #: a deformable cross-attention into its stride-4 features and the FPN's fine level (``deform``).
 DEFAULT_DETAIL_BRANCH: dict = {"width": 128, "fine": True, "upscale": False, "deform": False}
 
+
+def check_detail_branch(detail_branch: dict | None, *, fpn_scales, num_upscale_blocks: int | None) -> None:
+    """What the pixel-detail branch needs of the rest of the model, raised as building it would (and
+    :func:`eomt.engine.train.check_train` before a run): ``fine`` adds to the FPN's 2x level, ``upscale`` follows the
+    mask head's 4x (``num_upscale_blocks`` 2; ``None`` = the size presets', 2)."""
+    if not detail_branch:
+        return
+    if detail_branch.get("fine") and 2.0 not in (fpn_scales or ()):
+        raise ValueError("detail_branch fine=True adds to the FPN's 2x level: fpn_scales must include 2.0")
+    if detail_branch.get("upscale") and (num_upscale_blocks or 2) != 2:
+        # its step goes to the stride-2 features' fixed 8x grid: one x2 step only after the head's 4x
+        raise ValueError(f"the detail branch's upscale needs num_upscale_blocks 2 (4x), not {num_upscale_blocks}")
+
 #: The deformable cross-attention's shape: value width, heads, levels' sampling points per head.
 DEFORM_DIM, DEFORM_HEADS, DEFORM_POINTS = 256, 8, 4
 
@@ -1154,10 +1167,7 @@ class EoMTModel(nn.Module):
             config.detail_branch = self.detail_cfg
         self.config = config
         self.num_upscale_blocks = int(config.num_upscale_blocks)
-        if self.detail_cfg and self.detail_cfg.get("upscale") and self.num_upscale_blocks != 2:
-            # its step goes to the stride-2 features' fixed 8x grid: one x2 step only after the head's 4x
-            raise ValueError(f"the detail branch's upscale needs num_upscale_blocks 2 (4x), not "
-                             f"{self.num_upscale_blocks}")
+        check_detail_branch(self.detail_cfg, fpn_scales=self.fpn_scales, num_upscale_blocks=self.num_upscale_blocks)
         #: Upscale steps of the final mask: the head's, plus one with the detail branch's ``upscale``.
         self.mask_steps = self.num_upscale_blocks + int(bool(self.detail_cfg and self.detail_cfg.get("upscale")))
         self.eomt = EoMTEncoder(config, family=family)

@@ -48,7 +48,8 @@ from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig, build_val_transform
 from ..device import gpu_ids, resolve_device
 from ..ema import ModelEMA
-from ..model import DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, load_dinov2_backbone
+from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, check_detail_branch,
+                     load_dinov2_backbone)
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
@@ -841,6 +842,10 @@ def check_train(**kw) -> dict:
         init_weights=a["init_weights"], save_epochs=a["save_epochs"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
         raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
+    if not (a["init_weights"] or a["resume"]) and a["family"] != "detect":
+        # a new model's architecture is the model section's: its detail branch can be checked now
+        check_detail_branch(mcfg.detail_branch(mcfg.fpn_scales, mcfg.num_upscale_blocks),
+                            fpn_scales=mcfg.fpn_scales, num_upscale_blocks=mcfg.num_upscale_blocks)
     if mv is not None and a["train_transform"] is not None:
         raise ValueError("multiview uses the built-in augmentation: train_transform is not supported")
     for key, want_dir in (("train_images", True), ("train_json", False), ("val_images", True), ("val_json", False)):
@@ -1312,7 +1317,7 @@ def train(
         raise ValueError(f"val.best_key {best_key!r}: not a validation metric of this run (e.g. {val_keys[:3]} ...)")
 
     # --- epochs
-    epoch = start_epoch
+    epoch, written = start_epoch, set()  # written: the deployable checkpoints ("best", "final") this call wrote
     for epoch in range(start_epoch, epochs):
         step_model.train()
         if sampler is not None:
@@ -1464,6 +1469,7 @@ def train(
                 best_metric = cur
                 _save(weights_dir / "best.pt", state_dict=eval_model.state_dict(), trainer_state=False, row=row,
                       best=best_metric, selection="best")
+                written.add("best")
                 LOG.info(f"[epoch {epoch}] new best {best_key} {best_metric:.4f} -> best.pt")
             if epoch in keep_epochs:
                 _save(weights_dir / f"epoch{epoch}.pt", state_dict=eval_model.state_dict(), trainer_state=False,
@@ -1473,6 +1479,7 @@ def train(
             if epoch + 1 == epochs:  # the schedule complete: its last epoch, deployed when the last epoch is the rule
                 _save(weights_dir / "final.pt", state_dict=eval_model.state_dict(), trainer_state=False, row=row,
                       best=best_metric, selection="last")
+                written.add("final")
                 LOG.info(f"[epoch {epoch}] the last epoch's {'EMA' if ema_model is not None else 'raw'} weights "
                          f"-> final.pt")
             csv_log.append(row)
@@ -1491,7 +1498,8 @@ def train(
         tb.close()
     # the process's own numerics again (a predict() after train() in the same process runs without TF32)
     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.backends.cudnn.benchmark = numerics
-    best, final = weights_dir / "best.pt", weights_dir / "final.pt"
+    # this run's: written by this call, or by the run it resumes (an earlier run in the same folder left its own)
+    best, final = (str(weights_dir / f"{k}.pt") if (k in written or resume_path) and (weights_dir / f"{k}.pt").exists()
+                   else None for k in ("best", "final"))
     return {"best_metric": best_metric, "best_key": best_key, "last": str(weights_dir / "last.pt"),
-            "best": str(best) if best.exists() else None, "final": str(final) if final.exists() else None,
-            "weights_dir": str(weights_dir)}
+            "best": best, "final": final, "weights_dir": str(weights_dir)}
