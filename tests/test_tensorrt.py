@@ -1,8 +1,11 @@
 """TensorRT engines (eomt.engine.tensorrt): the dispatcher, the parity check, the plan; then real engines on a GPU."""
 import copy
+import gc
 import importlib.util
+import re
 import sys
 import types
+import weakref
 from pathlib import Path
 
 import pytest
@@ -18,16 +21,20 @@ class Tiny(torch.nn.Module):
     """Stands in for an EoMT model: its output dict, and what each call got."""
 
     patch_size = 14
+    xview_cfg = {"max_views": 4}  # cross-view sublayers: a set of two photos or more is no plain call
 
     def __init__(self):
         super().__init__()
         self.w = torch.nn.Parameter(torch.ones(1))
         self.eval()  # as a model is predicted with
 
-    def forward(self, x, **kw):
-        n = x.shape[0]
+    def forward(self, pixel_values, **kw):  # EoMTModel's name for the input
+        x, n = pixel_values, pixel_values.shape[0]
         return {"class_queries_logits": torch.full((n, 4, 3), 10.0, dtype=x.dtype),
-                "masks_queries_logits": torch.ones(n, 4, 8, 8, dtype=x.dtype), "by": "pytorch", "kw": kw}
+                "masks_queries_logits": torch.ones(n, 4, 8, 8, dtype=x.dtype),
+                "query_embed": torch.ones(n, 4, 6, dtype=x.dtype),
+                "aux_queries_logits": {"severity": torch.full((n, 4, 2), 2.0, dtype=x.dtype)},
+                "by": "pytorch", "kw": kw}
 
 
 class FakeEngine(torch.nn.Module):
@@ -45,6 +52,8 @@ class FakeEngine(torch.nn.Module):
         n = x.shape[0]
         return {"class_queries_logits": torch.full((n, 4, 3), 10.0 + self.state["shift"], dtype=x.dtype),
                 "masks_queries_logits": torch.full((n, 4, 8, 8), 1.0 + self.state["mask_shift"], dtype=x.dtype),
+                "query_embed": torch.ones(n, 4, 6, dtype=x.dtype),
+                "aux_queries_logits": {"severity": torch.full((n, 4, 2), 2.0 + self.state["aux_shift"], dtype=x.dtype)},
                 "by": "engine", "dtype": x.dtype, "autocast": torch.is_autocast_enabled("cpu")}
 
 
@@ -52,7 +61,7 @@ class FakeEngine(torch.nn.Module):
 def fake(monkeypatch):
     """A fake torch_tensorrt whose engines answer with class logits off by ``state["shift"]`` and mask logits by
     ``state["mask_shift"]``; the builds' arguments in ``calls``."""
-    calls, state = [], {"shift": 0.05, "mask_shift": 0.0}
+    calls, state = [], {"shift": 0.05, "mask_shift": 0.0, "aux_shift": 0.0}
 
     def compile(module, **kw):  # noqa: A001 - torch_tensorrt.compile's name
         calls.append({**kw, "dtype": next(module.parameters()).dtype})
@@ -65,7 +74,7 @@ def fake(monkeypatch):
     def save(engine, path, **kw):
         assert kw["output_format"] == "exported_program" and kw["retrace"]
         Path(path).write_bytes(b"engine")
-        disk[Path(path).name.replace(".tmp.pt2", ".pt2")] = engine
+        disk[re.sub(r"\.\d+-[0-9a-f]{8}\.tmp\.pt2$", ".pt2", Path(path).name)] = engine  # its own temporary name
 
     def load(path):
         if Path(path).read_bytes() != b"engine":
@@ -114,6 +123,7 @@ def test_a_setting_is_read_from_every_form_a_service_keeps_it_in():
         "sets": (2, 3, 4), "augment": False, "max_gap": 0.05, "max_mask_gap": 0.01, "cache_dir": "/x"}
     assert s("sets=2+4") == {"sets": (2, 4)} and s("sets=on") == {"sets": True} and s({"sets": [3]}) == {"sets": (3,)}
     assert s("tiles=644") == {"tiles": 644} and s("tiles=1") == {"tiles": True}
+    assert s(1) == {} and s(0) is None  # a YAML's tensorrt: 1
     for bad in ("batch=two", "tilse=on", "batch", {"batch": True}, "sets=x", "augment=maybe", 3):
         with pytest.raises(ValueError):
             s(bad)
@@ -144,8 +154,8 @@ def test_engines_are_kept_on_disk_and_the_next_install_loads_them(fake, tmp_path
     net = Tiny()
     first = install(net, [EngineShape(64)], cache_dir=tmp_path)
     assert len(calls) == 1 and first["engines"][0]["loaded"] is False
-    kept = list(tmp_path.glob("*.pt2"))
-    assert len(kept) == 1 and not list(tmp_path.glob("*.tmp*"))
+    kept = list(tmp_path.rglob("*.pt2"))
+    assert len(kept) == 1 and not list(tmp_path.rglob("*.tmp*"))
     again = install(net, [EngineShape(64)], cache_dir=tmp_path)  # the same weights: loaded, not built
     assert len(calls) == 1 and again["engines"][0]["loaded"] is True
     assert net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
@@ -155,7 +165,7 @@ def test_engines_are_kept_on_disk_and_the_next_install_loads_them(fake, tmp_path
     with torch.no_grad():
         net.w.add_(1)  # other weights: another engine, another file
     install(net, [EngineShape(64)], cache_dir=tmp_path)
-    assert len(calls) == 2 and len(list(tmp_path.glob("*.pt2"))) == 2
+    assert len(calls) == 2 and len(list(tmp_path.rglob("*.pt2"))) == 2
     with torch.no_grad():
         net.w.sub_(1)
     kept[0].write_bytes(b"half a file")  # a file that does not load is built again
@@ -187,7 +197,7 @@ def test_an_engine_off_pytorch_is_refused(fake, tmp_path):
         report = install(net, [EngineShape(64)], cache_dir=tmp_path)
         assert not report["engines"] and len(report["refused"]) == 1 and "forward" not in vars(net)
         assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"
-        assert not list(tmp_path.glob("*.pt2"))  # not kept on disk either
+        assert not list(tmp_path.rglob("*.pt2"))  # not kept on disk either
 
 
 def test_an_engine_whose_masks_stray_is_refused_though_its_classes_agree(fake, tmp_path):
@@ -203,6 +213,95 @@ def test_an_engine_whose_masks_stray_is_refused_though_its_classes_agree(fake, t
     assert [e["shape"] for e in report["engines"]] == ["64px x1"] and net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
     report = install(net, [EngineShape(64)], cache_dir=tmp_path, max_mask_gap=0.001)  # a stricter limit
     assert not report["engines"]
+
+
+def test_set_arguments_that_form_no_set_are_plain_calls(fake, tmp_path):
+    shapes = [EngineShape(64), EngineShape(64, max_batch=4, min_batch=2, opt_batch=4)]
+    net = Tiny()
+    install(net, shapes, cache_dir=tmp_path)
+    assert net(torch.zeros(1, 3, 64, 64), set_ids=torch.zeros(1, dtype=torch.long))["by"] == "engine"  # one photo
+    assert net(torch.zeros(1, 3, 64, 64), one_set=True)["by"] == "engine"
+    assert net(torch.zeros(3, 3, 64, 64), set_ids=torch.arange(3))["by"] == "engine"  # each photo alone
+    assert net(torch.zeros(3, 3, 64, 64), set_ids=torch.tensor([0, 0, 1]))["by"] == "pytorch"  # a set of two
+    assert net(torch.zeros(1, 3, 64, 64), set_ids=torch.zeros(1), keep_xview_attn=True)["by"] == "pytorch"
+    single = Tiny()
+    single.xview_cfg = None  # no cross-view sublayers: set arguments change nothing
+    install(single, shapes, cache_dir=tmp_path)
+    assert single(torch.zeros(3, 3, 64, 64), set_ids=torch.zeros(3))["by"] == "engine"
+    assert single(torch.zeros(2, 3, 64, 64), one_set=True)["by"] == "engine"
+
+
+def test_an_engine_that_cannot_be_built_leaves_its_calls_to_pytorch(fake, tmp_path, monkeypatch):
+    real = trt.build
+
+    def build(model, shape, **kw):  # the 2-4 engine runs out of GPU memory while it builds
+        if shape.max_batch > 1:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB\nmore lines")
+        return real(model, shape, **kw)
+
+    monkeypatch.setattr(trt, "build", build)
+    net = Tiny()
+    report = install(net, [EngineShape(64), EngineShape(64, max_batch=4, min_batch=2, opt_batch=4)],
+                     cache_dir=tmp_path)
+    assert [e["shape"] for e in report["engines"]] == ["64px x1"] and not report["refused"]
+    assert [(f["shape"], f["error"]) for f in report["failed"]] == [
+        ("64px x2-4", "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB")]
+    assert net(torch.zeros(1, 3, 64, 64))["by"] == "engine" and net(torch.zeros(3, 3, 64, 64))["by"] == "pytorch"
+
+
+def test_a_cache_folder_that_cannot_be_written_keeps_the_engines_in_memory(fake, tmp_path):
+    calls, _ = fake
+    blocked = tmp_path / "file"
+    blocked.write_text("not a folder")
+    for _ in range(2):  # nothing on disk: each install builds
+        report = install(Tiny(), [EngineShape(64)], cache_dir=blocked / "engines")
+        assert [e["loaded"] for e in report["engines"]] == [False]
+    assert len(calls) == 2 and not list(tmp_path.glob("**/*.pt2"))
+
+
+def test_an_engine_whose_other_outputs_stray_is_refused(fake, tmp_path):
+    _, state = fake
+    for shift in (0.5, float("nan")):  # an attribute head 25 % off, or not finite; classes and masks agree
+        state["aux_shift"] = shift
+        report = install(Tiny(), [EngineShape(64)], cache_dir=tmp_path)
+        assert not report["engines"] and report["refused"][0]["mask_gap"] < trt.MAX_MASK_GAP
+    state["aux_shift"] = 0.01  # float16's noise
+    report = install(Tiny(), [EngineShape(64)], cache_dir=tmp_path)
+    assert report["engines"][0]["other_gap"] == pytest.approx(0.005, abs=1e-3)
+
+
+def test_the_dispatcher_takes_the_input_by_keyword_and_lets_the_model_go(fake, tmp_path):
+    net = Tiny()
+    install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert net(pixel_values=torch.zeros(1, 3, 64, 64))["by"] == "engine"
+    out = net(pixel_values=torch.zeros(2, 3, 64, 64), set_ids=torch.zeros(2))
+    assert out["by"] == "pytorch" and set(out["kw"]) == {"set_ids"}  # the call as it was made
+    gone = weakref.ref(net)
+    gc.disable()  # dropped, the model and its engines go at once, not at the next garbage collection
+    try:
+        del net
+        assert gone() is None
+    finally:
+        gc.enable()
+
+
+def test_engines_are_kept_per_gpu_and_tensorrt_under_any_cache_folder(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(__version__="2.14.0"))
+    monkeypatch.setitem(sys.modules, "tensorrt", types.SimpleNamespace(__version__="11.1.0.106"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "NVIDIA GeForce RTX 5090")
+    sub = "NVIDIA-GeForce-RTX-5090-sm120-trt11.1.0.106-torch-tensorrt2.14.0"
+    assert trt.default_cache_dir("cuda", tmp_path) == tmp_path / sub  # a cache_dir given gets the folder too
+    monkeypatch.setenv("EOMT_TENSORRT_CACHE", str(tmp_path / "env"))
+    assert trt.default_cache_dir("cuda") == tmp_path / "env" / sub
+
+
+def test_compile_builds_no_set_engines_for_a_single_photo_model(monkeypatch):
+    from eomt import EoMT
+
+    monkeypatch.setattr(trt, "install", lambda model, shapes, **kw: shapes)
+    m = EoMT("s", device="cpu", pretrained=False, nc=3, imgsz=140)
+    assert not any(isinstance(sh, trt.SplitShape) for sh in m.compile(sets=(2, 3)))
 
 
 def test_a_set_engine_takes_one_set_of_its_size(fake, tmp_path):
@@ -232,9 +331,7 @@ def test_split_engines_serve_sets_of_any_size_through_one_trunk(monkeypatch, tmp
         if isinstance(module, trt._Trunk):
             trunks.append(kw["inputs"][0])
             return lambda x: torch.zeros(x.shape[0], 5, 8, dtype=x.dtype)
-        return lambda x, h=None: {"class_queries_logits": torch.full((x.shape[0], 4, 3), 10.0, dtype=x.dtype),
-                                  "masks_queries_logits": torch.ones(x.shape[0], 4, 8, 8, dtype=x.dtype),
-                                  "by": "split" if h is not None else "engine"}
+        return lambda x, h=None: {**Tiny().forward(x), "by": "split" if h is not None else "engine"}  # its outputs
 
     monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(
         compile=compile, Input=lambda **kw: kw, __version__=torch.__version__))
@@ -355,6 +452,12 @@ def test_real_engines_agree_with_pytorch(tmp_path, db):
         in_set = model(x, set_ids=torch.zeros(3, dtype=torch.long))
     for ref, out in ((ref_one, one), (ref_pair, pair), (ref_set, in_set)):
         assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
+        assert trt.other_gap(ref, out) < trt.MAX_OTHER_GAP
+    before = dict(trt.report(model)["passes"])
+    with torch.no_grad():  # a photo alone in its set: the one-photo engine, the same outputs
+        alone = model(x[:1], set_ids=torch.zeros(1, dtype=torch.long))
+    assert trt.report(model)["passes"]["tensorrt"] == before["tensorrt"] + 1
+    assert torch.equal(alone["class_queries_logits"], one["class_queries_logits"])
     assert one["class_queries_logits"].dtype == torch.float16
     assert one["masks_queries_logits"].shape[-1] == 224 // 14 * (8 if db else 4)  # the 368 guided mask: 8x the grid
 
@@ -368,6 +471,18 @@ def test_trunk_then_head_is_the_whole_forward(db):
         split = model(x, one_set=True, trunk=model.eomt.encode_trunk(x))
     for k in ("class_queries_logits", "masks_queries_logits"):
         assert torch.equal(whole[k], split[k])
+
+
+@pytest.mark.parametrize("db", ARCHS)
+def test_a_photo_alone_in_its_set_is_the_plain_call(db):
+    model = _live(db)  # what lets the plain engines take such calls
+    x = torch.randn(3, 3, 224, 224)
+    with torch.no_grad():
+        alone, plain = model(x, set_ids=torch.arange(3)), model(x)
+        one = (model(x[:1]), model(x[:1], one_set=True), model(x[:1], set_ids=torch.zeros(1, dtype=torch.long)))
+    for k in ("class_queries_logits", "masks_queries_logits"):
+        assert torch.equal(alone[k], plain[k])
+        assert torch.equal(one[0][k], one[1][k]) and torch.equal(one[0][k], one[2][k])
 
 
 @pytest.mark.parametrize("db", ARCHS)

@@ -27,7 +27,7 @@ def main() -> None:
     p.add_argument("--dtype", default="bf16", choices=("bf16", "fp16"), help="Precision of the Linear / Conv weights.")
     p.add_argument("--ema", action="store_true", help="From a trainer state (last.pt): its EMA weights, not the raw.")
     args = p.parse_args()
-    EoMT(args.weights, device="cpu", ema=args.ema).save(args.out, dtype=args.dtype)
+    EoMT(args.weights, device="cpu", ema=args.ema, tensorrt=False).save(args.out, dtype=args.dtype)
     print(f"[export] {args.out}: {args.dtype} Linear / Conv weights")
 
 

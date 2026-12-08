@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> None:
         print(yaml.safe_dump(settings, sort_keys=False), end="")
         print(f"[check] {args.data}: ok")
         return
-    model = EoMT(args.weights or args.resume or args.size, device=args.device)
+    model = EoMT(args.weights or args.resume or args.size, device=args.device, tensorrt=False)
     result = model.train(data=args.data, resume=bool(args.resume), **kw)
     print(f"[done] best {result['best_key']}={result['best_metric']:.4f}; weights in {result['weights_dir']}"
           if result.get("best") else f"[done] weights in {result['weights_dir']}")

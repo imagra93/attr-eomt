@@ -155,9 +155,10 @@ def main() -> None:
         torch.cuda.empty_cache()
         taken = (free - torch.cuda.mem_get_info()[0]) / 2**30
         print(f"compile: {time.perf_counter() - t:.0f} s, engines: "
-              + ", ".join(f"{e['shape']} (gaps {e['gap']} / {e['mask_gap']}{', from disk' if e['loaded'] else ''})"
-                          for e in built["engines"])
+              + ", ".join(f"{e['shape']} (gaps {e['gap']} / {e['mask_gap']} / {e['other_gap']}"
+                          f"{', from disk' if e['loaded'] else ''})" for e in built["engines"])
               + (f"; refused: {[e['shape'] for e in built['refused']]}" if built["refused"] else "")
+              + (f"; failed: {[(e['shape'], e['error']) for e in built['failed']]}" if built["failed"] else "")
               + (f"; skipped: {built['skipped']}" if built["skipped"] else "")
               + f"; GPU memory they take: {taken:.1f} GB (the device's, other processes' changes included)")
         if report(m) is None:

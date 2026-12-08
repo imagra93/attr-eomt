@@ -488,6 +488,8 @@ class EoMT:
         size = _resolve_imgsz(imgsz, m)
         cfg = TTAConfig.resolve(augment, tiles)
         set_sizes = tuple(range(2, max_views(m) + 1)) if sets is True else tuple(sets or ())
+        if not getattr(m, "xview_cfg", None):  # a single-photo model: no sets to build for
+            set_sizes = ()
         return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
                        cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
                        max_mask_gap=MAX_MASK_GAP if max_mask_gap is None else max_mask_gap)
