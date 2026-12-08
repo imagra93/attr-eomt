@@ -13,10 +13,10 @@ version, so the next :func:`install` of the same model loads it in seconds inste
 engine, built or loaded, is checked against PyTorch before it is used. (torch-tensorrt's own engine cache needs
 refittable engines, and its refit cannot map the transposed convolution's bias.)
 
-Checked with torch-tensorrt 2.14 (TensorRT 11.1) and 2.15 with TensorRT 11.5. TensorRT 11.4, the one torch-tensorrt
-2.15 installs, can build wrong engines of a model with the pixel-detail branch (right again with the engine's
-intermediate tensors made outputs: one of its layer fusions): it is not used (:data:`BAD_TENSORRT`), and the message
-says how to put 11.5 in its place.
+Checked with torch-tensorrt 2.11 (TensorRT 10.15), 2.12 (10.16), 2.14 (11.1) and 2.15 with TensorRT 11.5. TensorRT
+11.4, the one torch-tensorrt 2.15 installs, can build wrong engines of a model with the pixel-detail branch (right
+again with the engine's intermediate tensors made outputs: one of its layer fusions): it is not used
+(:data:`BAD_TENSORRT`), and the message says how to put 11.5 in its place.
 """
 
 from __future__ import annotations

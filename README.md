@@ -439,11 +439,12 @@ loads in PyTorch with a warning saying why, and TensorRT never stops a load: an 
 GPU memory) is left out with a warning (`report(...)["failed"]`) and its passes run in PyTorch; a cache folder that
 cannot be written keeps the engines in memory.
 
-Checked on an RTX 5090 with torch 2.14 + torch-tensorrt 2.14 (TensorRT 11.1) and torch 2.15 + torch-tensorrt 2.15
-with TensorRT 11.5. torch-tensorrt 2.15 installs TensorRT 11.4, which can build wrong engines of a model with the
-pixel-detail branch, so `compile` does not use it: the model runs in PyTorch, with a warning saying so. Put TensorRT
-11.5 in its place: `pip install "tensorrt-cu13==11.5.0.63"` (pip warns that torch-tensorrt 2.15 asks for 11.4; the
-engines are right and as fast), or in a uv project `[tool.uv] override-dependencies = ["tensorrt-cu13==11.5.0.63",
+Checked on an RTX 5090 with torch 2.11, 2.12 and 2.14, each with its torch-tensorrt (TensorRT 10.15, 10.16 and 11.1;
+with 2.11 the engines take about twice the GPU memory), and torch 2.15 + torch-tensorrt 2.15 with TensorRT 11.5.
+torch-tensorrt 2.15 installs TensorRT 11.4, which can build wrong engines of a model with the pixel-detail branch, so
+`compile` does not use it: the model runs in PyTorch, with a warning saying so. Put TensorRT 11.5 in its place:
+`pip install "tensorrt-cu13==11.5.0.63"` (pip warns that torch-tensorrt 2.15 asks for 11.4; the engines are right and
+as fast), or in a uv project `[tool.uv] override-dependencies = ["tensorrt-cu13==11.5.0.63",
 "tensorrt-cu13-bindings==11.5.0.63", "tensorrt-cu13-libs==11.5.0.63"]`. attr-eomt cannot pin it for you: each
 torch-tensorrt pins its own TensorRT, and a requirement outside that range makes pip fail or go back to an old torch.
 Pin torch-tensorrt to your torch's minor version (`"torch-tensorrt==2.14.*"` with torch 2.14), or pip may move torch to
