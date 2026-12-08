@@ -2,6 +2,13 @@
 
 ## 3.2.0 (unreleased)
 
+- **TensorRT** (`EoMT.compile()`, `pip install "attr-eomt[tensorrt]"`): float16 engines for the passes a use makes
+  (one photo and batches at the trained size by default; TTA passes with `augment` / `tiles`; multiview sets with
+  `sets`, through a trunk engine and a head engine per set size), each checked against PyTorch before it is used;
+  anything no engine takes runs in PyTorch, with a warning the first time. The whole model goes in one engine, the
+  pixel-detail branch and the cross-view sublayers included. Engines are kept on disk and loaded by the next compile
+  of the same model. `scripts/tensorrt_check.py` compares detections and times with PyTorch on your photos.
+  `uncompile()` goes back to PyTorch.
 - **The pixel-detail branch, on by default for new trainings** (`ModelConfig.detail_width`, 128): a small CNN on the
   pixels at stride 2 and 4 that every mask prediction reads and that also feeds the FPN's fine level
   (`detail_fine`), a last mask step at 8x the patch grid (`detail_upscale`: 368 px masks at 644 px input) and a

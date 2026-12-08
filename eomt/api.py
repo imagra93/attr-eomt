@@ -445,17 +445,19 @@ class EoMT:
         save_checkpoint(ckpt, path)
 
     # ---------------------------------------------------------------- compile
-    def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 1,
+    def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 8,
                 augment: bool | dict = False, tiles: bool | int | dict = False, max_image_side: int | None = None,
                 sets: bool | tuple[int, ...] = False, cache_dir: str | Path | None = None,
                 max_gap: float | None = None) -> dict:
-        """Run this model's passes through TensorRT engines (float16) built now for this GPU: one photo at ``imgsz``
-        (the checkpoint's by default), up to ``batch`` photos, the TTA passes ``augment`` / ``tiles`` make on images up
-        to ``max_image_side``, and with ``sets`` multiview sets (True: 2 to max_views photos; a tuple: those sizes),
-        through one trunk engine and a head engine per set size. Each engine is checked against PyTorch first; one
-        that strays is not used. Anything no engine takes runs in PyTorch as before. Needs a CUDA device and
-        ``pip install "attr-eomt[tensorrt]"`` (torch-tensorrt matching your torch). Returns the report of
-        :func:`eomt.engine.tensorrt.install`."""
+        """Run this model's passes through TensorRT engines (float16) for this GPU: one photo at ``imgsz`` (the
+        checkpoint's by default), 2 to ``batch`` photos (8: :meth:`predict`'s default; 1 = the one-photo engine only),
+        the TTA passes ``augment`` / ``tiles`` make on images up to ``max_image_side``, and with ``sets`` multiview sets
+        (True: 2 to max_views photos; a tuple: those sizes), through one trunk engine and a head engine per set size.
+        Each engine is checked against PyTorch first; one that strays is not used. Anything no engine takes runs in
+        PyTorch as before, with a warning the first time. Engines are kept on disk (``cache_dir``, default
+        ``$EOMT_TENSORRT_CACHE`` or ``~/.cache/attr-eomt/tensorrt``, about the float16 weights' size each): compiling
+        the same model again loads them in seconds. Needs a CUDA device and ``pip install "attr-eomt[tensorrt]"``
+        (torch-tensorrt matching your torch). Returns the report of :func:`eomt.engine.tensorrt.install`."""
         if backend != "tensorrt":
             raise ValueError(f"backend {backend!r}: only 'tensorrt'")
         from .engine.predict import max_views

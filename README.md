@@ -53,6 +53,7 @@ identities = model.match("photos/subject_42/")     # one identity per physical i
 pip install attr-eomt                  # from PyPI
 pip install -e ".[dev]"                # from source (editable; [dev] adds pytest)
 pip install "attr-eomt[track]"         # + OpenCV and supervision, for examples/track.py
+pip install "attr-eomt[tensorrt]"      # + torch-tensorrt, for EoMT.compile (its 2.N goes with torch 2.N)
 ```
 
 Python 3.10+, PyTorch 2.6+. Training and inference run in bf16 on GPUs that support it.
@@ -384,6 +385,27 @@ m.save("best_bf16.pt", dtype="bf16")                       # half the file, the 
 photo's resolution; the network runs in bf16 on a GPU (`amp=False`: fp32). What the library reports goes to the
 standard `eomt` logger (stdout): `logging.getLogger("eomt").setLevel(logging.WARNING)` silences it.
 
+### TensorRT
+
+```python
+m = EoMT("best.pt")
+m.compile()                              # engines for one photo and batches of 2-8 at the trained size
+m.predict("folder/")                     # the same calls; the network passes run in TensorRT
+m.compile(tiles=True, max_image_side=2048)   # + the passes tiled inference makes on photos up to that side
+m.compile(sets=True)                     # a multiview model: sets of 2 to max_views photos (trunk + head engines)
+m.uncompile()                            # back to PyTorch
+```
+
+`compile` builds float16 engines for the passes a use makes (a 2.0x faster forward for EoMT-L at 644 px on an
+RTX 5090, 1.5x for a set of 4 photos), checks each against PyTorch on a seeded probe and refuses one that strays, and
+swaps the model's forward for a dispatcher: a pass an engine takes runs there, any other runs in PyTorch as before,
+with a warning the first time. Every module of the model goes in one engine, the pixel-detail branch and the
+cross-view sublayers included. Engines are kept on disk, one file per engine about the size of the float16 weights
+(`$EOMT_TENSORRT_CACHE`, default `~/.cache/attr-eomt/tensorrt`, a folder per GPU model and TensorRT version): compiling
+the same model again loads them in seconds instead of a minute or so per engine. On the GPU each engine holds its own
+float16 weights beside the PyTorch model's. `scripts/tensorrt_check.py weights.pt images/` compares the detections
+with PyTorch's on your photos (against bf16, beside float32's own difference to it) and times both.
+
 ## Checkpoints
 
 A checkpoint is a self-describing `torch.save` dict: the weights plus everything needed to rebuild and run the model
@@ -410,7 +432,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 
 - Pretrained COCO weights on the Hugging Face Hub (`EoMT.from_pretrained` is in place), a runnable sample dataset, and a
   public multi-photo dataset for `multiview` and matching.
-- ONNX / TensorRT export.
+- ONNX export.
 
 ## License
 

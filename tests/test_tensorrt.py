@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import sys
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -21,6 +22,7 @@ class Tiny(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.w = torch.nn.Parameter(torch.ones(1))
+        self.eval()  # as a model is predicted with
 
     def forward(self, x, **kw):
         n = x.shape[0]
@@ -44,8 +46,21 @@ def fake(monkeypatch):
                     "dtype": x.dtype, "autocast": torch.is_autocast_enabled("cpu")}
         return engine
 
+    disk = {}  # engines "saved": what load gives back for a file name
+
+    def save(engine, path, **kw):
+        assert kw["output_format"] == "exported_program" and kw["retrace"]
+        Path(path).write_bytes(b"engine")
+        disk[Path(path).name.removesuffix(".tmp")] = engine
+
+    def load(path):
+        if Path(path).read_bytes() != b"engine":
+            raise ValueError("not an engine")
+        return types.SimpleNamespace(module=lambda: disk[Path(path).name])
+
     monkeypatch.setitem(sys.modules, "torch_tensorrt",
-                        types.SimpleNamespace(compile=compile, Input=lambda **kw: kw, __version__=torch.__version__))
+                        types.SimpleNamespace(compile=compile, save=save, load=load, Input=lambda **kw: kw,
+                                              __version__=torch.__version__))
     monkeypatch.setattr(trt, "available", lambda device: (True, ""))
     return calls, state
 
@@ -70,6 +85,46 @@ def test_engines_take_their_inputs_and_the_rest_stays_in_pytorch(fake, tmp_path)
     assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"
 
 
+def test_engines_are_kept_on_disk_and_the_next_install_loads_them(fake, tmp_path):
+    calls, state = fake
+    net = Tiny()
+    first = install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert len(calls) == 1 and first["engines"][0]["loaded"] is False
+    kept = list(tmp_path.glob("*.ep"))
+    assert len(kept) == 1 and not list(tmp_path.glob("*.tmp"))
+    again = install(net, [EngineShape(64)], cache_dir=tmp_path)  # the same weights: loaded, not built
+    assert len(calls) == 1 and again["engines"][0]["loaded"] is True
+    assert net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
+    state["shift"] = 5.0  # an engine on disk is checked like a new one: off PyTorch, refused
+    assert not install(net, [EngineShape(64)], cache_dir=tmp_path)["engines"] and len(calls) == 1
+    state["shift"] = 0.05
+    with torch.no_grad():
+        net.w.add_(1)  # other weights: another engine, another file
+    install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert len(calls) == 2 and len(list(tmp_path.glob("*.ep"))) == 2
+    with torch.no_grad():
+        net.w.sub_(1)
+    kept[0].write_bytes(b"half a file")  # a file that does not load is built again
+    rebuilt = install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert len(calls) == 3 and rebuilt["engines"][0]["loaded"] is False and kept[0].read_bytes() == b"engine"
+
+
+def test_a_call_no_engine_takes_is_told_once_and_training_stays_in_pytorch(fake, tmp_path, capsys):
+    net = Tiny()
+    install(net, [EngineShape(64)], cache_dir=tmp_path)
+    capsys.readouterr()
+    for _ in range(2):
+        assert net(torch.zeros(3, 3, 64, 64))["by"] == "pytorch"
+    assert capsys.readouterr().out.count("3 photos at 64x64 px: no engine takes it") == 1
+    assert net(torch.zeros(2, 3, 64, 64), set_ids=torch.zeros(2))["by"] == "pytorch"
+    assert "a set of 2 photos at 64x64 px with set_ids" in capsys.readouterr().out
+    net.train()
+    assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"  # a training pass never goes to an engine
+    assert not capsys.readouterr().out
+    net.eval()
+    assert net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
+
+
 def test_an_engine_off_pytorch_is_refused(fake, tmp_path):
     _, state = fake
     for shift in (5.0, float("nan")):  # 50% off, as an engine built wrong; or NaN
@@ -78,6 +133,7 @@ def test_an_engine_off_pytorch_is_refused(fake, tmp_path):
         report = install(net, [EngineShape(64)], cache_dir=tmp_path)
         assert not report["engines"] and len(report["refused"]) == 1 and "forward" not in vars(net)
         assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"
+        assert not list(tmp_path.glob("*.ep"))  # not kept on disk either
 
 
 def test_a_set_engine_takes_one_set_of_its_size(fake, tmp_path):
