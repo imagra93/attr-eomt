@@ -827,7 +827,8 @@ def check_train(**kw) -> dict:
     section as :func:`train` checks it (unknown keys, bad values, conflicts), and the files it reads (the data, the
     checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded). Raises on the first
     problem, else returns the run's settings as :func:`train` would record them (``args.yaml``) before the data:
-    ``size``, ``family``, ``imgsz``, ``epochs``, ``save_epochs``, the start checkpoint and each section."""
+    ``size``, ``family``, ``imgsz`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start checkpoint and
+    each section."""
     params = inspect.signature(train).parameters
     unknown = sorted(set(kw) - set(params))
     if unknown:
@@ -860,7 +861,11 @@ def check_train(**kw) -> dict:
             start = str(resolve_checkpoint(a[key], prefer=prefer))  # FileNotFoundError when it is not there
         elif a[key]:
             start = str(a[key])
-    return {"size": a["size"], "family": a["family"], "imgsz": a["imgsz"], "epochs": a["epochs"],
+    # the input size as train() resolves it; None: the start checkpoint's (a resume, a multi-view post-training, or a
+    # warm start without one given)
+    imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
+             None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
+    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "epochs": a["epochs"],
             "save_epochs": sorted(keep_epochs) or None, "resume" if a["resume"] else "init_weights": start,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
             "aug": aug_cfg.to_dict() if a["train_transform"] is None else "custom train_transform",

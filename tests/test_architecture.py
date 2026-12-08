@@ -489,6 +489,7 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
     out = check_train(path, model="s", save_epochs=2)
     assert out["size"] == "s" and out["epochs"] == 4 and out["save_epochs"] == [1, 3]
     assert out["optim"]["lr0"] == 5e-5 and out["val"]["interval"] == 2 and out["init_weights"] is None
+    assert out["imgsz"] == 644  # resolved as train() would: the default size
     assert not (tmp_path / "runs").exists()                                  # nothing written
     with pytest.raises(ValueError, match="unknown keys"):
         check_train(_run_yaml(tmp_path / "a", optim={"lr00": 1}), model="s")
@@ -518,4 +519,5 @@ def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
     save_checkpoint(wrap_checkpoint(build_model("s", nc=1, imgsz=112).state_dict(), size="s", nc=1, imgsz=112,
                                     names={0: "object"}), ck)
     path = _run_yaml(tmp_path / "b", train={"epochs": 2, "init_weights": str(ck)})
-    assert check_train(path)["init_weights"] == str(ck)
+    out = check_train(path)
+    assert out["init_weights"] == str(ck) and out["imgsz"] is None  # a warm start without one: the checkpoint's
