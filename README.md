@@ -397,20 +397,23 @@ m.uncompile()                            # back to PyTorch
 ```
 
 `compile` builds float16 engines for the passes a use makes (a 2.0x faster forward for EoMT-L at 644 px on an
-RTX 5090, 1.5x for a set of 4 photos), checks each against PyTorch on a seeded probe and refuses one that strays, and
+RTX 5090, 1.5x for a set of 4 photos), checks each against PyTorch on a seeded probe and refuses one whose class
+logits or masks stray (the masks too: the pixel-detail branch only feeds them; limits `max_gap` / `max_mask_gap`), and
 swaps the model's forward for a dispatcher: a pass an engine takes runs there, any other runs in PyTorch as before,
 with a warning the first time. Every module of the model goes in one engine, the pixel-detail branch and the
 cross-view sublayers included. Engines are kept on disk, one file per engine about the size of the float16 weights
 (`$EOMT_TENSORRT_CACHE`, default `~/.cache/attr-eomt/tensorrt`, a folder per GPU model and TensorRT version): compiling
 the same model again loads them in seconds instead of a minute or so per engine. On the GPU each engine holds its own
-float16 weights beside the PyTorch model's.
+float16 weights beside the PyTorch model's and takes its working memory from PyTorch's allocator at each call, so the
+engines share it: EoMT-L at 644 px with the one-photo and batch engines takes about 2.9 GB on an RTX 5090, against 1.5
+GB in PyTorch alone (a multiview model with its set engines too, about 3.8 GB).
 
 float16 engines are not bit-identical to PyTorch, whose own bfloat16 (predict's default) is not to float32 either:
 against float32, TensorRT's detections move about as much as bfloat16's or less. They are bit-identical from run to
 run and between the engines built and the same engines loaded from disk, so every process of a machine gives the same
 outputs. `scripts/tensorrt_check.py best.pt photos/ --tensorrt "<setting>"` checks it on your photos, in every use the
 setting covers: the detections against float32's beside bfloat16's, the passes that ran in PyTorch (any: a use the
-setting misses), reruns and engines from disk bit-identical, and the time of each.
+setting misses), reruns and engines from disk bit-identical, the time of each and the GPU memory the engines take.
 
 A service sets the same arguments from its config or its environment, with no TensorRT code of its own:
 

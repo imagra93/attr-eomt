@@ -16,7 +16,8 @@ and TensorRT float16 (one compile for all of them), and prints, for bfloat16 and
   largest score move and the mean mask IoU of the matched ones (and with sets, the subjects linked the same way).
   float16 engines are not bit-identical to PyTorch; TensorRT should be about as close to float32 as bfloat16 is;
 - the passes that ran in TensorRT and in PyTorch (any in PyTorch: a use the setting does not cover);
-- whether a second run gives bit-identical outputs, and the median time per photo of each.
+- whether a second run gives bit-identical outputs, and the median time per photo of each;
+- the GPU memory the engines take.
 
 Last, the engines are loaded back from disk and their outputs checked bit-identical to the first ones': every process
 that loads the same engines gives the same outputs.
@@ -147,13 +148,18 @@ def main() -> None:
             bf16[use], _ = run(use, "auto")
             again, ms[use, "bf16"] = run(use, "auto")
             twice[use, "bf16"] = identical(bf16[use], again)
+        torch.cuda.empty_cache()
+        free = torch.cuda.mem_get_info()[0]
         t = time.perf_counter()
         built = model.compile(**spec)
+        torch.cuda.empty_cache()
+        taken = (free - torch.cuda.mem_get_info()[0]) / 2**30
         print(f"compile: {time.perf_counter() - t:.0f} s, engines: "
-              + ", ".join(f"{e['shape']} (gap {e['gap']}{', from disk' if e['loaded'] else ''})"
+              + ", ".join(f"{e['shape']} (gaps {e['gap']} / {e['mask_gap']}{', from disk' if e['loaded'] else ''})"
                           for e in built["engines"])
               + (f"; refused: {[e['shape'] for e in built['refused']]}" if built["refused"] else "")
-              + (f"; skipped: {built['skipped']}" if built["skipped"] else ""))
+              + (f"; skipped: {built['skipped']}" if built["skipped"] else "")
+              + f"; GPU memory they take: {taken:.1f} GB (the device's, other processes' changes included)")
         if report(m) is None:
             raise SystemExit("no engine in use")
         trt = {}

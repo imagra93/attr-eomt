@@ -463,23 +463,25 @@ class EoMT:
     def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 8,
                 augment: bool | dict = False, tiles: bool | int | dict = False, max_image_side: int | None = None,
                 sets: bool | tuple[int, ...] = False, cache_dir: str | Path | None = None,
-                max_gap: float | None = None) -> dict:
+                max_gap: float | None = None, max_mask_gap: float | None = None) -> dict:
         """Run this model's passes through TensorRT engines (float16) for this GPU: one photo at ``imgsz`` (the
         checkpoint's by default), 2 to ``batch`` photos (8: :meth:`predict`'s default; 1 = the one-photo engine only),
         the TTA passes ``augment`` / ``tiles`` make on images up to ``max_image_side``, and with ``sets`` multiview sets
         (True: 2 to max_views photos; a tuple: those sizes), through one trunk engine and a head engine per set size.
-        Each engine is checked against PyTorch first; one that strays is not used. Anything no engine takes runs in
-        PyTorch as before, with a warning the first time. Engines are kept on disk (``cache_dir``, default
-        ``$EOMT_TENSORRT_CACHE`` or ``~/.cache/attr-eomt/tensorrt``, about the float16 weights' size each): compiling
-        the same model again loads them in seconds. Needs a CUDA device and ``pip install "attr-eomt[tensorrt]"``
-        (torch-tensorrt matching your torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
+        Each engine is checked against PyTorch first, its class logits within ``max_gap`` of their largest magnitude
+        and its masks within ``max_mask_gap`` of their mean one (:data:`eomt.engine.tensorrt.MAX_GAP` and
+        ``MAX_MASK_GAP`` by default); one that strays is not used. Anything no engine takes runs in PyTorch as before,
+        with a warning the first time. Engines are kept on disk (``cache_dir``, default ``$EOMT_TENSORRT_CACHE`` or
+        ``~/.cache/attr-eomt/tensorrt``, about the float16 weights' size each): compiling the same model again loads
+        them in seconds. Needs a CUDA device and ``pip install "attr-eomt[tensorrt]"`` (torch-tensorrt matching your
+        torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
 
         A service gives the same arguments from its config or environment instead: ``EoMT(path, tensorrt=...)`` or
         ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model."""
         if backend != "tensorrt":
             raise ValueError(f"backend {backend!r}: only 'tensorrt'")
         from .engine.predict import max_views
-        from .engine.tensorrt import MAX_GAP, install, plan
+        from .engine.tensorrt import MAX_GAP, MAX_MASK_GAP, install, plan
         from .tta import TTAConfig
 
         m = self.model
@@ -487,7 +489,8 @@ class EoMT:
         cfg = TTAConfig.resolve(augment, tiles)
         set_sizes = tuple(range(2, max_views(m) + 1)) if sets is True else tuple(sets or ())
         return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
-                       cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap)
+                       cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
+                       max_mask_gap=MAX_MASK_GAP if max_mask_gap is None else max_mask_gap)
 
     def uncompile(self) -> None:
         """Back to PyTorch for every pass (the engines are released)."""

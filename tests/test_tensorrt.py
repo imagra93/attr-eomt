@@ -27,23 +27,37 @@ class Tiny(torch.nn.Module):
     def forward(self, x, **kw):
         n = x.shape[0]
         return {"class_queries_logits": torch.full((n, 4, 3), 10.0, dtype=x.dtype),
-                "masks_queries_logits": torch.zeros(n, 4, 8, 8, dtype=x.dtype), "by": "pytorch", "kw": kw}
+                "masks_queries_logits": torch.ones(n, 4, 8, 8, dtype=x.dtype), "by": "pytorch", "kw": kw}
+
+
+class FakeEngine(torch.nn.Module):
+    """What the fake torch_tensorrt builds: class and mask logits off as ``state`` says; whether its working memory
+    was switched to PyTorch's allocator."""
+
+    def __init__(self, state: dict):
+        super().__init__()
+        self.state, self.shared = state, False
+
+    def use_dynamically_allocated_resources(self, on: bool) -> None:
+        self.shared = on
+
+    def forward(self, x):
+        n = x.shape[0]
+        return {"class_queries_logits": torch.full((n, 4, 3), 10.0 + self.state["shift"], dtype=x.dtype),
+                "masks_queries_logits": torch.full((n, 4, 8, 8), 1.0 + self.state["mask_shift"], dtype=x.dtype),
+                "by": "engine", "dtype": x.dtype, "autocast": torch.is_autocast_enabled("cpu")}
 
 
 @pytest.fixture
 def fake(monkeypatch):
-    """A fake torch_tensorrt whose engines answer with class logits off by ``state["shift"]``; the builds' arguments
-    in ``calls``."""
-    calls, state = [], {"shift": 0.05}
+    """A fake torch_tensorrt whose engines answer with class logits off by ``state["shift"]`` and mask logits by
+    ``state["mask_shift"]``; the builds' arguments in ``calls``."""
+    calls, state = [], {"shift": 0.05, "mask_shift": 0.0}
 
     def compile(module, **kw):  # noqa: A001 - torch_tensorrt.compile's name
         calls.append({**kw, "dtype": next(module.parameters()).dtype})
-
-        def engine(x):
-            n = x.shape[0]
-            return {"class_queries_logits": torch.full((n, 4, 3), 10.0 + state["shift"], dtype=x.dtype),
-                    "masks_queries_logits": torch.zeros(n, 4, 8, 8, dtype=x.dtype), "by": "engine",
-                    "dtype": x.dtype, "autocast": torch.is_autocast_enabled("cpu")}
+        engine = FakeEngine(state)
+        state.setdefault("built", []).append(engine)
         return engine
 
     disk = {}  # engines "saved": what load gives back for a file name
@@ -51,7 +65,7 @@ def fake(monkeypatch):
     def save(engine, path, **kw):
         assert kw["output_format"] == "exported_program" and kw["retrace"]
         Path(path).write_bytes(b"engine")
-        disk[Path(path).name.removesuffix(".tmp")] = engine
+        disk[Path(path).name.replace(".tmp.pt2", ".pt2")] = engine
 
     def load(path):
         if Path(path).read_bytes() != b"engine":
@@ -73,6 +87,8 @@ def test_engines_take_their_inputs_and_the_rest_stays_in_pytorch(fake, tmp_path)
     assert all(c["decompose_attention"] and c["dtype"] == torch.float16 for c in calls)
     assert all(c["timing_cache_path"].startswith(str(tmp_path)) for c in calls)
     assert net.w.dtype == torch.float32  # the model is left as it was: a copy is compiled
+    _, state = fake
+    assert len(state["built"]) == 2 and all(e.shared for e in state["built"])  # working memory from PyTorch's
     with torch.autocast("cpu", dtype=torch.bfloat16):  # as predict calls the model
         out = net(torch.zeros(1, 3, 64, 64))
     assert (out["by"], out["dtype"], out["autocast"]) == ("engine", torch.float16, False)
@@ -94,8 +110,8 @@ def test_a_setting_is_read_from_every_form_a_service_keeps_it_in():
         assert s(on) == {}
     assert s("batch=1,tiles=on max_image_side=2048") == {"batch": 1, "tiles": True, "max_image_side": 2048}
     assert s('{"batch": 4, "tiles": {"size": 644}, "imgsz": null}') == {"batch": 4, "tiles": {"size": 644}}
-    assert s({"sets": "2-4", "augment": "off", "max_gap": "0.05", "cache_dir": Path("/x")}) == {
-        "sets": (2, 3, 4), "augment": False, "max_gap": 0.05, "cache_dir": "/x"}
+    assert s({"sets": "2-4", "augment": "off", "max_gap": "0.05", "max_mask_gap": 0.01, "cache_dir": Path("/x")}) == {
+        "sets": (2, 3, 4), "augment": False, "max_gap": 0.05, "max_mask_gap": 0.01, "cache_dir": "/x"}
     assert s("sets=2+4") == {"sets": (2, 4)} and s("sets=on") == {"sets": True} and s({"sets": [3]}) == {"sets": (3,)}
     assert s("tiles=644") == {"tiles": 644} and s("tiles=1") == {"tiles": True}
     for bad in ("batch=two", "tilse=on", "batch", {"batch": True}, "sets=x", "augment=maybe", 3):
@@ -128,8 +144,8 @@ def test_engines_are_kept_on_disk_and_the_next_install_loads_them(fake, tmp_path
     net = Tiny()
     first = install(net, [EngineShape(64)], cache_dir=tmp_path)
     assert len(calls) == 1 and first["engines"][0]["loaded"] is False
-    kept = list(tmp_path.glob("*.ep"))
-    assert len(kept) == 1 and not list(tmp_path.glob("*.tmp"))
+    kept = list(tmp_path.glob("*.pt2"))
+    assert len(kept) == 1 and not list(tmp_path.glob("*.tmp*"))
     again = install(net, [EngineShape(64)], cache_dir=tmp_path)  # the same weights: loaded, not built
     assert len(calls) == 1 and again["engines"][0]["loaded"] is True
     assert net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
@@ -139,7 +155,7 @@ def test_engines_are_kept_on_disk_and_the_next_install_loads_them(fake, tmp_path
     with torch.no_grad():
         net.w.add_(1)  # other weights: another engine, another file
     install(net, [EngineShape(64)], cache_dir=tmp_path)
-    assert len(calls) == 2 and len(list(tmp_path.glob("*.ep"))) == 2
+    assert len(calls) == 2 and len(list(tmp_path.glob("*.pt2"))) == 2
     with torch.no_grad():
         net.w.sub_(1)
     kept[0].write_bytes(b"half a file")  # a file that does not load is built again
@@ -171,7 +187,22 @@ def test_an_engine_off_pytorch_is_refused(fake, tmp_path):
         report = install(net, [EngineShape(64)], cache_dir=tmp_path)
         assert not report["engines"] and len(report["refused"]) == 1 and "forward" not in vars(net)
         assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"
-        assert not list(tmp_path.glob("*.ep"))  # not kept on disk either
+        assert not list(tmp_path.glob("*.pt2"))  # not kept on disk either
+
+
+def test_an_engine_whose_masks_stray_is_refused_though_its_classes_agree(fake, tmp_path):
+    _, state = fake
+    state["mask_shift"] = 0.05  # classes 0.005 off (fine), masks 5 % (as a pixel-detail branch converted wrong)
+    net = Tiny()
+    report = install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert not report["engines"] and report["refused"][0]["gap"] < trt.MAX_GAP
+    assert report["refused"][0]["mask_gap"] == pytest.approx(0.05, abs=1e-3) and trt.MAX_MASK_GAP < 0.05
+    assert net(torch.zeros(1, 3, 64, 64))["by"] == "pytorch"
+    state["mask_shift"] = 0.005  # float16's noise
+    report = install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert [e["shape"] for e in report["engines"]] == ["64px x1"] and net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
+    report = install(net, [EngineShape(64)], cache_dir=tmp_path, max_mask_gap=0.001)  # a stricter limit
+    assert not report["engines"]
 
 
 def test_a_set_engine_takes_one_set_of_its_size(fake, tmp_path):
@@ -202,7 +233,7 @@ def test_split_engines_serve_sets_of_any_size_through_one_trunk(monkeypatch, tmp
             trunks.append(kw["inputs"][0])
             return lambda x: torch.zeros(x.shape[0], 5, 8, dtype=x.dtype)
         return lambda x, h=None: {"class_queries_logits": torch.full((x.shape[0], 4, 3), 10.0, dtype=x.dtype),
-                                  "masks_queries_logits": torch.zeros(x.shape[0], 4, 8, 8, dtype=x.dtype),
+                                  "masks_queries_logits": torch.ones(x.shape[0], 4, 8, 8, dtype=x.dtype),
                                   "by": "split" if h is not None else "engine"}
 
     monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(
@@ -250,6 +281,12 @@ def test_the_gap_is_the_class_logits_share_and_nan_when_not_finite():
     assert abs(engine_gap(ref, out) - 0.05) < 1e-6
     out["masks_queries_logits"][0, 0, 0, 0] = float("inf")
     assert engine_gap(ref, out) != engine_gap(ref, out)  # NaN
+    ref["masks_queries_logits"] = torch.full((1, 4, 8, 8), -4.0)
+    out["masks_queries_logits"] = torch.full((1, 4, 8, 8), -4.0)
+    out["masks_queries_logits"][0, 0] += 2.0  # one query's mask 2 off of a mean magnitude of 4, over 4 queries
+    assert trt.mask_gap(ref, out) == pytest.approx(0.125)
+    out["masks_queries_logits"][0, 1, 0, 0] = float("nan")
+    assert trt.mask_gap(ref, out) != trt.mask_gap(ref, out)
 
 
 def test_without_a_gpu_nothing_changes():
@@ -285,11 +322,6 @@ def _live(detail_branch):
     return m
 
 
-def _mask_gap(ref: dict, out: dict) -> float:
-    a, b = ref["masks_queries_logits"].float(), out["masks_queries_logits"].float()
-    return float((a - b).abs().max() / a.abs().max().clamp(min=1e-6))
-
-
 @pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("torch_tensorrt") is None,
                     reason="needs a GPU and torch-tensorrt")
 @pytest.mark.parametrize("db", ARCHS)
@@ -307,7 +339,7 @@ def test_real_engines_agree_with_pytorch(tmp_path, db):
         pair = model(x[:2], set_ids=torch.zeros(2, dtype=torch.long))
         in_set = model(x, set_ids=torch.zeros(3, dtype=torch.long))
     for ref, out in ((ref_one, one), (ref_pair, pair), (ref_set, in_set)):
-        assert engine_gap(ref, out) < trt.MAX_GAP and _mask_gap(ref, out) < trt.MAX_GAP
+        assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
     assert one["class_queries_logits"].dtype == torch.float16
     assert one["masks_queries_logits"].shape[-1] == 224 // 14 * (8 if db else 4)  # the 368 guided mask: 8x the grid
 

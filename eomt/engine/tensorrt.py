@@ -32,6 +32,10 @@ from .._log import LOG
 #: An engine whose class logits stray from PyTorch float16's on a seeded probe by more than this share of their
 #: largest magnitude is refused. Right engines measured 0.004-0.035; engines the compiler built wrong 0.46-0.54 or NaN.
 MAX_GAP = 0.1
+#: An engine whose mask logits stray from PyTorch float16's on the probe by more than this share of their mean magnitude
+#: (mean absolute difference over mean absolute value) is refused too: the class logits do not see the pixel-detail
+#: branch, which only feeds the masks. Right engines measured 0.004-0.005; the branch's 368 px step left out, 0.03-0.04.
+MAX_MASK_GAP = 0.02
 #: The outputs an engine must give finite values for.
 _CHECKED = ("class_queries_logits", "masks_queries_logits")
 #: Keyword arguments a set engine understands; any other keyword sends the call to PyTorch.
@@ -93,13 +97,13 @@ def _gap(key: str, value) -> float:
 
 #: How each key of a setting is read: :meth:`eomt.EoMT.compile`'s keyword arguments.
 _KEYS = {"imgsz": _whole, "batch": _whole, "augment": _tta, "tiles": _tta, "max_image_side": _whole, "sets": _sets,
-         "cache_dir": lambda key, value: str(value), "max_gap": _gap}
+         "cache_dir": lambda key, value: str(value), "max_gap": _gap, "max_mask_gap": _gap}
 
 
 def setting(value) -> dict | None:
     """A TensorRT setting, in whatever form a service keeps it, as :meth:`eomt.EoMT.compile`'s keyword arguments; None
     means off. The keys are ``compile``'s (``imgsz``, ``batch``, ``augment``, ``tiles``, ``max_image_side``, ``sets``,
-    ``cache_dir``, ``max_gap``); the forms:
+    ``cache_dir``, ``max_gap``, ``max_mask_gap``); the forms:
 
     - off: ``None``, ``False``, ``""``, ``"0"``, ``"off"``, ``"false"``, ``"no"``, ``"none"``;
     - on with ``compile``'s defaults: ``True``, ``"1"``, ``"on"``, ``"true"``, ``"yes"``;
@@ -253,7 +257,8 @@ def fingerprint(model: torch.nn.Module) -> str:
 def _file(cache_dir: Path, key: str | None, label: str) -> Path | None:
     if key is None:
         return None
-    return cache_dir / f"{label}-{hashlib.sha256(f'{key}:{label}'.encode()).hexdigest()[:16]}.ep"
+    # .pt2: torch.export's archive, the only name it will save and load without a warning (an error to come)
+    return cache_dir / f"{label}-{hashlib.sha256(f'{key}:{label}'.encode()).hexdigest()[:16]}.pt2"
 
 
 def engine_gap(ref: dict, out: dict) -> float:
@@ -263,6 +268,32 @@ def engine_gap(ref: dict, out: dict) -> float:
         return float("nan")
     a, b = ref["class_queries_logits"].float(), out["class_queries_logits"].float()
     return float((a - b).abs().max() / a.abs().max().clamp(min=1e-6))
+
+
+def mask_gap(ref: dict, out: dict) -> float:
+    """How far an engine's mask logits are from the reference's: the mean absolute difference as a share of the
+    reference's mean magnitude; NaN when any of them is not finite."""
+    a, b = ref["masks_queries_logits"].float(), out["masks_queries_logits"].float()
+    if not torch.isfinite(b).all():
+        return float("nan")
+    return float((a - b).abs().mean() / a.abs().mean().clamp(min=1e-6))
+
+
+def _gaps(ref: dict, out: dict) -> dict:
+    return {"gap": engine_gap(ref, out), "mask_gap": mask_gap(ref, out)}
+
+
+def _rounded(gaps: dict) -> dict:
+    return {k: round(v, 4) for k, v in gaps.items()}
+
+
+def _within(gaps: dict, max_gap: float, max_mask_gap: float) -> bool:
+    return gaps["gap"] <= max_gap and gaps["mask_gap"] <= max_mask_gap  # NaN is not
+
+
+def _refusal(name, gaps: dict, max_gap: float, max_mask_gap: float) -> str:
+    return (f"[tensorrt] engine {name} off PyTorch by {gaps['gap']:.3f} in the class logits (limit {max_gap}) and "
+            f"{gaps['mask_gap']:.3f} in the masks (limit {max_mask_gap}): not used")
 
 
 class _OneSet(torch.nn.Module):
@@ -277,11 +308,12 @@ class _OneSet(torch.nn.Module):
 
 
 def build(model: torch.nn.Module, shape: EngineShape, *, cache_dir, workspace_gb: int = 4,
-          key: str | None = None, max_gap: float = MAX_GAP) -> tuple[object, float, bool]:
-    """A float16 engine of ``model`` for the inputs ``shape`` describes, its :func:`engine_gap` to PyTorch float16
-    (the same float16 copy) on a seeded probe of the optimal shape, and whether it was loaded from ``cache_dir``
-    (``key``: the model's :func:`fingerprint`; None = neither load nor keep it; kept only within ``max_gap``).
-    ``model`` itself is left as it was."""
+          key: str | None = None, max_gap: float = MAX_GAP,
+          max_mask_gap: float = MAX_MASK_GAP) -> tuple[object, dict, bool]:
+    """A float16 engine of ``model`` for the inputs ``shape`` describes, its gaps to PyTorch float16 (the same float16
+    copy) on a seeded probe of the optimal shape (``{"gap"``: :func:`engine_gap`, ``"mask_gap"``: :func:`mask_gap`}),
+    and whether it was loaded from ``cache_dir`` (``key``: the model's :func:`fingerprint`; None = neither load nor
+    keep it; kept only within ``max_gap`` and ``max_mask_gap``). ``model`` itself is left as it was."""
     low = copy.deepcopy(model).half().eval()
     net = _OneSet(low) if shape.set_size else low
     device = next(low.parameters()).device
@@ -294,10 +326,10 @@ def build(model: torch.nn.Module, shape: EngineShape, *, cache_dir, workspace_gb
     with torch.no_grad():
         ref = net(probe)  # before the build: offload_module_to_cpu moves the module off the GPU
         engine, loaded = _compile(net, specs, cache_dir, workspace_gb, path)
-        gap = engine_gap(ref, engine(probe))
-    if gap <= max_gap and not loaded:
+        gaps = _gaps(ref, engine(probe))
+    if _within(gaps, max_gap, max_mask_gap) and not loaded:
         _keep(engine, specs, path)
-    return engine, gap, loaded
+    return engine, gaps, loaded
 
 
 @dataclass(frozen=True)
@@ -350,7 +382,7 @@ def _compile(net, specs: list, cache_dir: Path, workspace_gb: int, path: Path | 
 
     if path is not None and path.is_file():
         try:
-            return torch_tensorrt.load(str(path)).module(), True
+            return _shared_memory(torch_tensorrt.load(str(path)).module()), True
         except Exception as e:  # noqa: BLE001 - a partial or foreign file: build it again
             LOG.warning(f"[tensorrt] {path.name} does not load ({type(e).__name__}): built again")
     engine = torch_tensorrt.compile(
@@ -358,7 +390,25 @@ def _compile(net, specs: list, cache_dir: Path, workspace_gb: int, path: Path | 
         decompose_attention=True,  # one engine; 2.11 would split at the FPN cross-attention and come out wrong
         offload_module_to_cpu=True,  # the build fits next to other GPU jobs
         timing_cache_path=str(cache_dir / "timing_cache.bin"))  # never the shared default
-    return engine, False
+    return _shared_memory(engine), False
+
+
+def _shared_memory(engine):
+    """``engine`` taking its working memory from PyTorch's allocator at each call instead of holding its own for good,
+    so a model's engines share it (and with PyTorch): measured on an RTX 5090, EoMT-L's two engines 5.7 -> 2.9 GB on
+    the GPU, a multiview model's six 9.5 -> 3.8 GB, at the same speed and with bit-identical outputs. A torch-tensorrt
+    without the switch leaves the engine as it is."""
+    for mod in engine.modules() if isinstance(engine, torch.nn.Module) else ():
+        if callable(getattr(type(mod), "use_dynamically_allocated_resources", None)):  # a TorchTensorRTModule
+            mod.use_dynamically_allocated_resources(True)
+            continue
+        for value in list(vars(mod).values()):  # a loaded engine: its C++ engine objects
+            if isinstance(value, torch.ScriptObject):
+                try:
+                    value.use_dynamically_allocated_resources(True)
+                except (AttributeError, RuntimeError):
+                    pass
+    return engine
 
 
 def _keep(engine, specs: list, path: Path | None) -> None:
@@ -368,7 +418,7 @@ def _keep(engine, specs: list, path: Path | None) -> None:
         return
     import torch_tensorrt
 
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_suffix(".tmp.pt2")
     try:
         torch_tensorrt.save(engine, str(tmp), output_format="exported_program", arg_inputs=specs, retrace=True)
         os.replace(tmp, path)
@@ -385,11 +435,12 @@ def _spec(lo: int, opt: int, hi: int, *rest: int):
 
 
 def build_split(model: torch.nn.Module, shape: SplitShape, *, cache_dir, workspace_gb: int = 4,
-                max_gap: float = MAX_GAP, key: str | None = None) -> dict:
+                max_gap: float = MAX_GAP, max_mask_gap: float = MAX_MASK_GAP, key: str | None = None) -> dict:
     """The engines ``shape`` describes; each head is checked through the trunk engine against PyTorch float16 on a
-    seeded probe, and kept only below ``max_gap``. Returns ``{"side", "max_batch", "trunk", "heads": [(set_size or
-    None, max_batch, engine, gap)], "passed": [(name, gap)], "failed": [(name, gap)], "loaded": bool}``; ``trunk`` is
-    None when no head passed (a wrong trunk fails them all). ``key`` as in :func:`build`."""
+    seeded probe, and kept only within ``max_gap`` and ``max_mask_gap``. Returns ``{"side", "max_batch", "trunk",
+    "heads": [(set_size or None, max_batch, engine, gaps)], "passed": [(name, gaps)], "failed": [(name, gaps)],
+    "loaded": bool}`` (``gaps`` as :func:`build`'s); ``trunk`` is None when no head passed (a wrong trunk fails them
+    all). ``key`` as in :func:`build`."""
     low = copy.deepcopy(model).half().eval()
     device = next(low.parameters()).device
     s, hi, opt = shape.side, shape.max_batch, shape.opt_batch
@@ -413,16 +464,16 @@ def build_split(model: torch.nn.Module, shape: SplitShape, *, cache_dir, workspa
                                  path)
             loaded = loaded and got
             x = probe[:n]
-            gap = engine_gap(refs[k], head(x, trunk(x)))
+            gaps = _gaps(refs[k], head(x, trunk(x)))
             name = f"{s}px set of {k}" if k else f"{s}px x2-{n} (split)"
-            if gap <= max_gap:
-                heads.append((k, n, head, gap))
-                passed.append((name, gap))
+            if _within(gaps, max_gap, max_mask_gap):
+                heads.append((k, n, head, gaps))
+                passed.append((name, gaps))
                 if not got:
                     _keep(head, specs, path)
             else:  # NaN too
-                failed.append((name, gap))
-                LOG.warning(f"[tensorrt] engine {name} off PyTorch by {gap:.3f} (> {max_gap}): not used")
+                failed.append((name, gaps))
+                LOG.warning(_refusal(name, gaps, max_gap, max_mask_gap))
     if heads and not trunk_loaded:  # a trunk that served a head that passed
         _keep(trunk, trunk_specs, trunk_path)
     return {"side": s, "max_batch": hi, "trunk": trunk if heads else None, "heads": heads, "passed": passed,
@@ -440,17 +491,19 @@ def _split_head(split: dict, n: int, kw: dict):
 
 
 def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = MAX_GAP,
-            workspace_gb: int = 4) -> dict:
+            max_mask_gap: float = MAX_MASK_GAP, workspace_gb: int = 4) -> dict:
     """Run ``model``'s passes through TensorRT engines, one per entry of ``shapes`` (see :func:`plan`), in place.
 
-    Each engine is checked against PyTorch first (:func:`build`) and refused above ``max_gap`` or NaN. A call whose
+    Each engine is checked against PyTorch first (:func:`build`) and refused above ``max_gap`` in the class logits or
+    ``max_mask_gap`` in the masks, or NaN. A call whose
     input an engine takes (:meth:`EngineShape.takes`) runs there, in float16 outside autocast; any other runs the model
     as before. Without a CUDA device or a matching torch-tensorrt nothing changes (a warning says why).
 
     Engines are kept in ``cache_dir`` (default :func:`default_cache_dir`), keyed by the model's :func:`fingerprint`:
     the next install of the same model loads them (``"loaded": True``, seconds) and checks them again.
 
-    Returns ``{"engines": [{"shape", "gap", "build_s", "loaded"}], "refused": [...], "skipped": reason or None}``,
+    Returns ``{"engines": [{"shape", "gap", "mask_gap", "build_s", "loaded"}], "refused": [...], "skipped": reason or
+    None}``,
     and once an engine is in use ``"passes": {"tensorrt": n, "pytorch": n}``, the inference passes run since, counted
     as they run (:func:`report` gives it back later).
     """
@@ -472,25 +525,26 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
     for shape in dict.fromkeys(shapes):
         t = time.perf_counter()
         if isinstance(shape, SplitShape):  # a trunk engine and head engines: multiview sets (see the extension below)
-            split = build_split(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, max_gap=max_gap, key=key)
+            split = build_split(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, max_gap=max_gap,
+                                max_mask_gap=max_mask_gap, key=key)
             took, got = round(time.perf_counter() - t, 1), split["loaded"]
-            report["engines"] += [{"shape": name, "gap": round(gap, 4), "build_s": took, "loaded": got}
-                                  for name, gap in split["passed"]]
-            report["refused"] += [{"shape": name, "gap": round(gap, 4), "build_s": took, "loaded": got}
-                                  for name, gap in split["failed"]]
+            report["engines"] += [{"shape": name, **_rounded(gaps), "build_s": took, "loaded": got}
+                                  for name, gaps in split["passed"]]
+            report["refused"] += [{"shape": name, **_rounded(gaps), "build_s": took, "loaded": got}
+                                  for name, gaps in split["failed"]]
             if split["heads"]:
                 splits.append(split)
         else:
-            engine, gap, got = build(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, key=key,
-                                     max_gap=max_gap)
-            entry = {"shape": str(shape), "gap": round(gap, 4), "build_s": round(time.perf_counter() - t, 1),
+            engine, gaps, got = build(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, key=key,
+                                      max_gap=max_gap, max_mask_gap=max_mask_gap)
+            entry = {"shape": str(shape), **_rounded(gaps), "build_s": round(time.perf_counter() - t, 1),
                      "loaded": got}
-            if gap <= max_gap:
+            if _within(gaps, max_gap, max_mask_gap):
                 engines.append((shape, engine))
                 report["engines"].append(entry)
             else:  # NaN too
                 report["refused"].append(entry)
-                LOG.warning(f"[tensorrt] engine {shape} off PyTorch by {gap:.3f} (> {max_gap}): not used")
+                LOG.warning(_refusal(shape, gaps, max_gap, max_mask_gap))
                 del engine
         if device.type == "cuda":
             torch.cuda.empty_cache()
