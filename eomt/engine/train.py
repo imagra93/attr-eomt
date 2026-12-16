@@ -356,6 +356,16 @@ def _default_freeze_blocks(size: str, multiview: bool, resume_ckpt: dict | None)
     return 0 if multiview else DEFAULT_FREEZE_BLOCKS.get(size, 0)
 
 
+def _adamw(groups: list[dict], lr: float, weight_decay: float) -> torch.optim.AdamW:
+    """AdamW over the parameter ``groups``, each with its ``initial_lr``. On the GPU with its fused kernels: the same
+    update in one pass over the tensors, without the temporary copies of the parameters the default one makes."""
+    fused = all(p.device.type == "cuda" for g in groups for p in g["params"])
+    opt = torch.optim.AdamW(groups, lr=lr, weight_decay=weight_decay, fused=fused or None)
+    for g in opt.param_groups:
+        g["initial_lr"] = g["lr"]
+    return opt
+
+
 def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: float, llrd: float = 1.0):
     """AdamW with layer-wise LR decay on the encoder, an optional encoder multiplier, and no weight decay on norms,
     biases and embeddings (see :class:`OptimConfig`). Each group is labelled ``is_backbone`` for the warmup."""
@@ -371,10 +381,7 @@ def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: flo
         # encoder (LR held at 0 during the head's warmup).
         key = (round(lr_i, 12), wd_i, is_backbone)
         groups.setdefault(key, {"params": [], "lr": lr_i, "weight_decay": wd_i, "is_backbone": is_backbone})["params"].append(p)
-    opt = torch.optim.AdamW(list(groups.values()), lr=lr, weight_decay=weight_decay)
-    for g in opt.param_groups:
-        g["initial_lr"] = g["lr"]
-    return opt
+    return _adamw(list(groups.values()), lr, weight_decay)
 
 
 #: Parameter groups of a multi-view post-training -> name prefixes (the query blocks are added per model). The detail
@@ -423,10 +430,7 @@ def build_multiview_optimizer(model, lr: float, weight_decay: float, trainable: 
                                     "is_backbone": name.startswith(named["query_blocks"])})["params"].append(p)
     if not groups:
         raise ValueError(f"multiview trainable {trainable}: no parameter of the model trains")
-    opt = torch.optim.AdamW(list(groups.values()), lr=lr, weight_decay=weight_decay)
-    for g in opt.param_groups:
-        g["initial_lr"] = g["lr"]
-    return opt
+    return _adamw(list(groups.values()), lr, weight_decay)
 
 
 def _poly_two_stage_factors(opt_step, total_steps, warmup_steps, power):

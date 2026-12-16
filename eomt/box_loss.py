@@ -18,6 +18,8 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
+from .loss import solve_assignments
+
 
 def box_cxcywh_to_xyxy(boxes: Tensor) -> Tensor:
     """``(..., 4)`` boxes from center form ``(cx, cy, w, h)`` to corner form ``(x1, y1, x2, y2)``."""
@@ -94,15 +96,9 @@ class DetectionHungarianMatcher(nn.Module):
         self.cost_giou = cost_giou
 
     @torch.no_grad()
-    def forward(
-        self,
-        pred_boxes: Tensor,
-        class_queries_logits: Tensor,
-        box_labels: list[Tensor],
-        class_labels: list[Tensor],
-    ) -> list[tuple[Tensor, Tensor]]:
-        from .loss import solve_assignments
-
+    def costs(self, pred_boxes: Tensor, class_queries_logits: Tensor, box_labels: list[Tensor],
+              class_labels: list[Tensor]) -> list[Tensor]:
+        """Each photo's cost matrix ``(Q, num_tgt)``."""
         costs = []
         for i in range(pred_boxes.shape[0]):
             # Cost math in fp32: cdist/GIoU are not implemented for fp16 on CUDA, and the matcher is called both inside
@@ -117,7 +113,11 @@ class DetectionHungarianMatcher(nn.Module):
             cost_bbox = torch.cdist(out_boxes, tgt_boxes, p=1)  # [Q, num_tgt]
             cost_giou = -generalized_box_iou(box_cxcywh_to_xyxy(out_boxes), box_cxcywh_to_xyxy(tgt_boxes))
             costs.append(self.cost_bbox * cost_bbox + self.cost_class * cost_class + self.cost_giou * cost_giou)
-        return solve_assignments(costs)
+        return costs
+
+    def forward(self, pred_boxes: Tensor, class_queries_logits: Tensor, box_labels: list[Tensor],
+                class_labels: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
+        return solve_assignments(self.costs(pred_boxes, class_queries_logits, box_labels, class_labels))
 
 
 class DetectionLoss(nn.Module):
@@ -191,9 +191,11 @@ class DetectionLoss(nn.Module):
         class_queries_logits: Tensor,
         mask_labels: list[Tensor],  # actually box_labels (cxcywh) for the detect family
         class_labels: list[Tensor],
+        indices: list[tuple[Tensor, Tensor]] | None = None,  # the matching, already made (loss.match_predictions)
     ) -> tuple[dict[str, Tensor], list]:
         pred_boxes, box_labels = masks_queries_logits, mask_labels
-        indices = self.matcher(pred_boxes, class_queries_logits, box_labels, class_labels)
+        if indices is None:
+            indices = self.matcher(pred_boxes, class_queries_logits, box_labels, class_labels)
         num_boxes = self.get_num_boxes(class_labels, device=class_queries_logits.device)
         return {
             **self.loss_boxes(pred_boxes, box_labels, indices, num_boxes),

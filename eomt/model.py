@@ -41,7 +41,7 @@ from .config import (
     build_eomt_config,
     normalize_loss_weights,
 )
-from .loss import EoMTLoss
+from .loss import EoMTLoss, MaskTargets, match_predictions
 from .matcher import DEFAULT_MATCHER, SetMatcher
 from .preprocess import IMAGENET_MEAN, IMAGENET_STD
 
@@ -142,15 +142,23 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(self.embed_dim, self.embed_dim)
         self.out_proj = nn.Linear(self.embed_dim, self.embed_dim)
 
+    def qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """The queries, keys and values. In training the three projections are one product: under autocast each linear
+        layer casts its input to bf16 and keeps the copy for the backward, so three of them do it three times."""
+        projections = (self.q_proj, self.k_proj, self.v_proj)
+        if not self.training:
+            return tuple(proj(hidden_states) for proj in projections)
+        weight = torch.cat([proj.weight for proj in projections])
+        bias = torch.cat([proj.bias for proj in projections])
+        return F.linear(hidden_states, weight, bias).chunk(3, dim=-1)
+
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
                 query_span: tuple[int, int] | None = None):
         """With ``query_span`` ``(nq, start)``, also returns where the first ``nq`` tokens (the queries) look: their
         attention over the tokens from ``start`` on (the patches), softmax per head then averaged ``(B, nq, P)``."""
         b, n, _ = hidden_states.shape
         shape = (b, n, self.num_heads, self.head_dim)
-        q = self.q_proj(hidden_states).view(shape).transpose(1, 2)
-        k = self.k_proj(hidden_states).view(shape).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(shape).transpose(1, 2)
+        q, k, v = (x.view(shape).transpose(1, 2) for x in self.qkv(hidden_states))
         looks = None
         if query_span is not None:
             nq, start = query_span
@@ -331,6 +339,17 @@ class DeformableQueryAttention(nn.Module):
         return queries + self.out(out.to(queries.dtype))
 
 
+def attention_centroid(looks: torch.Tensor, grid: tuple[int, int]) -> torch.Tensor:
+    """The centre ``(B, Q, 2)``, (x, y) in [0, 1], of each query's attention ``looks`` ``(B, Q, P)`` over the patch
+    ``grid`` (rows, columns). Sums, not a matrix product: autocast would make that one in bf16, whose numbers are 1/256
+    apart in [0.5, 1]: 2.5 px at 644 px."""
+    rows, cols = grid
+    at = looks.unflatten(-1, grid)
+    ys = (torch.arange(rows, device=looks.device, dtype=looks.dtype) + 0.5) / rows
+    xs = (torch.arange(cols, device=looks.device, dtype=looks.dtype) + 0.5) / cols
+    return torch.stack([(at.sum(-2) * xs).sum(-1), (at.sum(-1) * ys).sum(-1)], -1)
+
+
 def _resize(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
     if tuple(x.shape[-2:]) == tuple(size):
         return x
@@ -395,10 +414,12 @@ class DetailBranch(nn.Module):
 
     def deform_values(self, detail: dict[str, torch.Tensor], fine_level: torch.Tensor | None) -> list[torch.Tensor]:
         """The deformable attention's value maps, ``(B * heads, dim / heads, H, W)``: the stride-4 features and, with
-        two levels, the FPN's fine level."""
+        two levels, the FPN's fine level. In fp32 where they come out in bf16: ``grid_sample`` takes the points in the
+        maps' precision, and bf16 moves them by up to a pixel (:func:`attention_centroid`)."""
         maps = [self.v4(detail["f4"])]
         if self.v_fine is not None:
             maps.append(self.v_fine(fine_level))
+        maps = [m.float() if m.dtype == torch.bfloat16 else m for m in maps]
         return [m.reshape(m.shape[0] * DEFORM_HEADS, DEFORM_DIM // DEFORM_HEADS, *m.shape[-2:]) for m in maps]
 
     def refine(self, mask_logits: torch.Tensor, mask_embed: torch.Tensor, detail: dict[str, torch.Tensor],
@@ -527,9 +548,9 @@ class SimpleFPN(nn.Module):
 class MultiScaleBank(nn.Module):
     """Flatten SimpleFPN levels into one token bank with level + 2D-sincos position.
 
-    ``forward`` returns ``(feats, pos)`` each ``[B, sum(H_l*W_l), hidden]``: ``feats``
-    are the level features (the cross-attn values), ``pos`` the additive positional
-    encoding (sincos per level + a learned per-level embedding) added to the keys.
+    ``forward`` returns ``(feats, pos)``: ``feats`` ``[B, sum(H_l*W_l), hidden]`` are the level features (the
+    cross-attn values), ``pos`` ``[1, sum(H_l*W_l), hidden]`` the additive positional encoding (sincos per level + a
+    learned per-level embedding) added to the keys, the same for every photo.
     """
 
     def __init__(self, config, num_levels: int):
@@ -539,10 +560,9 @@ class MultiScaleBank(nn.Module):
     def forward(self, levels: list[torch.Tensor]):
         feats, poss = [], []
         for lvl, x in enumerate(levels):
-            b, c, h, w = x.shape
+            c, h, w = x.shape[1:]
             feats.append(x.flatten(2).transpose(1, 2))  # [B, h*w, c]
-            pos = _sincos_2d(h, w, c, x.device, x.dtype)[None] + self.level_embed.weight[lvl][None, None]
-            poss.append(pos.expand(b, -1, -1))
+            poss.append(_sincos_2d(h, w, c, x.device, x.dtype)[None] + self.level_embed.weight[lvl][None, None])
         return torch.cat(feats, dim=1), torch.cat(poss, dim=1)
 
 
@@ -609,8 +629,8 @@ class CrossViewAttention(nn.Module):
     The attention starts as a copy of the block's own (:meth:`init_from`): from the first step a query looks in another
     photo for what it looks for in its own.
 
-    One attention call per set, with each photo's keys being the tokens of the others. Optionally (``cache``) each
-    set's query rows and keys are kept, for the loss that supervises where the queries look
+    The keys of each photo are the tokens of the others (:meth:`attend_others`). Optionally (``cache``) each set's
+    query rows and keys are kept, for the loss that supervises where the queries look
     (:func:`eomt.aux_cls.xview_attention_loss`).
     """
 
@@ -635,6 +655,22 @@ class CrossViewAttention(nn.Module):
         self.norm.load_state_dict(block.norm1.state_dict())
         self.attention.load_state_dict({k: v for k, v in block.attention.state_dict().items() if k != "out_proj.bias"})
 
+    def attend_others(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+        """What the rows ``q`` ``(V, heads, R, dim)`` of each photo of a set read in the tokens ``k``, ``v``
+        ``(V, N, heads, dim)`` of its other photos: ``(out, keys, others)``, ``out`` as ``q``, and per photo the keys it
+        read ``(heads, (V - 1) N, dim)`` and the photos they are of, in order.
+
+        Photo ``i`` reads photos ``i + 1 ... i + V - 1`` (modulo ``V``), which are contiguous in the tokens of photos
+        ``1 ... V - 1, 0 ... V - 2`` laid one after the other: one call per photo, on a window of them. So a set keeps
+        its tokens twice, not ``V - 1`` times, and its memory grows with the photos, not with their square."""
+        views, n = k.shape[:2]
+        k, v = (torch.cat((t[1:], t[:-1])).flatten(0, 1).transpose(0, 1) for t in (k, v))  # [heads, (2V - 2) N, dim]
+        windows = [slice(i * n, (i + views - 1) * n) for i in range(views)]
+        keys = [k[:, w] for w in windows]
+        out = [F.scaled_dot_product_attention(q[i: i + 1], keys[i][None], v[None, :, w], scale=self.attention.scale)
+               for i, w in enumerate(windows)]
+        return torch.cat(out), keys, [[(i + j) % views for j in range(1, views)] for i in range(views)]
+
     def forward(self, hidden_states: torch.Tensor, groups: list[torch.Tensor], num_queries: int, num_prefix: int,
                 grid: tuple[int, int], cache: list | None = None) -> torch.Tensor:
         a, nq = self.attention, num_queries
@@ -647,10 +683,6 @@ class CrossViewAttention(nn.Module):
             x = self.norm(hidden_states[idx])  # [V, N, D]: every token of the set's photos
             k = a.k_proj(x).view(v_n, n, h, dh)
             v = a.v_proj(x).view(v_n, n, h, dh)
-            ar = torch.arange(v_n - 1, device=x.device)  # photo i's partners: every other photo, in order (no copy)
-            others = ar[None] + (ar[None] >= torch.arange(v_n, device=x.device)[:, None]).long()
-            kk = k[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2)  # [V, h, (V-1) N, dh]
-            vv = v[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2)
             rows = x[:, :nq]
             if self.patches:
                 pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(v_n, d, *grid), self.pool,
@@ -658,9 +690,15 @@ class CrossViewAttention(nn.Module):
                 pgrid = pooled.shape[-2:]
                 rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [V, Q + P, D]
             qh = a.q_proj(rows).view(v_n, rows.shape[1], h, dh).transpose(1, 2)  # [V, h, R, dh]
-            out = F.scaled_dot_product_attention(qh, kk, vv, scale=a.scale)  # [V, h, R, dh]
-            if cache is not None:
-                cache.append({"idx": idx, "q": qh[:, :, :nq], "k": kk, "others": others, "tokens": n})
+            if cache is None and torch.compiler.is_compiling():  # exported (TensorRT): one call, as its engines have it
+                ar = torch.arange(v_n - 1, device=x.device)  # photo i's partners: every other photo, in order
+                others = ar[None] + (ar[None] >= torch.arange(v_n, device=x.device)[:, None]).long()
+                kk, vv = (t[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2) for t in (k, v))
+                out = F.scaled_dot_product_attention(qh, kk, vv, scale=a.scale)  # [V, h, R, dh]
+            else:
+                out, keys, others = self.attend_others(qh, k, v)
+                if cache is not None:
+                    cache.append({"idx": idx, "q": qh[:, :, :nq], "k": keys, "others": others, "tokens": n})
             gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [V, h, Q, 1]
             upd = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(v_n, nq, d))
             queries = queries.index_add(0, idx, upd.to(queries.dtype))
@@ -776,9 +814,9 @@ class EoMTEncoder(nn.Module):
     # --- loss plumbing (mirrors HF get_loss_dict / get_loss) ----------------
 
     def get_loss_dict(self, masks_queries_logits, class_queries_logits, mask_labels, class_labels,
-                      pred_quality=None, ignore_masks=None, neg_weight=None):
-        """Weighted loss terms of one prediction layer, and its query->target matching."""
-        extra = {}
+                      pred_quality=None, ignore_masks=None, neg_weight=None, indices=None):
+        """Weighted loss terms of one prediction layer, and its query->target matching (``indices``: already made)."""
+        extra = {"indices": indices}
         if pred_quality is not None:
             extra["pred_quality"] = pred_quality
         if self.family != "detect" and (ignore_masks is not None or neg_weight is not None):
@@ -957,10 +995,7 @@ class EoMTEncoder(nn.Module):
                 refined = self.cross_blocks[block_idx](hidden_states[:, :nq], bank_feats, bank_pos)
                 hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
             if looks is not None:  # the queries sample pixel detail around where they look (deformable attention)
-                ys = (torch.arange(grid[0], device=looks.device, dtype=looks.dtype) + 0.5) / grid[0]
-                xs = (torch.arange(grid[1], device=looks.device, dtype=looks.dtype) + 0.5) / grid[1]
-                cells = torch.stack([xs[None, :].expand(grid[0], -1), ys[:, None].expand(-1, grid[1])], -1).reshape(-1, 2)
-                ref = torch.matmul(looks, cells)  # (B, Q, 2): (x, y) in [0, 1]
+                ref = attention_centroid(looks, grid)
                 refined = self.detail_branch.deform[block_idx](hidden_states[:, :nq], ref, deform_values)
                 hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
             if groups and in_query_blocks:  # cross-view: each photo takes what the other photos show
@@ -979,9 +1014,13 @@ class EoMTEncoder(nn.Module):
         if training and class_labels is not None:
             loss = 0.0
             last = len(geom_per_layer) - 1
-            for i, (g, c) in enumerate(zip(geom_per_layer, class_per_layer)):
-                loss_dict, indices = self.get_loss_dict(g, c, geom_labels, class_labels,
-                                                        quality_logits if i == last else None, ignore_masks, neg_weight)
+            # the targets prepared once for every prediction, and all their matchings solved together
+            targets = geom_labels if is_detect else MaskTargets(geom_labels)
+            predictions = list(zip(geom_per_layer, class_per_layer))
+            matchings = match_predictions(self.criterion.matcher, predictions, targets, class_labels)
+            for i, ((g, c), indices) in enumerate(zip(predictions, matchings)):
+                loss_dict, _ = self.get_loss_dict(g, c, targets, class_labels, quality_logits if i == last else None,
+                                                  ignore_masks, neg_weight, indices)
                 loss = loss + self.get_loss(loss_dict)
 
         return EoMTOutput(

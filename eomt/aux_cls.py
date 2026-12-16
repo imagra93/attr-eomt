@@ -19,6 +19,12 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 
 
+def _index(values: list, device) -> torch.Tensor:
+    """Indices made on the CPU, on ``device`` without waiting for the GPU (as a copy from ordinary memory would)."""
+    t = torch.tensor(values, dtype=torch.long)
+    return t.pin_memory().to(device, non_blocking=True) if torch.device(device).type == "cuda" else t.to(device)
+
+
 @torch.no_grad()
 def match_queries(model, out: dict, geom_labels, class_labels):
     """Hungarian query→GT indices from EoMT's matcher (list of ``(src, tgt)``).
@@ -191,50 +197,49 @@ def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor]
     zero = out["query_embed"].sum() * 0.0
     if not cache:
         return zero
-    nq = model.config.num_queries
-    start = nq + model.eomt.embeddings.num_prefix_tokens
-    query_of, target_of = {}, {}  # (photo, id) -> its matched query / its target
-    for b, (src, tgt) in enumerate(indices):
-        ids = inst_ids[b].tolist()
-        for t, i in enumerate(ids):
-            if i >= 0:
-                target_of[(b, i)] = t
-        for s_, t_ in zip(src.tolist(), tgt.tolist()):
-            if ids[t_] >= 0:
-                query_of[(b, ids[t_])] = s_
-    patches: dict = {}
+    start, dev = model.config.num_queries + model.eomt.embeddings.num_prefix_tokens, zero.device
+    ids = [i.tolist() for i in inst_ids]
+    target_of = [{i: t for t, i in enumerate(photo) if i >= 0} for photo in ids]  # photo -> {id: its target}
+    query_of = [{ids[b][t]: q for q, t in zip(src.tolist(), tgt.tolist()) if ids[b][t] >= 0}  # and its matched query
+                for b, (src, tgt) in enumerate(indices)]
 
-    def patch_mask(b: int, t: int) -> torch.Tensor:
-        if (b, t) not in patches:
-            m = mask_labels[b][t].float()[None, None]
-            patches[(b, t)] = (F.adaptive_max_pool2d(m, grid) > 0.5).flatten()
-        return patches[(b, t)]
+    def rows_of(photos: list[int], others: list[list[int]]) -> list[tuple]:
+        """Per photo of a set, the queries that another photo can guide (the same for every sublayer): its place in
+        the set, the queries, and the keys of the other photos each should look at ``(R, keys)``."""
+        shown = []  # per photo, the ids of its matched instances that another photo shows
+        for v, b in enumerate(photos):
+            elsewhere = set().union(*(target_of[photos[j]] for j in others[v]))
+            shown.append([i for i in query_of[b] if i in elsewhere])
+        row = {i: n for n, i in enumerate(sorted(set().union(*shown)))}
+        if not row:
+            return []
+        # the tokens of each photo that show each of those instances: the patches under its mask, and its query
+        tokens = torch.zeros(len(row), len(photos), cache[0]["tokens"], dtype=torch.bool, device=dev)
+        for v, b in enumerate(photos):
+            here = [i for i in row if i in target_of[b]]
+            if here:
+                masks = mask_labels[b][_index([target_of[b][i] for i in here], dev)].float()
+                tokens[_index([row[i] for i in here], dev), v, start:] = (
+                    F.adaptive_max_pool2d(masks[None], grid)[0] > 0.5).flatten(1)
+        seen = [(row[i], v, q) for v, b in enumerate(photos) for i, q in query_of[b].items() if i in row]
+        tokens[_index(seen, dev).unbind(1)] = True
+        return [(v, _index([query_of[b][i] for i in shown[v]], dev),
+                 tokens[_index([row[i] for i in shown[v]], dev)][:, _index(others[v], dev)].flatten(1))
+                for v, b in enumerate(photos) if shown[v]]
 
-    terms = []
+    sets, losses, guided = {}, [], []
     for entry in cache:  # one per cross-view sublayer and set
-        idx, q, k, others, n = entry["idx"].tolist(), entry["q"], entry["k"], entry["others"].tolist(), entry["tokens"]
-        for vi, b in enumerate(idx):
-            rows, wanted = [], []
-            for (bb, iid), s_ in query_of.items():
-                if bb != b:
-                    continue
-                keys = torch.zeros(len(others[vi]) * n, dtype=torch.bool, device=k.device)
-                for oi, j in enumerate(others[vi]):
-                    bj = idx[j]
-                    if (bj, iid) not in target_of:
-                        continue
-                    keys[oi * n + start: (oi + 1) * n] = patch_mask(bj, target_of[(bj, iid)]).to(k.device)
-                    if (bj, iid) in query_of:
-                        keys[oi * n + query_of[(bj, iid)]] = True
-                if keys.any():
-                    rows.append(s_)
-                    wanted.append(keys)
-            if rows:
-                qr = q[vi][:, rows].float()  # [h, R, dh]
-                attn = (qr @ k[vi].float().transpose(-1, -2) * qr.shape[-1] ** -0.5).softmax(-1).mean(0)  # [R, keys]
-                mass = (attn * torch.stack(wanted).float()).sum(-1)
-                terms.append(-torch.log(mass.clamp_min(1e-6)))
-    return torch.cat(terms).mean() if terms else zero
+        if id(entry["idx"]) not in sets:
+            sets[id(entry["idx"])] = rows_of(entry["idx"].tolist(), entry["others"])
+        for v, queries, wanted in sets[id(entry["idx"])]:
+            q, k = entry["q"][v][:, queries].float(), entry["k"][v].float()  # [h, R, dh], [h, keys, dh]
+            attn = (q @ k.transpose(-1, -2) * q.shape[-1] ** -0.5).softmax(-1).mean(0)  # [R, keys]
+            losses.append(-torch.log((attn * wanted).sum(-1).clamp_min(1e-6)))
+            guided.append(wanted.any(-1))  # False: too small for a patch there, and with no query: left out
+    if not losses:
+        return zero
+    guided = torch.cat(guided)
+    return (torch.cat(losses) * guided).sum() / guided.sum().clamp_min(1)
 
 
 @torch.no_grad()
