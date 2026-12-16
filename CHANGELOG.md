@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **Faster training step, the same losses, matching and gradients** (estimated 6-10 % on an RTX 5090, 3-8 % measured on
+  an Apple M1; more with many instances per photo):
+  - The GT masks are prepared once per step for every supervised prediction (`eomt.loss.MaskTargets`), and all their
+    Hungarian assignments are solved with one wait for the GPU (`match_predictions`), not one per prediction.
+  - The matcher's BCE cost takes one matrix product instead of two; in training, the attention's three projections are
+    one, so its input is cast to bf16 once.
+  - AdamW with its fused kernels on CUDA; the EMA updates every parameter in a few launches.
+- **Cross-view attention keeps each photo's tokens twice, not once per other photo**: the memory of a set grows with its
+  photos, not with their square. The loss on where the queries look (`multiview.attn_w`) has no loop over instances.
+- **Fix**: the points the detail branch's deformable attention samples are computed and read in fp32. bf16 moved them by
+  0.8 px on average, up to 2.3 px, at 644 px.
+- **Fix**: training with data workers no longer fails where they are spawned (macOS, Windows, Python 3.14): the
+  evaluation transform every dataset keeps is picklable.
+- `scripts/bench.py`: time and GPU memory of a training step, of inference in batches and of sets of 1 to 64 photos, on
+  made-up photos.
+
 ## 3.2.0 (2026-12-08)
 
 - **TensorRT** (`EoMT.compile()`, `pip install "attr-eomt[tensorrt]"`): float16 engines for the passes a use makes,

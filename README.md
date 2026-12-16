@@ -469,6 +469,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`) |
 | `scripts/export.py` | a bf16 copy of a checkpoint |
 | `scripts/info.py` | a checkpoint's metadata |
+| `scripts/bench.py` | time and GPU memory of training and inference by photos per batch or set (`step`, `infer`, `views`) |
 
 ---
 
