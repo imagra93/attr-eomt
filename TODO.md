@@ -19,6 +19,9 @@ hechas las que eran claras ([sección 2](#2-hecho-en-esta-rama)). Las demás nec
 **De dónde sale cada cifra**
 
 - **Medido (5090)**: pruebas anteriores del repo, anotadas en el [CHANGELOG](CHANGELOG.md).
+- **Medido (CUDA)**: esta rama, 2026-12-16, en una RTX 5090 de 32 GB con torch 2.12.1 (CUDA 13.0), con
+  [bench.py](scripts/bench.py) (fotos inventadas) o con el entrenador sobre fotos reales. Lo detalla la
+  [sección 13](#13-medido-en-cuda-y-tiempos-por-resolución).
 - **Medido (M1)**: en el portátil. Sirve para comparar dos versiones, no como tiempo absoluto.
 - **Estimado**: cuenta de las operaciones y los bytes de cada paso, pasada a tiempo de una RTX 5090. Donde se pudo
   contrastar, acierta: predice 11,6 % y 18,6 % menos de tiempo al congelar 8 y 12 bloques, y el CHANGELOG midió
@@ -40,13 +43,13 @@ Ordenadas por lo que prometen frente a lo que cuesta probarlas.
 | | Idea | Qué esperar | Trabajo |
 |---|---|---|---|
 | 1 | [DET-1](#det-1-primeros-planos-al-entrenar-y-tiles-al-predecir): primeros planos y tiles | Publicado: de +5 a +7 AP con tiles, de +12,7 a +14,5 si además se entrena con recortes | Solo configuración |
-| 2 | [VEL-1](#vel-1-máscaras-intermedias-a-la-mitad-de-resolución): máscaras intermedias a 92 px | Estimado: -20 % de tiempo y -30 % de memoria por foto | Una constante |
-| 3 | [DET-2](#det-2-896-px): entrenar a 896 px | Publicado: 45,2 a 48,8 AP al pasar de 640 a 1280 px | Un parámetro, con VEL-1 |
+| 2 | [VEL-1](#vel-1-máscaras-intermedias-a-la-mitad-de-resolución): máscaras intermedias a 92 px | Medido (CUDA): -23 % de tiempo y -2,7 GiB al entrenar con fotos reales. Falta ver su mAP | Una constante |
+| 3 | [DET-2](#det-2-896-px): entrenar a 896 px | Publicado: 45,2 a 48,8 AP al pasar de 640 a 1280 px. Medido (CUDA): con VEL-1, +38-40 % de tiempo frente a hoy | Un parámetro, con VEL-1 |
 | 4 | [ENL-1](#enl-1-enlazar-con-probabilidades-en-vez-de-con-un-filtro-exacto): enlazar con probabilidades | Simulado: F1 de 0,81 a 0,93 con objetos parecidos. No hay que entrenar | Código incluido |
 | 5 | [DET-3](#det-3-más-objetos-por-foto-y-apagarlo-a-mitad): mosaico y copy-paste, apagados a mitad | Publicado: +1,3 a +2,1 AP en pequeños | Pocas líneas |
 | 6 | [DET-4](#det-4-emparejar-los-objetos-pequeños-a-resolución-completa): emparejar los pequeños a resolución completa | Simulado: error del dice de 0,08 a 0,01 | Código incluido |
 | 7 | [MV-1](#mv-1-supervisar-la-atención-y-entrenar-con-grupos-mayores): supervisar la atención entre fotos | Sin probar. Ahora es barato | Solo configuración |
-| 8 | [VEL-2](#vel-2-torchcompile): `torch.compile` | Sin medir en CUDA. El repo original de EoMT lo usa por defecto | Pocas líneas |
+| 8 | [VEL-2](#vel-2-torchcompile): `torch.compile` | Medido (CUDA): de -8 a -10 % por paso y 1-2 GiB menos. El repo original de EoMT lo usa por defecto | Pocas líneas |
 
 ## 2. Hecho en esta rama
 
@@ -80,13 +83,52 @@ su versión anterior.
 | S, 644 px, por foto (estimado, 5090) | 17,6 ms | 15,9 ms | -9,6 % |
 | L, 50 objetos, por foto (estimado, 5090) | 66,2 ms | 59,7 ms | -9,9 % |
 
-Falta confirmar en CUDA estos tiempos y que los motores TensorRT siguen dando lo mismo.
+**Medido en CUDA** (RTX 5090; ms por foto, la memoria es el pico):
+
+| | `main` | Rama | |
+|---|---|---|---|
+| L, 644 px, `batch` 1 / 2 / 4 (bench) | 92,5 / 81,8 / 77,3 ms | 86,6 / 77,0 / 72,3 ms | -6 % |
+| L, `batch` 4, 50 objetos por foto (bench) | 89,4 ms, 29,9 GiB | 81,9 ms, 28,1 GiB | -8 % |
+| B, `batch` 1 / 2 / 4 (bench) | 63,2 / 52,4 / 48,0 ms | 57,9 / 47,9 / 43,5 ms | -9 % |
+| S, `batch` 1 / 2 / 4 / 8 (bench) | 41,7 / 30,9 / 25,8 / 24,2 ms | 37,8 / 27,8 / 23,1 / 21,9 ms | -10 % |
+| L, entrenador con fotos reales, una sola foto por paso, `batch` 2 | 6,08 pasos/s, 15,8 GiB | 6,49 pasos/s, 15,5 GiB | -6 % |
+| L, post multivista con fotos reales (grupos de hasta 4, LoRA) | 5,27 grupos/s, 22,5 GiB | 5,58 grupos/s, 21,8 GiB | -6 % |
+| L, paso de post, `trainable: new`, 4 / 8 fotos (bench) | 48,3 / 48,7 ms, 15,3 / 28,5 GiB | 44,4 / 46,0 ms, 15,0 / 26,9 GiB | -8 % / -6 % |
+| L, paso de post, `query_blocks`, 4 fotos (bench) | 62,2 ms, 19,6 GiB | 58,0 ms, 19,2 GiB | -7 % |
+| Inferencia L / B / S, cualquier lote (bench) | | igual que `main` | 0 % |
+
+**Mismos resultados, medido en CUDA:**
+
+- Tests: todos pasan en la GPU, incluido el de AdamW fusionado. Los dos que fallan también fallan en `main`: necesitan
+  OpenCV, que no estaba instalado.
+- Un checkpoint de una sola foto validado con las dos versiones: el mismo `segm/mAP` (0,1551), y diferencias de 0,001 o
+  menos en todas las métricas de objetos pequeños. Uno multivista: `mAP_set` 0,4233 frente a 0,4232, `mAP_alone`
+  0,4106 frente a 0,4107 y `match/f1` 0,7216 frente a 0,7212. La corrección de la atención deformable no cambia lo que
+  predicen los modelos ya entrenados.
+- El entrenador, 3 épocas con la misma semilla y los mismos datos: la loss de la primera época, 12,382 frente a
+  12,380; el mAP final, dentro del ruido de una validación pequeña.
+- TensorRT ([tensorrt_check.py](scripts/tensorrt_check.py)): todas las pasadas en TensorRT, la misma salida dos veces y
+  al cargar los motores de disco, y más cerca de fp32 que bf16. Una foto: 63 de 64 fotos iguales a fp32 (bf16: 62),
+  1,91 veces más rápido que bf16. Grupos de fotos de un sujeto: enlaces iguales a los de fp32, 1,76 veces más rápido.
+  Frente a los motores de `main`, con las mismas fotos y checkpoints, la misma velocidad a ±0,5 ms: una foto 11,5 frente a
+  11,0-11,4 ms; lotes de 8, 10,5-10,6 frente a 10,4-10,7; grupos, 11,5 frente a 11,7.
 
 ## 3. Cuántas fotos a la vez
 
 ### ¿Van más rápido los lotes que las fotos de una en una?
 
-Con S y B, sí. Con L, casi nada.
+Sí, en los tres tamaños, más cuanto menor es el modelo. Medido en CUDA (bench, red sola en PyTorch bf16, 644 px):
+
+| ms por foto | 1 foto | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| Inferencia L | 21,5 | 19,3 | 18,3 (-15 %) | 18,4 | 18,8 | 18,7 (22,2 GiB) |
+| Inferencia B | 11,7 | 9,5 | 8,9 (-24 %) | 8,9 | 9,1 | 9,1 |
+| Inferencia S | 8,6 | 5,2 | 4,3 | 4,1 (-52 %) | 4,1 | 4,2 |
+| Entrenamiento L (`batch`) | 86,6 | 77,0 | 72,3 (-17 %) | no cabe | | |
+| Entrenamiento B (`batch`) | 57,9 | 47,9 | 43,5 (-25 %) | no cabe | | |
+| Entrenamiento S (`batch`) | 37,8 | 27,8 | 23,1 | 21,9 (-42 %) | no cabe | |
+
+Antes, en el M1 y con la estimación:
 
 | | 1 foto | 2 | 4 | 8 |
 |---|---|---|---|---|
@@ -101,6 +143,16 @@ de S ocupa la GPU 16 ms, así que de una en una manda la CPU. Una de L la ocupa 
 Al entrenar, subir `batch` no cambia la receta: el optimizador avanza cada `nominal_batch` fotos (16) en cualquier caso.
 
 ### Cuántas caben
+
+**Medido en CUDA, 32 GB** (bench, 644 px, 10 objetos por foto; la estimación de abajo era optimista en B y en
+multivista):
+
+| Máximo de fotos en 32 GB | Medido: cabe / no cabe | Estimado |
+|---|---|---|
+| Entrenar (`batch`), S / B / L | 8 / 4 / 4 caben; 16 / 8 / 8 no | 15 / 8 / 5 |
+| Predecir un grupo junto, L | 32 cabe (22,3 GiB); 48 no | 47 |
+| Post-entrenar, `trainable: new`, L | 8 cabe (26,9 GiB; `main` 28,5); 12 no | 9 |
+| Post-entrenar, `query_blocks`, L | 4 cabe (19,2 GiB); 8 no | 6 |
 
 Todo estimado a 644 px y 10 objetos por foto, con pesos, gradientes, AdamW y EMA incluidos. Entre paréntesis, `main`
 cuando cambia. La búsqueda paró en 64 fotos.
@@ -165,7 +217,12 @@ Un objeto de 15 px a 644 px ocupa poco más de un patch de 14 px. Casi todo lo d
 - **Qué.** `--imgsz 896`, partiendo del mejor checkpoint de 644 px: el repo adapta los embeddings de posición.
 - **Por qué.** El mismo objeto ocupa 1,9 veces más patches. Publicado (EoMT-L, COCO): 45,2 AP a 640 px y 48,8 a 1280.
 - **Coste (estimado, L).** +103 % de tiempo y +90 % de memoria por foto. Con VEL-1, +64 % y +32 %.
-- **Cómo probarlo.** Primero 770 px, que cuesta +46 %. Si `mAP_small` sube, 896 px con VEL-1.
+- **Coste (medido, CUDA, L, entrenador con fotos reales; [sección 13](#13-medido-en-cuda-y-tiempos-por-resolución)).**
+  Frente a `main` a 644 px: +79 % de tiempo y +55 % de memoria; con VEL-1, +38 % y +22 %. 770 px con VEL-1 cuesta lo
+  mismo que 644 px en `main`. El post multivista a 896 px solo cabe en 32 GB con VEL-1 (27,3 GiB), y va un 40 % más lento
+  que hoy a 644 px.
+- **Cómo probarlo.** Primero 770 px, que cuesta +31 % (medido; con VEL-1, lo mismo que hoy). Si `mAP_small` sube, 896 px
+  con VEL-1.
 
 ### DET-3. Más objetos por foto, y apagarlo a mitad
 
@@ -479,6 +536,11 @@ En L, el tiempo estimado se reparte así (en `main`): bloques 8-19 del ViT, 26 %
 - **Qué.** `INTERMEDIATE_UPSCALE_STEPS = 1` en [model.py](eomt/model.py). Las 4 predicciones intermedias pasan de 184 a
   92 px. La final no cambia.
 - **Por qué.** Estimado: -20 % de tiempo y -30 % de memoria en L. Es la mayor ganancia que queda.
+- **Medido (CUDA, L, 644 px).** Bench: -18 % por paso con `batch` 2 (77,0 a 61,0 ms por foto), -2,7 GiB. Entrenador
+  con fotos reales: -23 % (6,49 a 8,42 pasos/s, 15,5 a 12,8 GiB), y -22 % en el post multivista (5,58 a 7,11
+  grupos/s). A 896 px, bench: -18 % (146,6 a 119,5 ms por foto), 25,2 a 19,9 GiB. Se prueba sin tocar el código: el
+  módulo lee la constante en cada paso, así que basta `eomt.model.INTERMEDIATE_UPSCALE_STEPS = 1` antes de entrenar.
+  Falta su efecto en el mAP, sobre todo en `mAP_small`.
 - **Riesgo.** La supervisión intermedia ve peor los objetos muy pequeños. Es lo que hay que medir. Combina bien con
   DET-4 y DET-5.
 
@@ -486,12 +548,19 @@ En L, el tiempo estimado se reparte así (en `main`): bloques 8-19 del ViT, 26 %
 
 - **Qué.** Compilar los bloques que se repiten. [bench.py](scripts/bench.py) ya lo hace con `--compile`. Si en CUDA baja
   más de un 5 %, añadir una opción al entrenador.
-- **Estado.** Los bloques compilan sin cortes del grafo en CPU. El tiempo en CUDA no está medido.
+- **Estado.** Los bloques compilan sin cortes del grafo en CPU.
+- **Medido (CUDA, L, 644 px, bench).** Paso de entrenamiento con `batch` 1 / 2 / 4: 86,3 / 74,7 / 68,5 a
+  77,4 / 68,2 / 63,2 ms por foto (de -8 a -10 %), y 0,6-2,1 GiB menos. Post multivista, `trainable: new`, 4 fotos:
+  44,4 a 39,4 ms por foto (-11 %); `query_blocks`: 58,0 a 51,4 (-11 %). Inferencia de un grupo: 18,4 a 16,0 ms por foto
+  (-13 %). Pasa el umbral del 5 %: merece la opción en el entrenador. No medido junto con VEL-1, ni el tiempo de
+  compilar al empezar.
 
 ### VEL-3. El mayor `batch` que quepa
 
 - **Qué.** Con `nominal_batch: 16`, usar `batch: 8` o `16` en S y B en vez de 4 y acumular menos. La receta no cambia. En
   L la ganancia es pequeña ([sección 3](#3-cuántas-fotos-a-la-vez)).
+- **Medido (CUDA, bench, 644 px).** En L, `batch` 4 frente a 2: -6 % por foto (77,0 a 72,3 ms), y cabe en 32 GB con 10
+  objetos por foto (25,8 GiB) y con 50 (28,1 GiB). En B, 4 frente a 2: -9 %; 8 no cabe. En S, 8 frente a 4: -5 %.
 
 ### VEL-4. Congelar bloques en B y S
 
@@ -616,3 +685,59 @@ tipos de vista, InfoNCE, negativos difíciles, `linked_w` y `consistency_*`.
 - Fusión de tokens: [ALGM](https://arxiv.org/abs/2406.09936)
 - Licencias: [DINOv3](https://ai.meta.com/resources/models-and-libraries/dinov3-license),
   [Depth Anything 3 Giant](https://huggingface.co/depth-anything/da3-giant)
+
+## 13. Medido en CUDA y tiempos por resolución
+
+Una RTX 5090 de 32 GB, torch 2.12.1 (CUDA 13.0), 2026-12-16. "Rama": esta rama tal cual. "+VEL-1": además, máscaras
+intermedias a 92 px ([VEL-1](#vel-1-máscaras-intermedias-a-la-mitad-de-resolución), puesto en memoria antes de
+entrenar). `torch.compile` no está en el entrenador: se mide aparte ([VEL-2](#vel-2-torchcompile)) y restaría otro
+8-11 %.
+
+**Cómo.** El entrenador, una época sobre unos cientos de fotos reales, con dos recetas de L: una sola foto por paso
+(8 bloques congelados, `batch` 2, rama de detalle con atención deformable, atributos) y post multivista (grupos de hasta
+4 fotos, `batch` 1, LoRA en 8 bloques, bloques de queries y emparejador). La velocidad es la de la parte estable de la
+época; la memoria, el pico del entrenamiento. Un post entrena a la resolución de su checkpoint de partida, así que el de
+cada resolución parte de un entrenamiento de una sola foto a esa resolución. Los datos no frenan en ningún caso
+(`train/data_wait` de 0,007 a 0,022). Estas épocas cortas solo miden tiempo: su validación es demasiado pequeña para
+decir nada del mAP.
+
+**Una sola foto por paso** (minutos por cada 10.000 fotos en una GPU; pico de memoria):
+
+| px | `main` | Rama | Rama + VEL-1 |
+|---|---|---|---|
+| 644 | 13,7 min, 15,8 GiB | 12,8 min, 15,5 GiB | 9,9 min, 12,8 GiB |
+| 770 | | 17,9 min, 19,6 GiB | 13,7 min, 15,8 GiB |
+| 896 | | 24,5 min, 24,5 GiB | 18,9 min, 19,2 GiB |
+| 1036 | | 36,1 min, 18,4 GiB (`batch` 1: 2 no cabe) | 26,2 min, 23,7 GiB |
+
+Con la atención enmascarada que se va retirando a lo largo del entrenamiento, lo mismo a ±3 %: a 896 px, 25,0 min y
+24,8 GiB (rama) y 20,3 min y 19,6 GiB (+VEL-1).
+
+**Post multivista** (minutos por cada 10.000 grupos de hasta 4 fotos en una GPU; pico):
+
+| px | `main` | Rama | Rama + VEL-1 |
+|---|---|---|---|
+| 644 | 31,6 min, 22,5 GiB | 29,9 min, 21,8 GiB | 23,5 min, 16,4 GiB |
+| 770 | | 41,6 min, 29,1 GiB | 31,9 min, 21,4 GiB |
+| 896 | | no cabe | 44,4 min, 27,3 GiB |
+| 1036 | | no cabe | no cabe con 4; con grupos de hasta 3, 50,1 min y 27,2 GiB; de 2, 41,4 min |
+
+**Inferencia** (bench, red sola en PyTorch bf16, L, ms por foto con lotes de 1 / 4): 644 px, 21,5 / 18,3; 770 px,
+30,4 / 25,2 (+41 %); 896 px, 41,3 / 36,8 (+92 %). TensorRT va unas 1,8-1,9 veces más rápido que bf16 a 644 px; a otras
+resoluciones no está medido.
+
+**Con dos GPU**, cada una va a 0,87-0,89 de la velocidad de una sola (medido en entrenamientos completos de las dos
+recetas).
+
+**Qué sale de aquí**
+
+- Las optimizaciones de esta rama y VEL-1 juntas abaratan el entrenamiento a 644 px un 27 % (una foto por paso) y un
+  26 % (post multivista) frente a `main`.
+- Con ellas, entrenar a 770 px cuesta lo mismo que hoy a 644 px en `main`, y a 896 px un 38 % más (una foto) y un 40 %
+  más (post).
+- **VEL-1 es lo que hace caber el post multivista a 896 px** en 32 GB: sin ella no cabe. Va justo (27,3 GiB): con
+  fotos de más objetos que las medidas, el margen lo dan `torch.compile` (1-2 GiB menos) o grupos de hasta 3 fotos.
+- A 1036 px el post solo cabe con grupos de hasta 3 fotos.
+- Una salida barata: el primer entrenamiento, el más largo, a 644 px, y los siguientes a 896 (los embeddings de
+  posición se adaptan al cargar).
+- Falta lo principal: cuánto mAP dan VEL-1 y la resolución. Hace falta un entrenamiento completo de cada uno.

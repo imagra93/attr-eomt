@@ -39,9 +39,9 @@ Marcar cada una al terminarla y apuntar el resultado en [Resultados](#resultados
 
 ### A. Verificar la rama (menos de una hora)
 
-- [ ] **A1. Tests.** `python -m pytest -q`. En el Mac se saltaban los que necesitan CUDA, entre ellos el de AdamW
+- [x] **A1. Tests.** `python -m pytest -q`. En el Mac se saltaban los que necesitan CUDA, entre ellos el de AdamW
       fusionado. *Correcto si* no falla ninguno.
-- [ ] **A2. Velocidad y memoria al entrenar**, rama y `main`:
+- [x] **A2. Velocidad y memoria al entrenar**, rama y `main`:
       ```bash
       for s in l b s; do
         python scripts/bench.py step --size $s --batch 1 2 4 8 16
@@ -52,26 +52,26 @@ Marcar cada una al terminarla y apuntar el resultado en [Resultados](#resultados
       ```
       *Esperado:* la rama entre un 6 y un 10 % más rápida. *Si va más lenta en algo*, buscar qué cambio es antes de
       seguir.
-- [ ] **A3. Lotes frente a una en una**, al predecir: `python scripts/bench.py infer --size l --batch 1 2 4 8 16 32`, y lo
+- [x] **A3. Lotes frente a una en una**, al predecir: `python scripts/bench.py infer --size l --batch 1 2 4 8 16 32`, y lo
       mismo con `b` y `s`. *Esperado:* ganancia clara en S, pequeña en B y casi nula en L.
-- [ ] **A4. Cuántas fotos juntas**: `python scripts/bench.py views --size l`, en la rama y con
+- [x] **A4. Cuántas fotos juntas**: `python scripts/bench.py views --size l`, en la rama y con
       `--package ../attr-eomt-main`. *Esperado:* memoria en línea recta en la rama. Corregir las tablas de la sección 3
       de TODO.md con lo medido.
-- [ ] **A5. TensorRT**: `python scripts/tensorrt_check.py best.pt fotos/`, y con un modelo multivista y una carpeta por
+- [x] **A5. TensorRT**: `python scripts/tensorrt_check.py best.pt fotos/`, y con un modelo multivista y una carpeta por
       sujeto, `--tensorrt "sets=on"`. *Correcto si* TensorRT se aleja de fp32 más o menos lo mismo que bf16 y ninguna
       pasada se queda en PyTorch.
-- [ ] **A6. Un entrenamiento corto igual en las dos versiones.** Misma semilla y mismos datos:
+- [x] **A6. Un entrenamiento corto igual en las dos versiones.** Misma semilla y mismos datos:
       ```bash
       python scripts/train.py --data run.yaml --size l --seed 0 --epochs 3 --name rama
       (cd ../attr-eomt-main && PYTHONPATH=. python scripts/train.py --data run.yaml --size l --seed 0 --epochs 3 --name main)
       ```
       Usar la ruta absoluta de `run.yaml`. *Correcto si* el mAP difiere en menos de 0,003. No serán idénticos: la rama
       corrige los puntos de la atención deformable y redondea distinto en bf16.
-- [ ] **A7. Varias GPU**, si las hay: lo mismo con `--device 0,1` y una época. *Correcto si* entrena y valida sin errores.
+- [x] **A7. Varias GPU**, si las hay: lo mismo con `--device 0,1` y una época. *Correcto si* entrena y valida sin errores.
 
 ### B. Diagnósticos con un modelo ya entrenado (sin entrenar)
 
-- [ ] **B1. ¿Frenan los datos?** Mirar `train/data_wait` en `metrics.csv` de A6. *Por debajo de 0,03*, saltarse la sección 9
+- [x] **B1. ¿Frenan los datos?** Mirar `train/data_wait` en `metrics.csv` de A6. *Por debajo de 0,03*, saltarse la sección 9
       de TODO.md.
 - [ ] **B2. ¿Colapsa multivista con muchas fotos?** Con el script [`vistas.py`](#vistaspy). Usar sujetos con tantas fotos
       como el grupo mayor: un sujeto con menos da grupos más pequeños. *Apuntar* en qué punto deja de subir la ganancia.
@@ -199,4 +199,12 @@ Añadir una fila por medición. Sin datos del dataset que no sean métricas.
 
 | Fecha | Tarea | Commit | GPU | Base | Con el cambio | Semillas | Decisión |
 |---|---|---|---|---|---|---|---|
-| | | | | | | | |
+| 2026-12-16 | A1 tests | 0acda65 | RTX 5090 x2 | | todos pasan en CUDA (AdamW fusionado y DDP incluidos); los 2 que fallan necesitan OpenCV, también en `main` | | hecho |
+| 2026-12-16 | A2 paso de entrenamiento | 0acda65 | RTX 5090 | `main` | -6 % L, -9 % B, -10 % S, -8 % L con 50 objetos; algo menos de memoria | | se queda |
+| 2026-12-16 | A3 lotes al predecir | 0acda65 | RTX 5090 | 1 foto | lote 4: -15 % L, -24 % B; S -52 % con 8; la rama, igual que `main` | | sección 3 |
+| 2026-12-16 | A4 fotos juntas | 0acda65 | RTX 5090 | `main` | post `new` 8 fotos: 28,5 a 26,9 GiB; paso de post -7/-8 %; predecir un grupo: igual | | sección 3 |
+| 2026-12-16 | A5 TensorRT | 0acda65 | RTX 5090 | bf16 | todo en TensorRT, idéntico al repetir y desde disco; más cerca de fp32 que bf16; enlaces como fp32; 1,91x (foto) y 1,76x (grupos) | | correcto |
+| 2026-12-16 | A6 entrenamiento corto | 0acda65 | RTX 5090 | `main` | loss de la época 1: 12,382 frente a 12,380; mAP dentro del ruido. Checkpoints ya entrenados: mismas métricas con las dos versiones | 1 | correcto |
+| 2026-12-16 | A7 dos GPU | 0acda65 | RTX 5090 x2 | | una foto y post multivista entrenan y validan | | correcto |
+| 2026-12-16 | B1 datos | 0acda65 | RTX 5090 | | `train/data_wait` 0,001-0,02 en todo, también a 1036 px | | sin sección 9 |
+| 2026-12-16 | VEL-1, VEL-2, resolución | 0acda65 | RTX 5090 | rama | VEL-1 -23 % (fotos reales), compile -8/-11 %; tiempos por resolución en la sección 13 de TODO.md | | falta el mAP |
