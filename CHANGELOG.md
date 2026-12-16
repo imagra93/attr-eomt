@@ -6,7 +6,6 @@
   for S; 8 % for L with 50 instances per photo), 6 % in a multi-view post-training, and slightly less memory. Inference is
   unchanged. A checkpoint gives the same metrics with this version and the previous one, and the same TensorRT engines:
   - The GT masks are prepared once per step for every supervised prediction (`eomt.loss.MaskTargets`), and all their
-  - The GT masks are prepared once per step for every supervised prediction (`eomt.loss.MaskTargets`), and all their
     Hungarian assignments are solved with one wait for the GPU (`match_predictions`), not one per prediction.
   - The matcher's BCE cost takes one matrix product instead of two; in training, the attention's three projections are
     one, so its input is cast to bf16 once.
@@ -19,6 +18,12 @@
   evaluation transform every dataset keeps is picklable.
 - `scripts/bench.py`: time and GPU memory of a training step, of inference in batches and of sets of 1 to 64 photos, on
   made-up photos.
+- **Cross-view attention in the trunk** (`xview["trunk"]`, e.g. `[16, 17, 18, 19]`): a patch-only cross-view sublayer
+  after chosen ViT blocks below the queries, so a photo's queries are born on features that already saw the other
+  photos of its set. Each starts closed (the identity) as a copy of its block's attention and trains with the `xview`
+  group. A post-training takes it from its start checkpoint's `xview`, like the pooling; checkpoints without it load
+  as before. `encode_trunk` now stops below the first such sublayer (the part a photo has the same alone and in its
+  set), and `forward(trunk=...)` runs the rest.
 
 ## 3.2.0 (2026-12-08)
 

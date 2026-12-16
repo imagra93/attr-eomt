@@ -212,6 +212,48 @@ def test_cross_view_starts_as_the_identity_and_leaves_a_photo_alone_unchanged():
         assert torch.equal(m(x)["class_queries_logits"], alone["class_queries_logits"])  # a photo alone: unchanged
 
 
+def test_trunk_cross_view_starts_as_the_identity_and_the_trunk_splits_below_it(tmp_path):
+    torch.manual_seed(0)
+    m = build_model("s", nc=2, imgsz=112, xview={"max_views": 3, "trunk": [7, 5]}, matcher={}).eval()
+    m.init_xview()
+    enc = m.eomt
+    assert sorted(enc.xview_trunk) == ["5", "7"] and enc.trunk_split == 6
+    assert enc.xview_trunk["5"].gate is None                           # patches only: no queries below the blocks
+    assert torch.equal(enc.xview_trunk["7"].attention.q_proj.weight, enc.layers[7].attention.q_proj.weight)
+    plain = build_model("s", nc=2, imgsz=112, xview={"max_views": 3}, matcher={}).eval()
+    assert plain.eomt.xview_trunk is None and plain.eomt.trunk_split == 8
+    plain.load_state_dict({k: v for k, v in m.state_dict().items() if not k.startswith("eomt.xview_trunk.")})
+    x = torch.randn(3, 3, 112, 112)
+    one_set = torch.zeros(3, dtype=torch.long)
+    with torch.no_grad():
+        alone = m(x)
+        closed = m(x, set_ids=one_set)
+        ref = plain(x, set_ids=one_set)
+    assert torch.equal(closed["masks_queries_logits"], ref["masks_queries_logits"])  # closed gates: no change at all
+    for sub in enc.xview_trunk.values():                               # open only the trunk's gates
+        torch.nn.init.normal_(sub.patch_gate.bias)
+    with torch.no_grad():
+        live = m(x, set_ids=one_set)
+        again = m(x, set_ids=one_set, trunk=enc.encode_trunk(x))      # the shared part once, the rest per mode
+        apart = m(x, set_ids=torch.tensor([0, 1, 2]))
+        assert torch.equal(m(x)["class_queries_logits"], alone["class_queries_logits"])  # a photo alone: unchanged
+    assert not torch.allclose(live["masks_queries_logits"], alone["masks_queries_logits"])
+    assert torch.allclose(live["masks_queries_logits"], again["masks_queries_logits"], atol=1e-5)
+    assert torch.equal(apart["class_queries_logits"], alone["class_queries_logits"])
+    # the sublayers learn from the first step (tanh'(0) = 1) and a checkpoint keeps them
+    m.train()
+    out = m(x, set_ids=one_set)
+    out["masks_queries_logits"].float().mean().backward()
+    assert all(p.grad is not None and float(p.grad.abs().sum()) > 0
+               for n, p in m.named_parameters() if n.startswith("eomt.xview_trunk.") and "patch_gate" in n)
+    save_checkpoint(wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, loss_weights=m.loss_weights,
+                                    xview=m.xview_cfg, matcher=m.matcher_cfg), tmp_path / "t.pt")
+    back = load_model(tmp_path / "t.pt", device="cpu").eval()
+    assert sorted(back.eomt.xview_trunk) == ["5", "7"]
+    with torch.no_grad():
+        assert torch.allclose(back(x, set_ids=one_set)["masks_queries_logits"], live["masks_queries_logits"], atol=1e-5)
+
+
 def test_the_set_matcher_gives_dual_softmax_probabilities_and_its_loss_rewards_the_links():
     torch.manual_seed(0)
     scores = torch.randn(5, 5)
@@ -362,6 +404,28 @@ def test_post_training_with_lora_and_attention_supervision(tmp_path):
     assert moved and all(k.startswith((f"eomt.layers.{first - 2}.attention.", f"eomt.layers.{first - 1}.attention."))
                          for k in moved)                             # only the adapted projections changed
     assert set(last.state_dict()) == set(best.state_dict())
+
+
+def test_post_training_with_trunk_cross_view_from_the_start_checkpoint(tmp_path):
+    img_dir, jf = _subject_coco(tmp_path, n_s2=5)
+    start, _ = _init_checkpoint(tmp_path, img_dir, jf)
+    init = tmp_path / "init_trunk.pt"                                # the trainer reads xview from the start checkpoint
+    save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, aux_heads=start.aux_specs,
+                                    aux_head_arch=start.aux_head_arch, fpn_scales=start.fpn_scales,
+                                    loss_weights=start.loss_weights, inference={"conf_thres": 0.0},
+                                    xview={"trunk": [6, 7]}), init)
+    res = _post_train(tmp_path, img_dir, jf, init, "trunk", lora={"rank": 4, "blocks": 2})
+    post = load_model(res["best"], device="cpu")
+    assert sorted(post.eomt.xview_trunk) == ["6", "7"] and post.xview_cfg["trunk"] == [6, 7]
+    fresh = build_model("s", nc=2, imgsz=112, aux_heads=start.aux_specs, xview={"trunk": [6, 7]})
+    fresh.load_state_dict(start.state_dict(), strict=False)
+    fresh.init_xview()                                               # where the trunk's sublayers started
+    sd = post.state_dict()
+    assert any(not torch.equal(v, sd[k]) for k, v in fresh.state_dict().items() if k.startswith("eomt.xview_trunk."))
+    row = next(csv.DictReader(open(tmp_path / "runs" / "trunk" / "metrics.csv")))
+    got = EoMT(res["best"], device="cpu").val(multiview=True, workers=0)
+    for key in ("sets/segm/mAP_alone", "sets/segm/mAP_set", "sets/match/f1"):
+        assert got[key] == pytest.approx(float(row[f"val/{key}"]), abs=1e-6), key
 
 
 def test_matching_without_cross_view(tmp_path):

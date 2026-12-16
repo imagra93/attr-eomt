@@ -632,19 +632,26 @@ class CrossViewAttention(nn.Module):
     The keys of each photo are the tokens of the others (:meth:`attend_others`). Optionally (``cache``) each set's
     query rows and keys are kept, for the loss that supervises where the queries look
     (:func:`eomt.aux_cls.xview_attention_loss`).
+
+    ``queries=False`` is the trunk's sublayer (after a ViT block below the queries, ``xview["trunk"]``): only the pooled
+    patches attend (there are no queries yet), and it is called with ``num_queries=0``.
     """
 
-    def __init__(self, config, *, patches: bool = True, pool: int = 2):
+    def __init__(self, config, *, patches: bool = True, pool: int = 2, queries: bool = True):
         super().__init__()
         h = config.num_attention_heads
         self.patches = bool(patches)
         self.pool = int(pool)
+        if not (queries or self.patches):
+            raise ValueError("a cross-view sublayer with neither queries nor patches attends with nothing")
         self.norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.attention = Attention(config)
         self.attention.out_proj.register_parameter("bias", None)  # a closed gate adds nothing, not even a bias
-        self.gate = nn.Linear(config.hidden_size, h)
-        nn.init.zeros_(self.gate.weight)
-        nn.init.zeros_(self.gate.bias)
+        self.gate = None
+        if queries:
+            self.gate = nn.Linear(config.hidden_size, h)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.zeros_(self.gate.bias)
         if self.patches:
             self.patch_gate = nn.Linear(config.hidden_size, h)
             nn.init.zeros_(self.patch_gate.weight)
@@ -697,11 +704,12 @@ class CrossViewAttention(nn.Module):
                 out = F.scaled_dot_product_attention(qh, kk, vv, scale=a.scale)  # [V, h, R, dh]
             else:
                 out, keys, others = self.attend_others(qh, k, v)
-                if cache is not None:
+                if cache is not None and nq:
                     cache.append({"idx": idx, "q": qh[:, :, :nq], "k": keys, "others": others, "tokens": n})
-            gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [V, h, Q, 1]
-            upd = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(v_n, nq, d))
-            queries = queries.index_add(0, idx, upd.to(queries.dtype))
+            if nq:
+                gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [V, h, Q, 1]
+                upd = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(v_n, nq, d))
+                queries = queries.index_add(0, idx, upd.to(queries.dtype))
             if self.patches:
                 pgate = torch.tanh(self.patch_gate(rows[:, nq:])).transpose(1, 2)[..., None]  # [V, h, P, 1]
                 pupd = a.out_proj((out[:, :, nq:] * pgate).transpose(1, 2).reshape(v_n, -1, d))
@@ -712,6 +720,9 @@ class CrossViewAttention(nn.Module):
 
 #: Cross-view settings (``EoMTModel(xview=...)``, saved in the checkpoint): whether the pooled patch tokens take part
 #: (``patches``, pooled ``pool`` x ``pool``) and the most photos predicted together. ``mode`` is always "blocks".
+#: Optional ``trunk``: indices of ViT blocks below the queries after which a patch-only cross-view sublayer runs too
+#: (e.g. ``[16, 17, 18, 19]``), so the queries are born on features that already saw the other photos; absent or empty
+#: (every checkpoint before it), none.
 DEFAULT_XVIEW: dict = {"mode": "blocks", "patches": True, "pool": 2, "max_views": 4}
 
 
@@ -797,6 +808,17 @@ class EoMTEncoder(nn.Module):
                 raise ValueError(f"xview mode {xv['mode']!r}: only 'blocks' is supported")
             kw = {k: xv[k] for k in ("patches", "pool") if k in xv}
             self.xview = nn.ModuleList([CrossViewAttention(config, **kw) for _ in range(config.num_blocks)])
+        # ... and, optionally, a patch-only one after some ViT blocks below the queries (``xview["trunk"]``)
+        first_query_block = config.num_hidden_layers - config.num_blocks
+        trunk = sorted({int(i) for i in (xv or {}).get("trunk") or ()})
+        if trunk and not 0 <= trunk[0] <= trunk[-1] < first_query_block:
+            raise ValueError(f"xview trunk {trunk}: blocks 0-{first_query_block - 1} (below the queries)")
+        if trunk and not (xv or {}).get("patches", True):
+            raise ValueError("xview trunk needs patches=True: the trunk's sublayers attend with the pooled patches")
+        self.xview_trunk = nn.ModuleDict({str(i): CrossViewAttention(config, pool=int(xv.get("pool", 2)), queries=False)
+                                          for i in trunk}) if trunk else None
+        # encode_trunk stops below the first trunk sublayer: up to there a photo is the same alone and in its set
+        self.trunk_split = trunk[0] + 1 if trunk else first_query_block
 
         # Optional pixel-detail branch (instance family): built only when configured, so a model without it keeps its
         # state dict. Named ``detail_branch``: ``eomt.detail.*`` was an older pathway that no longer loads.
@@ -949,7 +971,12 @@ class EoMTEncoder(nn.Module):
         query_span = (nq, nq + self.embeddings.num_prefix_tokens) if deform else None
 
         for idx, layer_module in enumerate(self.layers):
-            if idx < first_query_block:
+            if idx < first_query_block:  # the trunk blocks above encode_trunk's, each with its cross-view sublayer
+                if idx >= self.trunk_split:
+                    hidden_states = layer_module(hidden_states)
+                if self.xview_trunk is not None and groups and str(idx) in self.xview_trunk:
+                    hidden_states = self.xview_trunk[str(idx)](hidden_states, groups, 0,
+                                                               self.embeddings.num_prefix_tokens, grid)
                 continue
             if idx == first_query_block:
                 if self.fpn_scales:  # the multi-scale bank, built once at the injection point
@@ -1035,10 +1062,11 @@ class EoMTEncoder(nn.Module):
         )
 
     def encode_trunk(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """The hidden states entering the first query block: the embeddings and every block before the queries (with
-        cross-view sublayers, the same for a photo alone and in its set)."""
+        """The hidden states a photo has the same alone and in its set: the embeddings and every block before the
+        queries, or before the first trunk cross-view sublayer's block included (``trunk_split``); ``forward(trunk=)``
+        runs the rest."""
         hidden_states = self.embeddings(pixel_values)
-        for layer_module in self.layers[: self.num_hidden_layers - self.config.num_blocks]:
+        for layer_module in self.layers[: self.trunk_split]:
             hidden_states = layer_module(hidden_states)
         return hidden_states
 
@@ -1231,13 +1259,20 @@ class EoMTModel(nn.Module):
         self.link_group_by: tuple[str, ...] | None = None
 
     @torch.no_grad()
-    def init_xview(self) -> None:
-        """Start every cross-view sublayer as a copy of its query block's attention (call after loading weights)."""
+    def init_xview(self, loaded=()) -> None:
+        """Start every cross-view sublayer as a copy of its block's attention (call after loading weights); those with a
+        weight among ``loaded`` (state-dict keys) keep it."""
         enc = self.eomt
+        loaded = set(loaded)
+        subs = []
         if enc.xview is not None:
             first = enc.num_hidden_layers - self.config.num_blocks
-            for i, sub in enumerate(enc.xview):
-                sub.init_from(enc.layers[first + i])
+            subs += [(f"eomt.xview.{i}.", sub, first + i) for i, sub in enumerate(enc.xview)]
+        if enc.xview_trunk is not None:
+            subs += [(f"eomt.xview_trunk.{i}.", sub, int(i)) for i, sub in enc.xview_trunk.items()]
+        for prefix, sub, block in subs:
+            if not any(k.startswith(prefix) for k in loaded):
+                sub.init_from(enc.layers[block])
 
     def forward(
         self,

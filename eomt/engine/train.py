@@ -388,7 +388,7 @@ def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: flo
 #: branch: its deformable attention goes with the query blocks it lives in, its readouts of the mask with the heads; its
 #: CNN stays frozen, like the FPN.
 _MULTIVIEW_GROUPS = {
-    "xview": ("eomt.xview.",),
+    "xview": ("eomt.xview.", "eomt.xview_trunk."),
     "matcher": ("matcher.",),
     "query_blocks": ("eomt.cross_blocks.", "eomt.query.", "eomt.detail_branch.deform.", "eomt.detail_branch.v4.",
                      "eomt.detail_branch.v_fine."),
@@ -1153,8 +1153,8 @@ def train(
             LOG.info(f"[init] fresh (not in the checkpoint): {module_counts(missing)}")
         if unexpected:
             LOG.info(f"[init] in the checkpoint, not in the model: {module_counts(unexpected)}")
-        if net.eomt.xview is not None and not any(k.startswith("eomt.xview.") for k in ckpt_sd):
-            net.init_xview()  # each cross-view sublayer starts as a copy of its query block's attention
+        if net.eomt.xview is not None:
+            net.init_xview(filtered)  # each new cross-view sublayer starts as a copy of its block's attention
     elif resume_ckpt is None and pretrained:
         load_dinov2_backbone(net)
         net.to(dev)
