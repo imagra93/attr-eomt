@@ -39,7 +39,7 @@ Ordenadas por lo que prometen frente a lo que cuesta probarlas.
 
 | | Idea | Qué esperar | Trabajo |
 |---|---|---|---|
-| 1 | [DET-1](#det-1-primeros-planos-al-entrenar-y-tiles-al-predecir): primeros planos y tiles | Publicado: +5 a +7 AP con tiles, +13 a +14 si además se entrena con recortes | Solo configuración |
+| 1 | [DET-1](#det-1-primeros-planos-al-entrenar-y-tiles-al-predecir): primeros planos y tiles | Publicado: de +5 a +7 AP con tiles, de +12,7 a +14,5 si además se entrena con recortes | Solo configuración |
 | 2 | [VEL-1](#vel-1-máscaras-intermedias-a-la-mitad-de-resolución): máscaras intermedias a 92 px | Estimado: -20 % de tiempo y -30 % de memoria por foto | Una constante |
 | 3 | [DET-2](#det-2-896-px): entrenar a 896 px | Publicado: 45,2 a 48,8 AP al pasar de 640 a 1280 px | Un parámetro, con VEL-1 |
 | 4 | [ENL-1](#enl-1-enlazar-con-probabilidades-en-vez-de-con-un-filtro-exacto): enlazar con probabilidades | Simulado: F1 de 0,81 a 0,93 con objetos parecidos. No hay que entrenar | Código incluido |
@@ -150,7 +150,7 @@ Un objeto de 15 px a 644 px ocupa poco más de un patch de 14 px. Casi todo lo d
 - **Qué.** En la configuración, `aug: {zoom_prob: 0.3, zoom_scale: [2.0, 3.5], zoom_small_px: 32}`. Al predecir,
   `tiles=True`. Los dos ya existen y vienen apagados.
 - **Por qué.** El modelo ve los objetos pequeños 2-3 veces mayores al entrenar y también al predecir. Publicado (SAHI):
-  de +5 a +7 AP solo con tiles, y de +13 a +14 si además se entrena con recortes.
+  de +5 a +7 AP solo con tiles, y de +12,7 a +14,5 si además se entrena con recortes.
 - **Coste.** Nada al entrenar. La inferencia se multiplica por el número de tiles más uno.
 - **Cómo probarlo.**
   ```bash
@@ -596,7 +596,8 @@ tipos de vista, InfoNCE, negativos difíciles, `linked_w` y `consistency_*`.
 
 **Descartado ahora:**
 
-- **DINOv3 para objetos pequeños.** DEIMv2 no vio mejora en ellos (30,4 frente a 31,4 AP), y su licencia es propia.
+- **DINOv3 para objetos pequeños.** En DEIMv2-S casi no los mejora (31,4 AP frente a 30,4 de DEIM-S, sin DINOv3), mientras
+  que los grandes suben 4,6. Además, su licencia es propia, no Apache-2.0.
 - **Formato `channels_last`.** Sin ganancia en la parte convolucional, que es pequeña.
 
 ## 12. Fuentes
