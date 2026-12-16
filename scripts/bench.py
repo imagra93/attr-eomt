@@ -63,15 +63,6 @@ def make_batch(torch, n: int, instances: int, classes: int, size: int, device):
     return x, masks, [torch.randint(0, classes, (instances,), generator=g).to(device) for _ in range(n)]
 
 
-def compile_blocks(net) -> None:
-    """The blocks a training step repeats, each through ``torch.compile`` in place (the state dict keeps its keys)."""
-    e = net.eomt
-    parts = [*e.layers, e.upscale_block, e.mask_head, *getattr(e, "cross_blocks", [])]
-    parts += [m for m in (getattr(e, "fpn", None), getattr(e, "detail_branch", None)) if m is not None]
-    for m in parts:
-        m.compile()
-
-
 class Meter:
     """Median time of a repeated call and the peak memory of the GPU over it."""
 
@@ -125,7 +116,7 @@ def main() -> None:
         net = build_model(a.size, nc=a.classes, imgsz=a.imgsz, fpn_scales=(2.0, 1.0, 0.5), detail_branch=detail, **kw)
         net.to(dev)
         if a.compile:
-            compile_blocks(net)
+            net.compile_blocks()  # EoMTModel.compile_blocks: this version's, not main's
         return net
 
     def training(net, opt, batch, set_ids=None, accum: int = 1):

@@ -275,6 +275,8 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     if ck.get("schema_version") != SCHEMA_VERSION and ck["task"] != "detect":
         # the IoU-aware class targets and the quality head became defaults in schema 2.0: off where not recorded
         ck["loss_weights"] = {"iou_aware_cls": False, "quality_weight": 0.0, **(ck.get("loss_weights") or {})}
+    if ck["task"] != "detect" and isinstance(ck.get("loss_weights"), dict):
+        ck["loss_weights"].setdefault("mal_gamma", 0.0)  # the MAL class loss became a default after 3.2.0: off before
     state.pop("eomt.attn_mask_probs", None)
     if ck.get("xview") and any(k.startswith("eomt.xview.") and k.endswith(".null_logit") for k in state) or \
             ck.get("match_dim") or any(k.startswith(("match_head.", "match_skip.")) for k in state):

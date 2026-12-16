@@ -255,6 +255,9 @@ class EoMTLoss(nn.Module):
         # IoU-aware class targets: a matched query's class target is (1 + IoU) / 2 of its mask instead of 1, so the score
         # ranks masks by quality; above 0.5, so a matched query stays classified as its GT class (the attribute gate).
         self.iou_aware_cls = bool(getattr(config, "iou_aware_cls", False))
+        # MAL (DEIM) on the softmax: with gamma > 0 the matched target is IoU**gamma and each unmatched query's
+        # "no object" term is weighted by its objectness**gamma (:meth:`loss_labels`)
+        self.mal_gamma = float(getattr(config, "mal_gamma", 0.0)) if self.iou_aware_cls else 0.0
 
     def loss_labels(self, class_queries_logits, class_labels, indices, quality: Tensor | None = None,
                     negatives: Tensor | None = None) -> dict[str, Tensor]:
@@ -262,7 +265,12 @@ class EoMTLoss(nn.Module):
         ``(1 + IoU) / 2`` for the GT class and the rest for "no object"; every query keeps its weight (1 matched,
         ``no_object_weight`` unmatched), so hard targets give exactly the weighted CE. ``negatives`` ``(B, Q)`` scales
         the "no object" term of each unmatched query (:meth:`negative_weights`); the normalisation stays that of the
-        full loss, so a left-out query only removes its term."""
+        full loss, so a left-out query only removes its term.
+
+        With ``mal_gamma`` > 0 (MAL, DEIM's matchability-aware loss, on the softmax with "no object"): the matched
+        target is ``IoU ** gamma`` (the rest "no object"), and an unmatched query's term is also weighted by its
+        objectness ``(1 - p(no object)) ** gamma``: an easy negative adds almost nothing, a confident false detection
+        weighs as before."""
         pred_logits = class_queries_logits
         batch_size, num_queries, _ = pred_logits.shape
         idx = self._get_predictions_permutation_indices(indices)
@@ -275,17 +283,24 @@ class EoMTLoss(nn.Module):
             criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
             return {"loss_cross_entropy": criterion(pred_logits.transpose(1, 2), target_classes)}
         target = F.one_hot(target_classes, self.num_labels + 1).float()
+        log_p = F.log_softmax(pred_logits.float(), -1)
         if quality is not None:
-            q = 0.5 + 0.5 * quality.to(device=pred_logits.device, dtype=torch.float32)
+            iou = quality.to(device=pred_logits.device, dtype=torch.float32)
+            q = iou.clamp(min=0) ** self.mal_gamma if self.mal_gamma > 0 else 0.5 + 0.5 * iou
             target[idx] = target[idx] * q[:, None]
             target[idx[0], idx[1], -1] = 1 - q
         weight = self.empty_weight[target_classes]
         kept = weight
-        if negatives is not None:
+        unmatched = None
+        if negatives is not None or self.mal_gamma > 0:
             unmatched = torch.ones_like(weight, dtype=torch.bool)
             unmatched[idx] = False
+        if negatives is not None:
             kept = torch.where(unmatched, weight * negatives.to(weight), weight)
-        loss = -(target * F.log_softmax(pred_logits.float(), -1)).sum(-1)
+        if self.mal_gamma > 0:  # MAL: the negatives weighted by their objectness (with its gradient, as in MAL)
+            objectness = (1 - log_p[..., -1].exp()).clamp(min=0) ** self.mal_gamma
+            kept = torch.where(unmatched, kept * objectness, kept)
+        loss = -(target * log_p).sum(-1)
         return {"loss_cross_entropy": (kept * loss).sum() / weight.sum()}
 
     @torch.no_grad()

@@ -159,7 +159,7 @@ def test_photos_read_the_others_through_windows_of_the_same_tokens(monkeypatch, 
     groups = [torch.arange(views)]
     res, kept = [], []
     for exporting in (False, True):
-        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: exporting)
+        monkeypatch.setattr(torch.compiler, "is_exporting", lambda: exporting)
         block.zero_grad()
         stores: dict = {}
 

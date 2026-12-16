@@ -697,7 +697,7 @@ class CrossViewAttention(nn.Module):
                 pgrid = pooled.shape[-2:]
                 rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [V, Q + P, D]
             qh = a.q_proj(rows).view(v_n, rows.shape[1], h, dh).transpose(1, 2)  # [V, h, R, dh]
-            if cache is None and torch.compiler.is_compiling():  # exported (TensorRT): one call, as its engines have it
+            if cache is None and torch.compiler.is_exporting():  # exported (TensorRT): one call, as its engines have it
                 ar = torch.arange(v_n - 1, device=x.device)  # photo i's partners: every other photo, in order
                 others = ar[None] + (ar[None] >= torch.arange(v_n, device=x.device)[:, None]).long()
                 kk, vv = (t[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2) for t in (k, v))
@@ -721,8 +721,9 @@ class CrossViewAttention(nn.Module):
 #: Cross-view settings (``EoMTModel(xview=...)``, saved in the checkpoint): whether the pooled patch tokens take part
 #: (``patches``, pooled ``pool`` x ``pool``) and the most photos predicted together. ``mode`` is always "blocks".
 #: Optional ``trunk``: indices of ViT blocks below the queries after which a patch-only cross-view sublayer runs too
-#: (e.g. ``[16, 17, 18, 19]``), so the queries are born on features that already saw the other photos; absent or empty
-#: (every checkpoint before it), none.
+#: (e.g. ``[16, 17, 18, 19]``, or ``4``: the 4 blocks right below the queries), so the queries are born on features that
+#: already saw the other photos; absent or empty (every checkpoint before it), none. A new post-training adds it
+#: (``MultiviewConfig.trunk``); it is not a default here, so that a checkpoint without it loads as it was trained.
 DEFAULT_XVIEW: dict = {"mode": "blocks", "patches": True, "pool": 2, "max_views": 4}
 
 
@@ -810,7 +811,12 @@ class EoMTEncoder(nn.Module):
             self.xview = nn.ModuleList([CrossViewAttention(config, **kw) for _ in range(config.num_blocks)])
         # ... and, optionally, a patch-only one after some ViT blocks below the queries (``xview["trunk"]``)
         first_query_block = config.num_hidden_layers - config.num_blocks
-        trunk = sorted({int(i) for i in (xv or {}).get("trunk") or ()})
+        trunk = (xv or {}).get("trunk") or ()
+        if isinstance(trunk, int):  # n: the n blocks right below the queries, kept as their indices
+            trunk = list(range(max(0, first_query_block - trunk), first_query_block))
+        trunk = sorted({int(i) for i in trunk})
+        if xv:
+            xv["trunk"] = trunk  # the model's xview_cfg (and so the checkpoint) records the blocks
         if trunk and not 0 <= trunk[0] <= trunk[-1] < first_query_block:
             raise ValueError(f"xview trunk {trunk}: blocks 0-{first_query_block - 1} (below the queries)")
         if trunk and not (xv or {}).get("patches", True):
@@ -1223,6 +1229,7 @@ class EoMTModel(nn.Module):
         else:
             config.iou_aware_cls = bool(self.loss_weights["iou_aware_cls"])
             config.quality_weight = float(self.loss_weights["quality_weight"])
+            config.mal_gamma = float(self.loss_weights["mal_gamma"])
         self.fpn_scales = tuple(float(s) for s in fpn_scales) if fpn_scales else None
         if self.fpn_scales:
             config.fpn_scales = self.fpn_scales
@@ -1257,6 +1264,16 @@ class EoMTModel(nn.Module):
         self.matcher = SetMatcher(config.hidden_size, **self.matcher_cfg) if self.matcher_cfg else None
         self.match_thres: float | None = None
         self.link_group_by: tuple[str, ...] | None = None
+
+    def compile_blocks(self) -> None:
+        """The blocks a step repeats, each through ``torch.compile`` in place: the ViT blocks, the mask upscaling and
+        head, the pyramid and its cross-attention, the pixel-detail branch. The state dict keeps its keys, so the
+        checkpoints are the same; the first steps of each input shape take longer (the compilation)."""
+        e = self.eomt
+        parts = [*e.layers, e.upscale_block, e.mask_head, *(getattr(e, "cross_blocks", None) or [])]
+        parts += [m for m in (getattr(e, "fpn", None), getattr(e, "detail_branch", None)) if m is not None]
+        for m in parts:
+            m.compile()
 
     @torch.no_grad()
     def init_xview(self, loaded=()) -> None:

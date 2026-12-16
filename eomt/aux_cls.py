@@ -91,8 +91,8 @@ def gate_indices(
         keep = torch.ones(src.numel(), dtype=torch.bool, device=dev)
         if iou_thr > 0:
             keep &= _localization_iou(out, b, src, tgt, geom_labels, is_detect, dev) >= iou_thr
-        if require_class:
-            pred_cls = cls[b, src].argmax(-1)
+        if require_class:  # the most likely real class ("no object" is the localisation's, not the class's)
+            pred_cls = cls[b, src, :-1].argmax(-1)
             keep &= pred_cls == class_labels[b][tgt].to(dev)
         gated.append((src[keep], tgt[keep]))
     return gated

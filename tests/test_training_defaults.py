@@ -1,0 +1,159 @@
+"""The training defaults added after 3.2.0, each on and checked: the trunk's cross-view sublayers of a new post-training,
+torch.compile, mosaic and copy-paste in the first half, the MAL class loss, the set matcher's relative positions and
+per-layer loss; and the checkpoints from before them load and train as they did."""
+
+from __future__ import annotations
+
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from eomt import build_model
+from eomt.aux_cls import gate_indices
+from eomt.data.transforms import AugConfig, TrainAugment
+from eomt.engine.train import MultiviewConfig
+from eomt.matcher import DEFAULT_MATCHER, SetMatcher, rotary_2d
+from eomt.serialization import migrate_checkpoint
+
+NC, IMGSZ = 3, 112
+
+
+def _model(**kw):
+    torch.manual_seed(0)
+    return build_model("s", nc=NC, imgsz=IMGSZ, **kw)
+
+
+# --------------------------------------------------------------------------------------- cross-view in the trunk
+
+
+def test_a_new_post_training_puts_cross_view_after_the_blocks_right_below_the_queries():
+    assert MultiviewConfig().trunk == 4
+    m = _model(xview={"trunk": 2})
+    first = m.config.num_hidden_layers - m.config.num_blocks
+    assert m.xview_cfg["trunk"] == [first - 2, first - 1]  # recorded as the blocks, as the checkpoint keeps it
+    assert sorted(int(k) for k in m.eomt.xview_trunk) == [first - 2, first - 1]
+    old = _model(xview={})  # a checkpoint's settings from before the trunk: none, and the same state dict as then
+    assert old.eomt.xview_trunk is None and not any(k.startswith("eomt.xview_trunk.") for k in old.state_dict())
+
+
+# --------------------------------------------------------------------------------------------------- compile
+
+
+def test_compiling_the_blocks_keeps_the_checkpoint_keys():
+    m = _model()
+    keys = list(m.state_dict())
+    m.compile_blocks()  # lazy: nothing compiles until a forward
+    assert list(m.state_dict()) == keys
+
+
+# ------------------------------------------------------------------------------------ mosaic / copy-paste (DET-3)
+
+
+def _sample(n=2, base=0):
+    masks = torch.zeros(n, 96, 96, dtype=torch.uint8)
+    for i in range(n):
+        masks[i, 10 + 30 * i: 30 + 30 * i, 20:60] = 1
+    return (torch.randint(0, 255, (3, 96, 96), dtype=torch.uint8), masks, torch.arange(n) + base,
+            {"typ": torch.zeros(n, dtype=torch.long)})
+
+
+def test_the_multi_image_ops_stop_at_multi_until():
+    tf = TrainAugment(96, AugConfig(mosaic_prob=1.0, multi_until=0.5))
+    img, masks, labels, attrs = _sample()
+    for progress, fires in ((0.0, "mosaic"), (0.4, "mosaic"), (0.5, None), (0.9, None)):
+        tf.progress.fill_(progress)
+        tf(img, masks, labels, attrs, sampler=lambda: dict(zip(("image", "target", "labels", "attrs"), _sample(base=5))))
+        assert tf.last_info["multi"] == fires
+
+
+class _Progress(Dataset):
+    """What a data worker's copy of the augmentation sees of the progress."""
+
+    def __init__(self):
+        self.transform = TrainAugment(32)
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, i):
+        return float(self.transform.progress)
+
+
+def test_a_spawned_persistent_worker_sees_the_progress_the_trainer_sets():
+    ds = _Progress()
+    loader = DataLoader(ds, batch_size=2, num_workers=1, persistent_workers=True, multiprocessing_context="spawn")
+    assert next(iter(loader)).tolist() == [0.0, 0.0]
+    ds.transform.progress.fill_(0.75)  # as the trainer does at an epoch's start, after the worker was made
+    assert next(iter(loader)).tolist() == [0.75, 0.75]
+
+
+# ------------------------------------------------------------------------------------------------- MAL (DET-8)
+
+
+def test_mal_trains_a_matched_query_towards_iou_to_the_gamma_and_lets_easy_negatives_go():
+    crit = _model().eomt.criterion
+    assert crit.mal_gamma == 1.5
+    best = []
+    for iou in (0.4, 0.8):
+        x = torch.zeros(1, 1, NC + 1, requires_grad=True)
+        opt = torch.optim.SGD([x], lr=1.0)
+        for _ in range(400):
+            opt.zero_grad()
+            crit.loss_labels(x, [torch.tensor([0])], [(torch.tensor([0]), torch.tensor([0]))],
+                             quality=torch.tensor([iou]))["loss_cross_entropy"].backward()
+            opt.step()
+        best.append(float(x.softmax(-1)[0, 0, 0]))
+    assert abs(best[0] - 0.4 ** 1.5) < 0.02 and abs(best[1] - 0.8 ** 1.5) < 0.02
+    # an unmatched query: a confident false detection weighs (almost) as without MAL, an easy negative almost nothing
+    plain = _model(loss_weights={"mal_gamma": 0.0}).eomt.criterion
+    matched = [(torch.tensor([0]), torch.tensor([0]))]
+
+    def loss(c, objectness):
+        logits = torch.zeros(1, 2, NC + 1)
+        logits[0, 0, 0] = 8.0  # query 0: matched, sure of its class
+        logits[0, 1, -1] = float(torch.logit(torch.tensor(1 - objectness, dtype=torch.float64)))  # query 1: unmatched
+        return float(c.loss_labels(logits, [torch.tensor([0])], matched, quality=torch.ones(1))["loss_cross_entropy"])
+
+    def negative_term(c, objectness):  # the unmatched query's share: the loss minus that of a sure negative
+        return loss(c, objectness) - loss(c, 1e-6)
+
+    assert negative_term(crit, 0.99) / negative_term(plain, 0.99) > 0.9
+    assert negative_term(crit, 0.01) / negative_term(plain, 0.01) < 0.05
+
+
+def test_checkpoints_from_before_mal_keep_their_class_loss():
+    ck = {"task": "instance", "size": "s", "nc": NC, "imgsz": IMGSZ, "schema_version": "2.0",
+          "loss_weights": {"iou_aware_cls": True, "quality_weight": 2.0}, "model": _model().state_dict()}
+    assert migrate_checkpoint(ck)["loss_weights"]["mal_gamma"] == 0.0
+
+
+def test_the_attribute_gate_reads_the_class_not_the_objectness():
+    logits = torch.tensor([[[0.0, 2.0, 0.0, 3.0]]])  # "no object" first, its class (1) second: the class is right
+    out = {"class_queries_logits": logits, "masks_queries_logits": torch.full((1, 1, 8, 8), 5.0)}
+    pairs = gate_indices(out, [(torch.tensor([0]), torch.tensor([0]))], [torch.ones(1, 8, 8)], [torch.tensor([1])],
+                         iou_thr=0.5, require_class=True)
+    assert pairs[0][0].tolist() == [0]
+
+
+# ---------------------------------------------------------------------------------------------- matcher (ENL-4)
+
+
+def test_rotary_positions_make_the_attention_depend_on_where_two_instances_sit_relative_to_each_other():
+    g = torch.Generator().manual_seed(0)
+    q, k = torch.randn(1, 1, 16, generator=g), torch.randn(1, 1, 16, generator=g)
+    a, b = torch.tensor([[0.2, 0.3]]), torch.tensor([[0.5, 0.1]])
+    shift = torch.tensor([[0.13, -0.07]])
+    score = (rotary_2d(q, a) * rotary_2d(k, b)).sum()
+    moved = (rotary_2d(q, a + shift) * rotary_2d(k, b + shift)).sum()
+    assert torch.allclose(score, moved, atol=1e-3) and not torch.allclose(score, (q * k).sum(), atol=1e-2)
+
+
+def test_the_matcher_is_read_at_every_layer_and_a_matcher_from_before_loads_without_relative_positions():
+    assert DEFAULT_MATCHER["rel_pos"] is True and SetMatcher(32).rel_pos is False
+    torch.manual_seed(0)
+    m = SetMatcher(32, dim=32, layers=3, heads=2, rel_pos=True).eval()
+    feats, boxes = torch.randn(5, 32), torch.rand(5, 2).repeat(1, 2) * torch.tensor([1, 1, 0, 0]) + 0.1
+    photo, group = torch.tensor([0, 0, 1, 1, 1]), torch.zeros(5, dtype=torch.long)
+    layers = m(feats, boxes, photo, group, every_layer=True)
+    last = m(feats, boxes, photo, group)
+    assert len(layers) == 3 and all(torch.equal(x, y) for x, y in zip(layers[-1], last))
+    assert set(SetMatcher(32, dim=32, heads=2, rel_pos=True).state_dict()) == set(SetMatcher(32, dim=32, heads=2).state_dict())

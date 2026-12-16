@@ -200,6 +200,10 @@ DEFAULT_LOSS_WEIGHTS: dict = {
     "iou_aware_cls": True,
     # Mask-quality head: predicts each matched query's mask IoU (BCE); postprocess scores class x predicted IoU. 0 = off.
     "quality_weight": 2.0,
+    # MAL (DEIM's matchability-aware loss) on the softmax: a matched query's class target is IoU**gamma (not
+    # (1 + IoU) / 2), and an unmatched query's "no object" term is weighted by its objectness**gamma, so the confident
+    # false detections dominate the negatives. 0 = off (the IoU-aware target above). Needs iou_aware_cls.
+    "mal_gamma": 1.5,
 }
 
 #: Detection (box-head) criterion weights. The shared ``no_object_weight`` /

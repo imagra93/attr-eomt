@@ -5,8 +5,9 @@ One pipeline, one config
 Everything is driven by :class:`AugConfig` (a flat set of probabilities / ranges) and executed by
 :class:`TrainAugment`. The defaults are a *strong* general-purpose recipe: the original EoMT/Mask2Former
 recipe (horizontal flip + Large-Scale Jitter + random crop + colour jitter) plus small affine/perspective
-warps, gamma, grayscale, blur, sensor noise, JPEG recompression, glare and "safe" random erasing. The
-multi-image augmentations (mosaic / mixup / copy-paste) and the instance-aware crop are **off by default**.
+warps, gamma, grayscale, blur, sensor noise, JPEG recompression, glare and "safe" random erasing, plus mosaic and
+copy-paste in the first half of the training (DEIM: more positives per photo, then the real distribution for the rest).
+Mixup and the instance-aware crop are **off by default**.
 
 Pipeline order (per training sample)::
 
@@ -102,13 +103,16 @@ class AugConfig:
     * ``erasing_*`` — random rectangles filled with a flat colour; with ``erasing_avoid_instances`` they never touch
       an instance (so thin objects are never erased while keeping their label).
 
-    **Multi-image (instance family only; off by default)**
+    **Multi-image (instance family only; mosaic and copy-paste on by default, in the first half of the training)**
 
     * ``mosaic_prob`` — 2×2 mosaic of four samples (each cell is an independently augmented half-size crop).
     * ``mixup_prob`` / ``mixup_alpha`` — blend two samples, ``λ ~ Beta(α, α)``; instances of both are kept.
     * ``copy_paste_prob`` / ``copy_paste_max`` / ``copy_paste_context_px`` — paste up to ``copy_paste_max`` instances
       (pixels inside their mask, feathered by ``copy_paste_context_px``) from another sample; the pasted instances
       occlude the existing masks.
+    * ``multi_until`` — the share of the training (by epochs) after which none of the three fires: more instances per
+      photo while the model learns, then the photos as they are, which the EMA and the last epochs settle on (DEIM);
+      ``1.0``: all along. The trainer moves it on at each epoch (:attr:`TrainAugment.progress`).
 
     **Crop**
 
@@ -166,12 +170,13 @@ class AugConfig:
     erasing_scale: tuple[float, float] = (0.02, 0.12)
     erasing_avoid_instances: bool = True
     # multi-image
-    mosaic_prob: float = 0.0
+    mosaic_prob: float = 0.5
     mixup_prob: float = 0.0
     mixup_alpha: float = 8.0
-    copy_paste_prob: float = 0.0
+    copy_paste_prob: float = 0.3
     copy_paste_max: int = 3
     copy_paste_context_px: float = 2.0
+    multi_until: float = 0.5
     # crop
     instance_crop_prob: float = 0.0
     instance_crop_empty_prob: float = 0.0
@@ -215,6 +220,8 @@ class AugConfig:
             raise ValueError("rotate_deg / shear_deg must be >= 0 and perspective_scale in [0, 1)")
         if self.copy_paste_max < 1 or self.mixup_alpha <= 0 or self.copy_paste_context_px < 0:
             raise ValueError("copy_paste_max >= 1, mixup_alpha > 0, copy_paste_context_px >= 0 required")
+        if not 0.0 < self.multi_until <= 1.0:
+            raise ValueError(f"AugConfig.multi_until must be in (0, 1], got {self.multi_until}")
 
     # -- construction ---------------------------------------------------------------------------------------------
 
@@ -227,6 +234,7 @@ class AugConfig:
             return cls(
                 rotate_prob=0.0, shear_prob=0.0, perspective_prob=0.0, gamma_prob=0.0, grayscale_prob=0.0,
                 blur_prob=0.0, noise_prob=0.0, jpeg_prob=0.0, glare_prob=0.0, erasing_prob=0.0, mask_resize="nearest",
+                mosaic_prob=0.0, copy_paste_prob=0.0,
             )
         raise ValueError(f"unknown augmentation preset {name!r}; choose 'default' or 'legacy'")
 
@@ -590,6 +598,9 @@ class TrainAugment:
         self._mean = torch.tensor(_MEAN, dtype=torch.float32).view(3, 1, 1)
         self._std = torch.tensor(_STD, dtype=torch.float32).view(3, 1, 1)
         self.last_info: dict[str, Any] = {}
+        #: How far the training is, in [0, 1] (the trainer sets it at each epoch): the multi-image augmentations stop at
+        #: ``cfg.multi_until``. In shared memory, so the data workers (each with its own copy of the dataset) see it.
+        self.progress = torch.zeros(1).share_memory_()
 
     def __repr__(self) -> str:
         return f"TrainAugment(imgsz={self.imgsz}, active={self.cfg.active()}, mask_resize={self.cfg.mask_resize!r})"
@@ -610,7 +621,7 @@ class TrainAugment:
         w = None if weights is None else np.asarray(weights, dtype=np.float64)
 
         multi = None
-        if full and not is_boxes and sampler is not None:
+        if full and not is_boxes and sampler is not None and float(self.progress) < c.multi_until:
             for name, p in (("mosaic", c.mosaic_prob), ("copy_paste", c.copy_paste_prob), ("mixup", c.mixup_prob)):
                 if _coin(p):
                     multi = name

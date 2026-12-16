@@ -100,7 +100,11 @@ class ModelConfig:
     starts fresh: a new upscale step, the branch at zero output. Checkpoints from before the branch load without it.
     The loss weights are those of the reference recipe; ``iou_aware_cls`` trains a matched query's class probability
     towards ``(1 + mask IoU) / 2`` so the score ranks masks by quality, and ``quality_weight > 0`` adds a head that
-    predicts each mask's IoU (Mask Scoring R-CNN). ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
+    predicts each mask's IoU (Mask Scoring R-CNN). ``mal_gamma`` > 0 (with ``iou_aware_cls``) makes the class loss
+    DEIM's MAL on the softmax: target ``IoU ** mal_gamma`` for a matched query, and the "no object" term of an unmatched
+    one weighted by its objectness ``** mal_gamma``; 0 keeps ``(1 + IoU) / 2``. Inference is the same either way, but the
+    scores come out lower: a threshold tuned on a model without it does not carry over. ``l1_weight`` /
+    ``giou_weight`` are the detect family's box terms.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
     """
@@ -113,6 +117,7 @@ class ModelConfig:
     dice_weight: float = 5.0
     iou_aware_cls: bool = True
     quality_weight: float = 2.0
+    mal_gamma: float = 1.5
     l1_weight: float = 5.0
     giou_weight: float = 2.0
     aux_head_layers: int = 2
@@ -139,7 +144,7 @@ class ModelConfig:
     def loss_weights(self, family: str) -> dict:
         keys = ("no_object_weight", "class_weight") + (
             ("l1_weight", "giou_weight") if family == "detect"
-            else ("mask_weight", "dice_weight", "iou_aware_cls", "quality_weight"))
+            else ("mask_weight", "dice_weight", "iou_aware_cls", "quality_weight", "mal_gamma"))
         return normalize_loss_weights({k: getattr(self, k) for k in keys}, family=family)
 
     def aux_head_arch(self) -> dict:
@@ -259,7 +264,11 @@ class MultiviewConfig:
     ``aux_heads.area`` wins over the groups, and 0 freezes it). ``sets``: how the sets are drawn
     (:class:`~eomt.data.subjects.SubjectSetConfig`; its ``max_views`` is the most photos predicted together).
     ``val_sets``: a file of fixed validation sets (every run writes its own as ``val_sets.json``), to score runs on the
-    same sets.
+    same sets. ``trunk``: cross-view sublayers in the trunk too (patches only), after the ``trunk`` ViT blocks right below
+    the queries (an int; blocks 16-19 of L by default) or after the blocks listed; 0 or ``[]``: none. It applies to a
+    post-training from a checkpoint without cross-view attention: one with it keeps its own. ``match_deep``: the set
+    matcher's loss on every one of its layers, not only the last (LightGlue); a new matcher also has relative positions
+    (:data:`~eomt.matcher.DEFAULT_MATCHER`).
     """
 
     xview: bool = True
@@ -271,6 +280,8 @@ class MultiviewConfig:
     trainable: str | dict = "new"
     sets: SubjectSetConfig | dict = field(default_factory=SubjectSetConfig)
     val_sets: str | None = None
+    trunk: int | list[int] = 4
+    match_deep: bool = True
 
     def __post_init__(self) -> None:
         if not (self.xview or self.matching):
@@ -910,6 +921,7 @@ def train(
     attributes: dict | None = None,
     inference: dict | None = None,
     train_transform=None,
+    compile: bool = True,
 ) -> dict:
     """Train an EoMT model on a COCO-format dataset (the module docstring lists the settings sections).
 
@@ -924,7 +936,9 @@ def train(
     several follow the same optimizer steps. ``workers`` are data-loader workers per GPU. ``amp`` trains in bf16 where
     the GPU has it (else fp16 with a gradient scaler). ``keep_empty`` keeps the images without annotations as negatives
     (instance family). ``train_transform`` replaces the built-in augmentation with your own ``(image, masks) -> (image,
-    masks)`` callable. ``logger``: ``"tensorboard"`` or ``"wandb"`` (needs the ``logging`` extra).
+    masks)`` callable. ``logger``: ``"tensorboard"`` or ``"wandb"`` (needs the ``logging`` extra). ``compile``: on a GPU,
+    the blocks a step repeats go through ``torch.compile`` (:meth:`~eomt.model.EoMTModel.compile_blocks`; 8-11 % faster
+    and 1-2 GiB less on an RTX 5090, the first steps of each input shape slower); the checkpoints are the same.
 
     The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``
     and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written before each validation, so a crash
@@ -1080,9 +1094,11 @@ def train(
     xview_cfg = matcher_cfg = None
     if mv is not None:
         if mv.xview:
-            xview_cfg = {**DEFAULT_XVIEW, **(src.get("xview") or {}), "max_views": mv.sets.max_views}
+            # a checkpoint's cross-view settings as they are; a new post-training's, with the trunk's sublayers
+            xview_cfg = {**DEFAULT_XVIEW, **(src.get("xview") or {"trunk": mv.trunk}), "max_views": mv.sets.max_views}
         if mv.matching:  # a checkpoint's matcher as it is, else the default one
-            matcher_cfg = {**DEFAULT_MATCHER, **(src.get("matcher") or {})}
+            src_m = src.get("matcher")  # one trained without relative positions keeps going without them
+            matcher_cfg = {**DEFAULT_MATCHER, **({"rel_pos": False, **src_m} if src_m else {})}
 
     if ocfg.freeze_blocks is None:
         ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt)
@@ -1094,7 +1110,7 @@ def train(
         "epochs": epochs, "stop_after_epochs": stop_after_epochs, "save_epochs": sorted(keep_epochs) or None,
         "gpus": world, "batch": batch, "accum": accum_steps,
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
-        "keep_empty": keep_empty,
+        "keep_empty": keep_empty, "compile": bool(compile),
         "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
                   "num_upscale_blocks": num_upscale_blocks, "detail_branch": detail_branch,
                   "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
@@ -1217,7 +1233,8 @@ def train(
         if matching:
             negatives = _extra_negatives(m, out, out["indices"], extras, link_conf)
             mstats: dict = {}
-            m_loss = set_match_loss(m, out, gated, inst_ids, set_ids, negatives=negatives, stats=mstats)
+            m_loss = set_match_loss(m, out, gated, inst_ids, set_ids, negatives=negatives, stats=mstats,
+                                    every_layer=mv.match_deep)
             loss = loss + mv.match_w * m_loss
             stats["match"] = (m_loss.detach(), mstats)
         if attn_w > 0:
@@ -1255,6 +1272,9 @@ def train(
         ema["module"] = migrate_checkpoint({**resume_ckpt, "model": ema["module"]})["model"]
         ema_model.load_state_dict(ema)
         LOG.info(f"[resume] restored EMA ({ema_model.updates} updates)")
+    if compile and dev.type == "cuda":  # after the EMA's copy: the averaged model stays plain
+        net.compile_blocks()
+        LOG.info("[compile] the repeated blocks go through torch.compile: the first steps of each input shape are slower")
 
     if len(train_loader) == 0:
         raise ValueError(f"the train data gives no batch: {len(train_ds)} items for batch {batch} x {world} process(es)")
@@ -1331,6 +1351,13 @@ def train(
         step_model.train()
         if sampler is not None:
             sampler.set_epoch(epoch)
+        tf = getattr(train_ds, "transform", None)
+        if hasattr(tf, "progress"):  # the multi-image augmentations stop at aug.multi_until of the epochs
+            tf.progress.fill_(epoch / epochs)
+            c = tf.cfg
+            if main and (c.mosaic_prob or c.copy_paste_prob or c.mixup_prob) and \
+                    (epoch - 1) / epochs < c.multi_until <= epoch / epochs:
+                LOG.info(f"[aug] mosaic / copy-paste / mixup off from epoch {epoch} on (aug.multi_until {c.multi_until:g})")
         zero = lambda: torch.zeros((), device=dev)  # noqa: E731
         running, running_match, running_attn = zero(), zero(), zero()
         match_sums = {k: [zero(), zero()] for k in ("pos_p", "paired")}  # sum, count of the finite

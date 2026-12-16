@@ -160,7 +160,7 @@ def test_zoom_closes_in_on_an_instance_with_the_attribute_and_its_area_follows_t
     assert lines_of_image0
     jf.write_text(json.dumps(coco))
     aug = {"zoom_prob": 1.0, "zoom_scale": (4.0, 4.0), "zoom_attr": "surface", "flip_prob": 0.0, "rotate_prob": 0.0,
-           "shear_prob": 0.0, "perspective_prob": 0.0, "min_mask_mass": 0.0}
+           "shear_prob": 0.0, "perspective_prob": 0.0, "min_mask_mass": 0.0, "mosaic_prob": 0.0, "copy_paste_prob": 0.0}
     ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug=aug)
     kind = next(s for s in ds.aux_specs if s.name == "kind")
     torch.manual_seed(0)
@@ -194,7 +194,8 @@ def test_log_regressed_area_follows_the_crop_in_real_units_before_the_log(tmp_pa
     for i, a in enumerate(coco["annotations"]):
         a["attributes"]["surface"] = 400.0 * (1 + i % 3)  # spread, so the standardization is not trivial
     jf.write_text(json.dumps(coco))
-    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug={"min_scale": 0.5, "max_scale": 2.0, "flip_prob": 0.0, "min_mask_mass": 0.0})
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug={"min_scale": 0.5, "max_scale": 2.0, "flip_prob": 0.0, "min_mask_mass": 0.0,
+                                                          "mosaic_prob": 0.0, "copy_paste_prob": 0.0})
     spec = next(s for s in ds.aux_specs if s.name == "surface")
     torch.manual_seed(0)
     cut = False

@@ -8,6 +8,10 @@ of two photos, with a "no partner in that photo" bin, go through a softmax over 
 directions (dual softmax): ``P(i <-> j) = softmax_j(S_i.) * softmax_i(S_.j)`` in ``[0, 1]``, the similarity the
 linker (Hungarian per photo pair, union-find; :mod:`eomt.reid`) and its calibrated threshold work with.
 
+With ``rel_pos`` (LightGlue), the attention within a photo is rotary in the instances' box centres: what an instance
+takes from another of its photo depends on where that one sits relative to it, not on where both sit on the canvas.
+No parameters: a matcher without it loads as it was.
+
 Training (:func:`matcher_loss`) reads the ``instance_id`` links: two instances of two photos with the same id are a
 pair, an instance with a known id and no partner in a photo goes to that photo's bin, and so do the confident queries
 no target matched (the false detections and duplicates that make false links at inference).
@@ -21,8 +25,22 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-#: The matcher of a multi-view post-training (``EoMTModel(matcher=...)``, saved in the checkpoint).
-DEFAULT_MATCHER: dict = {"dim": 256, "layers": 3, "heads": 4}
+#: The matcher of a new multi-view post-training (``EoMTModel(matcher=...)``, saved in the checkpoint). A checkpoint's
+#: matcher without ``rel_pos`` is built without it.
+DEFAULT_MATCHER: dict = {"dim": 256, "layers": 3, "heads": 4, "rel_pos": True}
+
+
+def rotary_2d(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    """``x`` ``(heads, M, dh)`` rotated by the positions ``pos`` ``(M, 2)`` in ``[0, 1]`` (2D RoPE): half of each head's
+    pairs of channels turn with ``x``, half with ``y``, at frequencies from one turn over the canvas to 64, so the dot
+    product of two rotated vectors depends on the difference of their positions."""
+    dh = x.shape[-1]
+    n = dh // 4  # frequencies per axis: each takes a pair of channels
+    freqs = 2 * math.pi * 64.0 ** (torch.arange(n, device=x.device, dtype=torch.float32) / max(n - 1, 1))
+    ang = torch.cat((pos[:, :1].float() * freqs, pos[:, 1:2].float() * freqs), -1)  # (M, dh / 2)
+    cos, sin = ang.cos().to(x.dtype), ang.sin().to(x.dtype)
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), -1).flatten(-2)
 
 
 class _Attention(nn.Module):
@@ -33,9 +51,11 @@ class _Attention(nn.Module):
         self.qkv = nn.Linear(dim, 3 * dim)
         self.out = nn.Linear(dim, dim)
 
-    def forward(self, x: torch.Tensor, allowed: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, allowed: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
         m, d = x.shape
         q, k, v = self.qkv(self.norm(x)).view(m, 3, self.heads, d // self.heads).permute(1, 2, 0, 3)  # [h, M, dh]
+        if pos is not None:  # relative positions (within a photo)
+            q, k = rotary_2d(q, pos), rotary_2d(k, pos)
         y = F.scaled_dot_product_attention(q[None], k[None], v[None], attn_mask=allowed[None, None])
         return x + self.out(y[0].transpose(0, 1).reshape(m, d))
 
@@ -48,18 +68,21 @@ class _Block(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.ffn = nn.Sequential(nn.Linear(dim, 2 * dim), nn.GELU(), nn.Linear(2 * dim, dim))
 
-    def forward(self, x, same, cross):
-        x = self.cross_attn(self.self_attn(x, same), cross)
+    def forward(self, x, same, cross, pos=None):
+        x = self.cross_attn(self.self_attn(x, same, pos), cross)
         return x + self.ffn(self.norm(x))
 
 
 class SetMatcher(nn.Module):
     """Scores every two instances of two photos of a set (see the module docstring). ``hidden``: the query embedding's
-    width; ``dim`` / ``layers`` / ``heads``: the matcher's own."""
+    width; ``dim`` / ``layers`` / ``heads``: the matcher's own; ``rel_pos``: rotary positions in the attention within
+    a photo (off by default, as every matcher before it was trained; :data:`DEFAULT_MATCHER` turns it on)."""
 
-    def __init__(self, hidden: int, dim: int = 256, layers: int = 3, heads: int = 4):
+    def __init__(self, hidden: int, dim: int = 256, layers: int = 3, heads: int = 4, rel_pos: bool = False):
         super().__init__()
-        self.dim = dim
+        if rel_pos and (dim // heads) % 4:
+            raise ValueError(f"matcher rel_pos needs dim / heads divisible by 4, got {dim} / {heads}")
+        self.dim, self.rel_pos = dim, bool(rel_pos)
         self.inp = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, dim))
         self.pos = nn.Sequential(nn.Linear(4, dim), nn.GELU(), nn.Linear(dim, dim))
         self.blocks = nn.ModuleList([_Block(dim, heads) for _ in range(layers)])
@@ -67,20 +90,26 @@ class SetMatcher(nn.Module):
         self.proj = nn.Linear(dim, dim)
         self.bin = nn.Parameter(torch.tensor(1.0))  # the score of "no partner in that photo"
 
-    def forward(self, feats: torch.Tensor, boxes: torch.Tensor, photo: torch.Tensor, group: torch.Tensor) -> torch.Tensor:
+    def forward(self, feats: torch.Tensor, boxes: torch.Tensor, photo: torch.Tensor, group: torch.Tensor,
+                every_layer: bool = False):
         """``feats`` ``(M, hidden)``, ``boxes`` ``(M, 4)`` (``x0, y0, x1, y1`` in ``[0, 1]``), ``photo`` / ``group``
         ``(M,)`` ids. Returns the log-probabilities ``(M, M)`` of every two instances of two photos of one group being
-        the same (``-inf`` for any other pair) and ``(M, P)`` of each instance having no partner in photo ``p``."""
+        the same (``-inf`` for any other pair) and ``(M, P)`` of each instance having no partner in photo ``p``. With
+        ``every_layer``, a list of those pairs, one per layer (the same head reads each; the last is the output), for
+        the loss on every layer (LightGlue)."""
         photo, group = photo.to(feats.device), group.to(feats.device)
         same_group = group[:, None] == group[None]
         same = (photo[:, None] == photo[None]) & same_group
         cross = (same_group & ~same) | torch.eye(len(photo), dtype=torch.bool, device=feats.device)  # never empty
         x = self.inp(feats.float()) + self.pos(boxes.float())
-        for blk in self.blocks:
-            x = blk(x, same, cross)
-        d = self.proj(self.norm(x))
-        scores = (d @ d.T) / math.sqrt(self.dim)
-        return dual_log_softmax(scores, photo, same_group & ~same, self.bin)
+        centres = (boxes[:, :2] + boxes[:, 2:]).float() / 2 if self.rel_pos else None
+        outs = []
+        for i, blk in enumerate(self.blocks):
+            x = blk(x, same, cross, centres)
+            if every_layer or i == len(self.blocks) - 1:
+                d = self.proj(self.norm(x))
+                outs.append(dual_log_softmax((d @ d.T) / math.sqrt(self.dim), photo, same_group & ~same, self.bin))
+        return outs if every_layer else outs[-1]
 
 
 def dual_log_softmax(scores: torch.Tensor, photo: torch.Tensor, valid: torch.Tensor, bin_score: torch.Tensor):
@@ -186,12 +215,13 @@ def link_probabilities(matcher: SetMatcher, feats: list[torch.Tensor], boxes: li
 
 
 def set_match_loss(model, out: dict, indices, inst_ids: list[torch.Tensor], set_ids: torch.Tensor,
-                   negatives: torch.Tensor | None = None, stats: dict | None = None) -> torch.Tensor:
+                   negatives: torch.Tensor | None = None, stats: dict | None = None, every_layer: bool = False) -> torch.Tensor:
     """The matcher's loss on a training batch: its instances are the queries matched to a target (``indices``; the
     target's ``inst_ids`` entry is its id, negative when its links are unknown) and the confident unmatched queries
     (``negatives`` ``(B, Q)``: no instance, so no partner anywhere), each with its query embedding and the box of its
     final mask; the photos of a set (``set_ids``) are matched together. Computed in fp32 (its probabilities are what
-    the links' threshold is calibrated on). See :func:`matcher_loss`."""
+    the links' threshold is calibrated on). See :func:`matcher_loss`. ``every_layer``: the mean of the loss on every
+    layer of the matcher (LightGlue's deep supervision); ``stats`` are the last layer's."""
     q_embed, masks = out["query_embed"], out["masks_queries_logits"]
     dev = q_embed.device
     sel, ids, known, photo, group = [], [], [], [], []
@@ -211,6 +241,10 @@ def set_match_loss(model, out: dict, indices, inst_ids: list[torch.Tensor], set_
     feats = q_embed[sel[:, 0], sel[:, 1]]
     boxes = mask_boxes(masks[sel[:, 0], sel[:, 1]].detach())
     photo = torch.cat(photo)
+    ids, group, known = torch.cat(ids), torch.cat(group), torch.cat(known)
     with torch.autocast(dev.type, enabled=False):
-        log_p, log_bin = model.matcher(feats.float(), boxes, photo, torch.cat(group))
-        return matcher_loss(log_p, log_bin, torch.cat(ids), photo, torch.cat(group), torch.cat(known), stats=stats)
+        layers = model.matcher(feats.float(), boxes, photo, group, every_layer=True) if every_layer else \
+            [model.matcher(feats.float(), boxes, photo, group)]
+        losses = [matcher_loss(log_p, log_bin, ids, photo, group, known, stats=stats if i == len(layers) - 1 else None)
+                  for i, (log_p, log_bin) in enumerate(layers)]
+        return sum(losses) / len(losses)

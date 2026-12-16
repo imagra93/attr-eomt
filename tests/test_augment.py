@@ -19,8 +19,12 @@ PHOTO_OFF = dict(color_jitter_prob=0, gamma_prob=0, grayscale_prob=0, blur_prob=
 GEOM_OFF = dict(flip_prob=0, vflip_prob=0, rot90_prob=0, rotate_prob=0, shear_prob=0, perspective_prob=0)
 
 
+#: the multi-image ops a test of one photo leaves out (mosaic and copy-paste are on by default)
+MULTI_OFF = {"mosaic_prob": 0.0, "copy_paste_prob": 0.0}
+
+
 def _cfg(**kw) -> AugConfig:
-    return AugConfig(**{**PHOTO_OFF, **GEOM_OFF, **kw})
+    return AugConfig(**{**PHOTO_OFF, **GEOM_OFF, **MULTI_OFF, **kw})
 
 
 def _unnormalise(x: torch.Tensor) -> torch.Tensor:
@@ -61,7 +65,10 @@ def test_augconfig_defaults():
     assert (c.flip_prob, c.min_scale, c.max_scale) == (0.5, 0.1, 2.0)  # the original recipe is kept
     # structured / orientation-changing ops are opt-in
     assert c.vflip_prob == c.rot90_prob == 0.0
-    assert c.mosaic_prob == c.mixup_prob == c.copy_paste_prob == 0.0
+    # mosaic and copy-paste in the first half of the training (DEIM), mixup off; none in the legacy recipe
+    assert (c.mosaic_prob, c.copy_paste_prob, c.mixup_prob, c.multi_until) == (0.5, 0.3, 0.0, 0.5)
+    legacy = AugConfig.preset("legacy")
+    assert legacy.mosaic_prob == legacy.copy_paste_prob == legacy.mixup_prob == 0.0
     assert c.instance_crop_prob == 0.0 and c.instance_crop_empty_prob == 0.0  # instance-aware crop: off
     assert c.mask_resize == "area"
 
@@ -526,7 +533,7 @@ def test_keep_empty_keeps_negatives_as_zero_target_samples(tmp_path):
     img_dir, jf = _mini_coco(tmp_path, n_images=4, n_negatives=3)
     assert len(CocoInstanceSeg(img_dir, jf, imgsz=112)) == 4  # default: images without annotations are dropped
     aug = {"rotate_prob": 1.0, "shear_prob": 1.0, "perspective_prob": 1.0, "erasing_prob": 1.0,
-           "instance_crop_prob": 1.0, "instance_crop_empty_prob": 0.5, "instance_crop_rarity_attr": "kind"}
+           "instance_crop_prob": 1.0, "instance_crop_empty_prob": 0.5, "instance_crop_rarity_attr": "kind", **MULTI_OFF}
     custom = lambda image, masks: build_val_transform(112)(image, masks)  # noqa: E731
     for ds in (CocoInstanceSeg(img_dir, jf, imgsz=112, aug=aug, keep_empty=True),
                CocoInstanceSeg(img_dir, jf, imgsz=112, transform=custom, keep_empty=True)):
@@ -547,7 +554,7 @@ def test_collate_and_train_handle_negatives(tmp_path):
     from eomt.data import collate_train
 
     img_dir, jf = _mini_coco(tmp_path, n_images=2, n_negatives=6)
-    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True)
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True, aug=MULTI_OFF)
     px, masks, classes, aux = collate_train([ds[2], ds[3]])  # an all-negative batch
     assert px.shape == (2, 3, 112, 112) and [m.shape[0] for m in masks] == [0, 0] and aux["kind"][0].numel() == 0
     # the real trainer: batch 2 over 2 positives + 6 negatives (so all-negative micro-batches occur), with the aux head
@@ -555,7 +562,7 @@ def test_collate_and_train_handle_negatives(tmp_path):
 
     res = train(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, batch=2, nominal_batch=2,
                 workers=0, device="cpu", amp=False, pretrained=False, optim={"ema": False}, seed=0, keep_empty=True,
-                project=str(tmp_path / "runs"), name="neg")
+                aug=MULTI_OFF, project=str(tmp_path / "runs"), name="neg")
     args = yaml.safe_load((tmp_path / "runs" / "neg" / "args.yaml").read_text())
     assert args["keep_empty"] is True and res["last"].endswith("last.pt")
     with pytest.raises(ValueError, match="keep_empty"):
