@@ -34,6 +34,7 @@ from __future__ import annotations
 import io
 import math
 from dataclasses import asdict, dataclass, fields, replace
+from functools import partial
 from typing import Any, Mapping
 
 import numpy as np
@@ -1069,33 +1070,36 @@ def letterbox_size(h: int, w: int, imgsz: int) -> tuple[int, int]:
     return max(1, round(h * scale)), max(1, round(w * scale))
 
 
+def _eval_normalize():
+    return v2.Compose([v2.ToDtype(torch.float32, scale=True), v2.Normalize(mean=_MEAN, std=_STD)])
+
+
+def _eval_letterbox(img, masks, *, imgsz: int, norm):
+    # img: uint8 Image (C, H, W); masks: uint8 Mask (N, H, W) — pad bottom/right.
+    h, w = img.shape[-2], img.shape[-1]
+    nh, nw = letterbox_size(h, w, imgsz)
+    img = TF.resize(img, [nh, nw], antialias=True)
+    masks = TF.resize(masks, [nh, nw])  # nearest for masks
+    pad = [0, 0, imgsz - nw, imgsz - nh]  # left, top, right, bottom
+    img = TF.pad(img, pad, fill=_PAD_RGB)
+    masks = TF.pad(masks, pad, fill=0)
+    return norm(img, masks)
+
+
+def _eval_stretch(img, masks, *, resize, norm):
+    return norm(*resize(img, masks))
+
+
 def build_val_transform(imgsz: int, *, letterbox: bool = True):
     """Deterministic eval transform (no augmentation), as a ``(image, masks) -> (image, masks)`` callable.
 
     With ``letterbox=True`` the image is resized aspect-preserving (long side to
     ``imgsz``) and padded bottom/right to a square — masks resized/padded to match.
     With ``letterbox=False`` it falls back to the legacy square stretch-resize.
+
+    Picklable: every dataset keeps one, and where data workers are spawned, not forked (macOS, Windows, Python 3.14 on
+    Linux), the dataset is pickled to them.
     """
-    norm = v2.Compose([v2.ToDtype(torch.float32, scale=True), v2.Normalize(mean=_MEAN, std=_STD)])
-
     if not letterbox:
-        resize = v2.Resize(size=(imgsz, imgsz), antialias=True)
-
-        def _stretch(img, masks):
-            img, masks = resize(img, masks)
-            return norm(img, masks)
-
-        return _stretch
-
-    def _letterbox(img, masks):
-        # img: uint8 Image (C, H, W); masks: uint8 Mask (N, H, W) — pad bottom/right.
-        h, w = img.shape[-2], img.shape[-1]
-        nh, nw = letterbox_size(h, w, imgsz)
-        img = TF.resize(img, [nh, nw], antialias=True)
-        masks = TF.resize(masks, [nh, nw])  # nearest for masks
-        pad = [0, 0, imgsz - nw, imgsz - nh]  # left, top, right, bottom
-        img = TF.pad(img, pad, fill=_PAD_RGB)
-        masks = TF.pad(masks, pad, fill=0)
-        return norm(img, masks)
-
-    return _letterbox
+        return partial(_eval_stretch, resize=v2.Resize(size=(imgsz, imgsz), antialias=True), norm=_eval_normalize())
+    return partial(_eval_letterbox, imgsz=imgsz, norm=_eval_normalize())
