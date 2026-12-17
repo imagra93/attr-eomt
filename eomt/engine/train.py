@@ -117,7 +117,7 @@ class ModelConfig:
     dice_weight: float = 5.0
     iou_aware_cls: bool = True
     quality_weight: float = 2.0
-    mal_gamma: float = 1.5
+    mal_gamma: float = 0.0
     l1_weight: float = 5.0
     giou_weight: float = 2.0
     aux_head_layers: int = 2

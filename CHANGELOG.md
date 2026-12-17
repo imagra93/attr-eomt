@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-New training defaults (each with its switch; a checkpoint from before them loads, predicts and resumes as it did):
+New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as
+it did):
 
 - **`torch.compile`** (`train(compile=True)`, on a GPU): the blocks a step repeats are compiled in place
   (`EoMTModel.compile_blocks()`); the checkpoints are the same. On an RTX 5090: 8-11 % per step in `scripts/bench.py`,
@@ -10,14 +11,15 @@ New training defaults (each with its switch; a checkpoint from before them loads
 - **Cross-view attention in the trunk for a new multi-view post-training** (`multiview.trunk`, default 4: after the 4
   ViT blocks right below the queries, blocks 16-19 of L; `0`: none). A post-training from a checkpoint with cross-view
   attention keeps its own.
-- **Mosaic and copy-paste in the first half of the training** (`aug.mosaic_prob` 0.5, `aug.copy_paste_prob` 0.3,
-  `aug.multi_until` 0.5: DEIM): more instances per photo while the model learns, the photos as they are for the rest.
-  The trainer moves `TrainAugment.progress` on at each epoch, in shared memory so the data workers see it. Never in
-  the sets of a multi-view post-training; off in the `legacy` preset.
-- **MAL class loss** (`model.mal_gamma`, default 1.5; `0`: the `(1 + IoU) / 2` target): DEIM's matchability-aware
-  loss on the softmax with "no object": a matched query's target is `IoU ** gamma`, an unmatched query's "no object"
-  term is weighted by its objectness `** gamma`. Inference is unchanged, but the scores come out lower: retune a
-  threshold. A multi-view post-training keeps its checkpoint's class loss; checkpoints from before it record 0.
+- **Multi-image augmentations only in the first part of the training** (`aug.multi_until`, default 0.5: DEIM): with
+  `aug.mosaic_prob` / `copy_paste_prob` / `mixup_prob` set, they stop after that share of the epochs, and the photos
+  are seen as they are for the rest. The trainer moves `TrainAugment.progress` on at each epoch, in shared memory so
+  the data workers see it. Still off by default; never in the sets of a multi-view post-training.
+- **MAL class loss, as an option** (`model.mal_gamma`, default 0: the `(1 + IoU) / 2` target): DEIM's
+  matchability-aware loss on the softmax with "no object": a matched query's target is `IoU ** gamma`, an unmatched
+  query's "no object" term is weighted by its objectness `** gamma`. Inference is unchanged, but the scores come out
+  lower: retune a threshold. A multi-view post-training keeps its checkpoint's class loss. Not a default: in a first
+  fine-tuning test, with mosaic and copy-paste, it lost a lot.
 - **Set matcher**: relative positions in the attention within a photo (2D rotary on the box centres, LightGlue; no
   parameters: `DEFAULT_MATCHER["rel_pos"]`, off for a matcher trained without it) and its loss on every layer
   (`multiview.match_deep`, LightGlue's deep supervision); the links still read the last layer.

@@ -90,8 +90,8 @@ def test_a_spawned_persistent_worker_sees_the_progress_the_trainer_sets():
 
 
 def test_mal_trains_a_matched_query_towards_iou_to_the_gamma_and_lets_easy_negatives_go():
-    crit = _model().eomt.criterion
-    assert crit.mal_gamma == 1.5
+    assert _model().eomt.criterion.mal_gamma == 0.0  # off by default
+    crit = _model(loss_weights={"mal_gamma": 1.5}).eomt.criterion
     best = []
     for iou in (0.4, 0.8):
         x = torch.zeros(1, 1, NC + 1, requires_grad=True)

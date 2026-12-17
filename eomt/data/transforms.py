@@ -5,9 +5,9 @@ One pipeline, one config
 Everything is driven by :class:`AugConfig` (a flat set of probabilities / ranges) and executed by
 :class:`TrainAugment`. The defaults are a *strong* general-purpose recipe: the original EoMT/Mask2Former
 recipe (horizontal flip + Large-Scale Jitter + random crop + colour jitter) plus small affine/perspective
-warps, gamma, grayscale, blur, sensor noise, JPEG recompression, glare and "safe" random erasing, plus mosaic and
-copy-paste in the first half of the training (DEIM: more positives per photo, then the real distribution for the rest).
-Mixup and the instance-aware crop are **off by default**.
+warps, gamma, grayscale, blur, sensor noise, JPEG recompression, glare and "safe" random erasing. The multi-image
+augmentations (mosaic / mixup / copy-paste; with ``multi_until``, only in the first part of the training, as DEIM) and the
+instance-aware crop are **off by default**.
 
 Pipeline order (per training sample)::
 
@@ -103,7 +103,7 @@ class AugConfig:
     * ``erasing_*`` — random rectangles filled with a flat colour; with ``erasing_avoid_instances`` they never touch
       an instance (so thin objects are never erased while keeping their label).
 
-    **Multi-image (instance family only; mosaic and copy-paste on by default, in the first half of the training)**
+    **Multi-image (instance family only; off by default)**
 
     * ``mosaic_prob`` — 2×2 mosaic of four samples (each cell is an independently augmented half-size crop).
     * ``mixup_prob`` / ``mixup_alpha`` — blend two samples, ``λ ~ Beta(α, α)``; instances of both are kept.
@@ -170,10 +170,10 @@ class AugConfig:
     erasing_scale: tuple[float, float] = (0.02, 0.12)
     erasing_avoid_instances: bool = True
     # multi-image
-    mosaic_prob: float = 0.5
+    mosaic_prob: float = 0.0
     mixup_prob: float = 0.0
     mixup_alpha: float = 8.0
-    copy_paste_prob: float = 0.3
+    copy_paste_prob: float = 0.0
     copy_paste_max: int = 3
     copy_paste_context_px: float = 2.0
     multi_until: float = 0.5

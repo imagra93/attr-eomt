@@ -19,7 +19,7 @@ PHOTO_OFF = dict(color_jitter_prob=0, gamma_prob=0, grayscale_prob=0, blur_prob=
 GEOM_OFF = dict(flip_prob=0, vflip_prob=0, rot90_prob=0, rotate_prob=0, shear_prob=0, perspective_prob=0)
 
 
-#: the multi-image ops a test of one photo leaves out (mosaic and copy-paste are on by default)
+#: the multi-image ops a test of one photo leaves out (off by default too; explicit, should that change)
 MULTI_OFF = {"mosaic_prob": 0.0, "copy_paste_prob": 0.0}
 
 
@@ -65,8 +65,8 @@ def test_augconfig_defaults():
     assert (c.flip_prob, c.min_scale, c.max_scale) == (0.5, 0.1, 2.0)  # the original recipe is kept
     # structured / orientation-changing ops are opt-in
     assert c.vflip_prob == c.rot90_prob == 0.0
-    # mosaic and copy-paste in the first half of the training (DEIM), mixup off; none in the legacy recipe
-    assert (c.mosaic_prob, c.copy_paste_prob, c.mixup_prob, c.multi_until) == (0.5, 0.3, 0.0, 0.5)
+    # the multi-image ops are off (with them, only the first half of the training: multi_until); none in legacy either
+    assert (c.mosaic_prob, c.copy_paste_prob, c.mixup_prob, c.multi_until) == (0.0, 0.0, 0.0, 0.5)
     legacy = AugConfig.preset("legacy")
     assert legacy.mosaic_prob == legacy.copy_paste_prob == legacy.mixup_prob == 0.0
     assert c.instance_crop_prob == 0.0 and c.instance_crop_empty_prob == 0.0  # instance-aware crop: off
