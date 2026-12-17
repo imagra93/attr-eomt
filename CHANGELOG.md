@@ -23,6 +23,12 @@ it did):
 - **Set matcher**: relative positions in the attention within a photo (2D rotary on the box centres, LightGlue; no
   parameters: `DEFAULT_MATCHER["rel_pos"]`, off for a matcher trained without it) and its loss on every layer
   (`multiview.match_deep`, LightGlue's deep supervision); the links still read the last layer.
+- **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
+  each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
+  Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.
+- **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
+  recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
+  of 4 photos at 770 px, about 10 % slower.
 - **Fix**: the attribute gate's class check (`aux.class_gate`) reads the most likely real class, not "no object".
 
 - **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %

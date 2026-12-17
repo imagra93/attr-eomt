@@ -540,13 +540,15 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
     def at_imgsz(self, imgsz: int, aug: AugConfig | None = None) -> CocoInstanceSeg:
         """This dataset at another input size: the same images and annotations, sharing the loaded COCO index (a large
         train JSON is not read again), with the same augmentation settings or ``aug`` (the instance weights stay those of
-        this dataset's). Built-in augmentation only: a custom ``transform`` cannot be resized."""
+        this dataset's) and the same training progress. Built-in augmentation only: a custom ``transform`` cannot be
+        resized."""
         if not getattr(self.transform, "is_train_augment", False):
             raise ValueError("at_imgsz needs the built-in augmentation: a custom transform cannot be resized")
         view = copy.copy(self)
         view.imgsz = imgsz
         view.aug = aug or self.aug
         view.transform = TrainAugment(imgsz, view.aug)
+        view.transform.progress = self.transform.progress
         view._fallback_transform = build_val_transform(imgsz)
         return view
 

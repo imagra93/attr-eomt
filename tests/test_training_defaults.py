@@ -4,6 +4,9 @@ per-layer loss; and the checkpoints from before them load and train as they did.
 
 from __future__ import annotations
 
+import importlib
+
+import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
@@ -157,3 +160,74 @@ def test_the_matcher_is_read_at_every_layer_and_a_matcher_from_before_loads_with
     last = m(feats, boxes, photo, group)
     assert len(layers) == 3 and all(torch.equal(x, y) for x, y in zip(layers[-1], last))
     assert set(SetMatcher(32, dim=32, heads=2, rel_pos=True).state_dict()) == set(SetMatcher(32, dim=32, heads=2).state_dict())
+
+
+# ----------------------------------------------------------------------------- input sizes by batch, memory option
+
+
+def test_each_batch_has_one_size_and_every_photo_is_seen_once():
+    from torch.utils.data import BatchSampler
+
+    from eomt.engine.train import _SizedBatches
+
+    n = 400
+    s = _SizedBatches(BatchSampler(range(n), 2, False), n, [0.7, 0.3], seed=0)
+    first = list(s)
+    assert len(first) == len(s) == n // 2 and sorted(i % n for b in first for i in b) == list(range(n))
+    assert all(len({i // n for i in b}) == 1 for b in first)  # one view of the data, so one size
+    assert 0.2 < sum(b[0] >= n for b in first) / len(first) < 0.4
+    assert list(s) == first  # the same draws on every process
+    s.epoch = 1
+    assert list(s) != first
+
+
+def test_training_at_two_sizes(tmp_path, monkeypatch):
+    from test_augment import _mini_coco
+
+    T = importlib.import_module("eomt.engine.train")  # eomt.engine.train is also the function's name
+    img_dir, jf = _mini_coco(tmp_path)
+    kw = dict(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=IMGSZ, epochs=1, batch=1, nominal_batch=1,
+              workers=0, device="cpu", pretrained=False, project=str(tmp_path), seed=0, recompute_masks=True)
+    seen, forward = [], T._Forward.forward
+    monkeypatch.setattr(T._Forward, "forward",
+                        lambda self, x, *a: seen.append(tuple(x.shape[-2:])) or forward(self, x, *a))
+    # every photo once per epoch; the shares at 50 % with this seed give both sizes
+    res = T.train(**kw, imgsz_mix={IMGSZ + 56: 0.5}, name="mix")
+    assert set(seen) == {(IMGSZ, IMGSZ), (IMGSZ + 56, IMGSZ + 56)}
+    assert torch.load(res["final"], weights_only=False)["imgsz"] == IMGSZ  # the checkpoint's size stays
+    for bad in ({100: 0.5}, {IMGSZ: 1.0}, {IMGSZ: 0.5, 2 * IMGSZ: 0.5}):
+        with pytest.raises(ValueError, match="imgsz_mix"):
+            T.check_train(**kw, imgsz_mix=bad)
+    with pytest.raises(ValueError, match="instance family"):
+        T.check_train(**kw, imgsz_mix={2 * IMGSZ: 0.5}, family="detect")
+
+
+def test_the_sets_at_another_size_share_the_training_progress(tmp_path):
+    from test_multiview import _subject_coco
+
+    from eomt.data import CocoSubjectSets
+
+    img_dir, jf = _subject_coco(tmp_path)
+    ds = CocoSubjectSets(img_dir, jf, imgsz=IMGSZ)
+    big = ds.at_imgsz(IMGSZ + 56)
+    assert len(big) == len(ds) and {v[0].shape[-1] for v in big[0]["views"]} == {IMGSZ + 56}
+    assert {v[0].shape[-1] for v in ds[0]["views"]} == {IMGSZ}
+    ds.transform.progress.fill_(0.5)
+    assert float(big.transform.progress) == 0.5
+
+
+def test_recomputing_the_masks_gives_the_same_gradients():
+    def grads(recompute):
+        m = _model(fpn_scales=[2.0, 1.0, 0.5],
+                   detail_branch={"width": 32, "fine": True, "deform": True, "upscale": True}).train()
+        m.eomt.recompute_masks = recompute
+        g = torch.Generator().manual_seed(1)
+        masks = [(torch.rand(2, IMGSZ, IMGSZ, generator=g) > 0.5).float() for _ in range(2)]
+        torch.manual_seed(0)
+        m(torch.randn(2, 3, IMGSZ, IMGSZ, generator=g), mask_labels=masks,
+          class_labels=[torch.tensor([0, 1])] * 2)["loss"].backward()
+        return {n: p.grad for n, p in m.named_parameters() if p.grad is not None}
+
+    kept, again = grads(False), grads(True)
+    assert kept.keys() == again.keys() and len(kept) > 100
+    assert all(torch.equal(kept[n], again[n]) for n in kept)

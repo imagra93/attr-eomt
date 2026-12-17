@@ -27,6 +27,7 @@ import dataclasses
 import hashlib
 import inspect
 import math
+import random
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import BatchSampler, ConcatDataset, DataLoader, DistributedSampler, RandomSampler
 
 from .._log import LOG
 from ..aux_cls import aux_loss, gate_indices, xview_attention_loss
@@ -818,7 +819,27 @@ def _save_epoch_set(save_epochs, epochs: int) -> set[int]:
     return out
 
 
-def _settings(*, model, optim, aux, val, multiview, aug, imgsz, epochs, inference, resume, init_weights, save_epochs):
+class _SizedBatches:
+    """The batches of ``sampler`` with an input size each, for a dataset made of ``n`` items repeated once per size
+    (``ConcatDataset`` of :meth:`~eomt.data.CocoInstanceSeg.at_imgsz` views): every index of a batch moves to the view
+    drawn with probability ``shares[k]``. The draws depend on the seed and :attr:`epoch` only, so every process has the
+    same size at the same step."""
+
+    def __init__(self, sampler, n: int, shares: list[float], seed: int):
+        self.sampler, self.n, self.shares, self.seed, self.epoch = sampler, n, shares, seed, 0
+
+    def __len__(self) -> int:
+        return len(self.sampler)
+
+    def __iter__(self):
+        rng = random.Random(f"{self.seed}-{self.epoch}")
+        for idx in self.sampler:
+            k = rng.choices(range(len(self.shares)), self.shares)[0]
+            yield [i + k * self.n for i in idx]
+
+
+def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, family, train_transform, epochs, inference,
+              resume, init_weights, save_epochs):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
     is loaded (:func:`train` and :func:`check_train` alike)."""
     mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
@@ -827,6 +848,12 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, epochs, inferenc
     aug_cfg = AugConfig.resolve(aug)
     if (imgsz and imgsz % PATCH_SIZE) or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
         raise ValueError(f"imgsz={imgsz} and val.imgsz={vcfg.imgsz} must be divisible by {PATCH_SIZE} (DINOv2 grid)")
+    if imgsz_mix:
+        if any(s <= 0 or s % PATCH_SIZE or not 0 < p < 1 for s, p in imgsz_mix.items()) or sum(imgsz_mix.values()) >= 1:
+            raise ValueError(f"imgsz_mix={imgsz_mix}: {{input size: share of the batches}}, each size divisible by "
+                             f"{PATCH_SIZE}, the shares summing to less than 1 (the rest trains at imgsz)")
+        if family == "detect" or train_transform is not None:
+            raise ValueError("imgsz_mix: instance family and built-in augmentation only")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
@@ -854,7 +881,8 @@ def check_train(**kw) -> dict:
     a = {k: p.default for k, p in params.items() if p.default is not inspect.Parameter.empty} | kw
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
         model=a["model"], optim=a["optim"], aux=a["aux"], val=a["val"], multiview=a["multiview"], aug=a["aug"],
-        imgsz=a["imgsz"], epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
+        imgsz=a["imgsz"], imgsz_mix=a["imgsz_mix"], family=a["family"], train_transform=a["train_transform"],
+        epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
         init_weights=a["init_weights"], save_epochs=a["save_epochs"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
         raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
@@ -880,8 +908,9 @@ def check_train(**kw) -> dict:
     # warm start without one given)
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
              None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
-    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "epochs": a["epochs"],
-            "save_epochs": sorted(keep_epochs) or None, "resume" if a["resume"] else "init_weights": start,
+    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"],
+            "epochs": a["epochs"], "save_epochs": sorted(keep_epochs) or None,
+            "resume" if a["resume"] else "init_weights": start,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
             "aug": aug_cfg.to_dict() if a["train_transform"] is None else "custom train_transform",
             "val": _record(vcfg), "multiview": _record(mv) if mv is not None else None}
@@ -896,6 +925,7 @@ def train(
     size: str = "l",
     family: str = "instance",
     imgsz: int | None = None,
+    imgsz_mix: dict[int, float] | None = None,
     epochs: int = 12,
     batch: int = 4,
     nominal_batch: int = 16,
@@ -922,6 +952,7 @@ def train(
     inference: dict | None = None,
     train_transform=None,
     compile: bool = True,
+    recompute_masks: bool = False,
 ) -> dict:
     """Train an EoMT model on a COCO-format dataset (the module docstring lists the settings sections).
 
@@ -929,6 +960,10 @@ def train(
     initialised from DINOv2 when ``pretrained``. ``init_weights`` warm-starts from a checkpoint instead (weights only, a
     new run from epoch 0); ``resume`` continues a run from its ``last.pt`` exactly (epoch, optimizer, schedule, EMA,
     best). The two exclude each other, and both keep their checkpoint's size, family and input size.
+
+    ``imgsz_mix`` trains part of the batches at other input sizes, with the same augmentation settings: ``{966: 0.33}``
+    makes a third of them 966 px, the rest ``imgsz`` (for a model also run larger, as ``augment=True`` does). Validation
+    and the checkpoints keep ``imgsz``. Instance family, with the built-in augmentation.
 
     ``epochs`` sets the schedule: the LR decay and the masked-attention annealing span it (12 is the official COCO
     instance recipe); ``stop_after_epochs`` ends the run earlier on the same schedule (truncated A/B runs). ``batch`` is
@@ -939,6 +974,9 @@ def train(
     masks)`` callable. ``logger``: ``"tensorboard"`` or ``"wandb"`` (needs the ``logging`` extra). ``compile``: on a GPU,
     the blocks a step repeats go through ``torch.compile`` (:meth:`~eomt.model.EoMTModel.compile_blocks`; 8-11 % faster
     and 1-2 GiB less on an RTX 5090, the first steps of each input shape slower); the checkpoints are the same.
+    ``recompute_masks`` recomputes the masks of every supervised query block in the backward pass instead of keeping
+    them: the same gradients with less memory (29.9 -> 22.4 GiB in a multi-view post-training of sets of 4 photos at
+    770 px), about 10 % slower.
 
     The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``
     and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written before each validation, so a crash
@@ -958,8 +996,9 @@ def train(
     if len(gpus) > 1 and not dist.is_initialized():  # one process per GPU, each running this function on its own
         return launch(train, gpus, {k: v for k, v in locals().items() if k != "gpus"})
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
-        model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, epochs=epochs,
-        inference=inference, resume=resume, init_weights=init_weights, save_epochs=save_epochs)
+        model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, imgsz_mix=imgsz_mix,
+        family=family, train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
+        init_weights=init_weights, save_epochs=save_epochs)
     world, main = world_size(), is_main()
     if seed is not None:
         _seed_everything(seed + rank())  # DDP copies process 0's initial weights to the others
@@ -1065,9 +1104,21 @@ def train(
     # with a seed, the loader draws from its own RNG (the photo order without DDP, the workers' augmentation seeds), not
     # from the global one the model's init has consumed: every architecture sees the same photos and augmentations
     loader_rng = torch.Generator().manual_seed(seed + rank()) if seed is not None else None
+    sized = None
+    if imgsz_mix:  # one view of the data per size, and each batch from one of them
+        order = RandomSampler(train_ds, generator=loader_rng) if sampler is None else sampler
+        sized = _SizedBatches(BatchSampler(order, batch, drop_last), len(train_ds),
+                              [1 - sum(imgsz_mix.values()), *imgsz_mix.values()], seed or 0)
+        loader_kw = {"dataset": ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)]),
+                     "batch_sampler": sized}
+        LOG.info("[data] share of the batches at each size: "
+                 + ", ".join(f"{s} px {p:.0%}" for s, p in zip((imgsz, *imgsz_mix), sized.shares)))
+    else:
+        loader_kw = {"dataset": train_ds, "batch_size": batch, "shuffle": sampler is None, "sampler": sampler,
+                     "drop_last": drop_last}
     train_loader = DataLoader(
-        train_ds, batch_size=batch, shuffle=sampler is None, sampler=sampler, num_workers=workers, generator=loader_rng,
-        collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda", drop_last=drop_last,
+        **loader_kw, num_workers=workers, generator=loader_rng,
+        collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda",
         persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None,
         timeout=LOADER_TIMEOUT if workers > 0 else 0,
     )
@@ -1105,12 +1156,12 @@ def train(
 
     # --- the run, as args.yaml and every checkpoint's run_config record it
     run_cfg = {
-        "size": size, "family": family, "imgsz": imgsz, "nc": nc,
+        "size": size, "family": family, "imgsz": imgsz, "imgsz_mix": imgsz_mix, "nc": nc,
         "train_images": train_images, "train_json": train_json, "val_images": val_images, "val_json": val_json,
         "epochs": epochs, "stop_after_epochs": stop_after_epochs, "save_epochs": sorted(keep_epochs) or None,
         "gpus": world, "batch": batch, "accum": accum_steps,
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
-        "keep_empty": keep_empty, "compile": bool(compile),
+        "keep_empty": keep_empty, "compile": bool(compile), "recompute_masks": bool(recompute_masks),
         "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
                   "num_upscale_blocks": num_upscale_blocks, "detail_branch": detail_branch,
                   "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
@@ -1272,8 +1323,9 @@ def train(
         ema["module"] = migrate_checkpoint({**resume_ckpt, "model": ema["module"]})["model"]
         ema_model.load_state_dict(ema)
         LOG.info(f"[resume] restored EMA ({ema_model.updates} updates)")
+    net.eomt.recompute_masks = bool(recompute_masks)
     if compile and dev.type == "cuda":  # after the EMA's copy: the averaged model stays plain
-        net.compile_blocks()
+        net.compile_blocks(dynamic=False if imgsz_mix else None)
         LOG.info("[compile] the repeated blocks go through torch.compile: the first steps of each input shape are slower")
 
     if len(train_loader) == 0:
@@ -1351,6 +1403,8 @@ def train(
         step_model.train()
         if sampler is not None:
             sampler.set_epoch(epoch)
+        if sized is not None:
+            sized.epoch = epoch
         tf = getattr(train_ds, "transform", None)
         if hasattr(tf, "progress"):  # the multi-image augmentations stop at aug.multi_until of the epochs
             tf.progress.fill_(epoch / epochs)

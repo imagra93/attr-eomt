@@ -235,6 +235,16 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
             if not self.fixed:
                 raise ValueError(f"{json_file}: none of the fixed sets' anchors is a photo of a subject in this data")
 
+    def at_imgsz(self, imgsz: int, aug: AugConfig | None = None) -> CocoSubjectSets:
+        """These sets at another input size (:meth:`CocoInstanceSeg.at_imgsz`), with the same augmentation settings."""
+        if aug is not None:
+            raise ValueError("at_imgsz: the sets keep their augmentation settings")
+        view = super().at_imgsz(imgsz)
+        for name in ("_tf", "_tf_hard"):
+            tfs = getattr(self, name)
+            setattr(view, name, {k: TrainAugment(imgsz, tf.cfg, place=tf.place) for k, tf in tfs.items()})
+        return view
+
     def _resolve_fixed(self, fixed: list[list[str]]) -> tuple[list[list[int]], dict]:
         """The fixed sets (file names) as indices of this dataset's photos: a set whose anchor is missing (or takes no
         loss) is dropped, a missing companion or one of another subject is left out, and at most ``max_views`` stay."""

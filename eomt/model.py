@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
+from torch.utils.checkpoint import checkpoint
 
 from ._log import LOG
 from .box_loss import DetectionLoss
@@ -779,6 +780,8 @@ class EoMTEncoder(nn.Module):
         #: Masked-attention probability of each query block (see the class docstring): mask-free, as every model is run,
         #: unless a training's annealing schedule sets them.
         self.mask_probs: list[float] = [0.0] * config.num_blocks
+        #: Training: recompute each prediction (:meth:`predict`) in the backward pass instead of keeping what it needs.
+        self.recompute_masks = False
 
         # Optional mask-quality head (instance family): per query, the IoU of its mask with its matched GT (Mask Scoring
         # R-CNN), trained on the final prediction; postprocess then scores class prob x predicted IoU. Off unless
@@ -896,6 +899,12 @@ class EoMTEncoder(nn.Module):
             mask_logits = self.detail_branch.refine(mask_logits, query_tokens, detail, final=upscale_steps is None)
         return mask_logits, class_logits
 
+    def _predict(self, *args):
+        """:meth:`predict`, recomputed in the backward pass when :attr:`recompute_masks` is set (the same gradients)."""
+        if self.recompute_masks and torch.is_grad_enabled():
+            return checkpoint(self.predict, *args, use_reentrant=False)
+        return self.predict(*args)
+
     def set_attn_mask_probs(self, probs) -> None:
         """Set the per-block masked-attention probabilities (:attr:`mask_probs`)."""
         probs = [float(x) for x in probs]
@@ -1009,8 +1018,8 @@ class EoMTEncoder(nn.Module):
                 if training or prob > 0:
                     norm_hidden_states = self.layernorm(hidden_states)
                     if training:  # deep supervision: every query block's prediction
-                        geom, cls = self.predict(norm_hidden_states, grid,
-                                                 None if is_detect else INTERMEDIATE_UPSCALE_STEPS, detail)
+                        geom, cls = self._predict(norm_hidden_states, grid,
+                                                  None if is_detect else INTERMEDIATE_UPSCALE_STEPS, detail)
                         geom_per_layer += (geom,)
                         class_per_layer += (cls,)
                     else:  # masked inference: only the attention mask needs this prediction
@@ -1036,7 +1045,7 @@ class EoMTEncoder(nn.Module):
                                                       grid, xview_cache)
 
         sequence_output = self.layernorm(hidden_states)
-        geom_final, class_queries_logits = self.predict(sequence_output, grid, detail=detail)
+        geom_final, class_queries_logits = self._predict(sequence_output, grid, None, detail)
         quality_logits = None
         if self.quality_head is not None:
             quality_logits = self.quality_head(sequence_output[:, :nq])[..., 0]
@@ -1265,15 +1274,18 @@ class EoMTModel(nn.Module):
         self.match_thres: float | None = None
         self.link_group_by: tuple[str, ...] | None = None
 
-    def compile_blocks(self) -> None:
+    def compile_blocks(self, dynamic: bool | None = None) -> None:
         """The blocks a step repeats, each through ``torch.compile`` in place: the ViT blocks, the mask upscaling and
         head, the pyramid and its cross-attention, the pixel-detail branch. The state dict keeps its keys, so the
-        checkpoints are the same; the first steps of each input shape take longer (the compilation)."""
+        checkpoints are the same; the first steps of each input shape take longer (the compilation). ``dynamic=False``
+        compiles each input shape apart (for several input sizes: the pyramid's graph for any size does not compile)."""
         e = self.eomt
-        parts = [*e.layers, e.upscale_block, e.mask_head, *(getattr(e, "cross_blocks", None) or [])]
+        parts = [*e.layers, *(getattr(e, "cross_blocks", None) or [])]
+        if not e.recompute_masks:  # the recomputation could pick another compiled graph than the forward: an error
+            parts += [e.upscale_block, e.mask_head]
         parts += [m for m in (getattr(e, "fpn", None), getattr(e, "detail_branch", None)) if m is not None]
         for m in parts:
-            m.compile()
+            m.compile(dynamic=dynamic)
 
     @torch.no_grad()
     def init_xview(self, loaded=()) -> None:
