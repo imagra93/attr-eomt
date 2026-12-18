@@ -162,6 +162,17 @@ def test_the_matcher_is_read_at_every_layer_and_a_matcher_from_before_loads_with
     assert set(SetMatcher(32, dim=32, heads=2, rel_pos=True).state_dict()) == set(SetMatcher(32, dim=32, heads=2).state_dict())
 
 
+def test_a_new_matcher_has_relative_positions_unless_the_run_says_no_and_a_checkpoints_matcher_keeps_its_own():
+    from eomt.engine.train import _matcher_config
+
+    assert MultiviewConfig().match_rel_pos is True
+    assert _matcher_config(None, True) == DEFAULT_MATCHER
+    assert _matcher_config(None, False) == {**DEFAULT_MATCHER, "rel_pos": False}
+    before = {"dim": 128, "layers": 2, "heads": 4}  # a matcher recorded before the relative positions
+    assert _matcher_config(before, True) == {**before, "rel_pos": False}
+    assert _matcher_config({**before, "rel_pos": True}, False)["rel_pos"] is True
+
+
 # ----------------------------------------------------------------------------- input sizes by batch, memory option
 
 

@@ -245,6 +245,12 @@ TRAINABLE_PRESETS: dict[str, dict[str, float]] = {
 }
 
 
+def _matcher_config(src: Mapping | None, rel_pos: bool) -> dict:
+    """The set matcher of a post-training: a checkpoint's as it is (one from before the relative positions keeps going
+    without them), else the default one, with or without them (``multiview.match_rel_pos``)."""
+    return {**DEFAULT_MATCHER, **({"rel_pos": False, **src} if src else {"rel_pos": bool(rel_pos)})}
+
+
 @dataclass
 class MultiviewConfig:
     """A post-training of an instance-segmentation checkpoint (``init_weights``) on sets of photos of one subject: the
@@ -268,8 +274,9 @@ class MultiviewConfig:
     same sets. ``trunk``: cross-view sublayers in the trunk too (patches only), after the ``trunk`` ViT blocks right below
     the queries (an int; blocks 16-19 of L by default) or after the blocks listed; 0 or ``[]``: none. It applies to a
     post-training from a checkpoint without cross-view attention: one with it keeps its own. ``match_deep``: the set
-    matcher's loss on every one of its layers, not only the last (LightGlue); a new matcher also has relative positions
-    (:data:`~eomt.matcher.DEFAULT_MATCHER`).
+    matcher's loss on every one of its layers, not only the last (LightGlue). ``match_rel_pos``: relative positions in
+    a new set matcher's attention within a photo (:data:`~eomt.matcher.DEFAULT_MATCHER`); a checkpoint's matcher keeps
+    its own.
     """
 
     xview: bool = True
@@ -283,6 +290,7 @@ class MultiviewConfig:
     val_sets: str | None = None
     trunk: int | list[int] = 4
     match_deep: bool = True
+    match_rel_pos: bool = True
 
     def __post_init__(self) -> None:
         if not (self.xview or self.matching):
@@ -1147,9 +1155,11 @@ def train(
         if mv.xview:
             # a checkpoint's cross-view settings as they are; a new post-training's, with the trunk's sublayers
             xview_cfg = {**DEFAULT_XVIEW, **(src.get("xview") or {"trunk": mv.trunk}), "max_views": mv.sets.max_views}
-        if mv.matching:  # a checkpoint's matcher as it is, else the default one
-            src_m = src.get("matcher")  # one trained without relative positions keeps going without them
-            matcher_cfg = {**DEFAULT_MATCHER, **({"rel_pos": False, **src_m} if src_m else {})}
+            if main and mv.trunk and src.get("xview") and not src["xview"].get("trunk"):
+                LOG.info("[multiview] the checkpoint's cross-view attention has no trunk sublayers and stays so: "
+                         "multiview.trunk does not apply")
+        if mv.matching:
+            matcher_cfg = _matcher_config(src.get("matcher"), mv.match_rel_pos)
 
     if ocfg.freeze_blocks is None:
         ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt)
