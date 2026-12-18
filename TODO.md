@@ -674,7 +674,7 @@ tipos de vista, InfoNCE, negativos difíciles, `linked_w` y `consistency_*`.
 - EoMT: [paper](https://arxiv.org/abs/2503.19108) y [código](https://github.com/tue-mps/eomt)
 - Detección y objetos pequeños: [DEIM](https://arxiv.org/abs/2412.04234), [DEIMv2](https://arxiv.org/abs/2509.20787),
   [RF-DETR](https://arxiv.org/abs/2511.09554), [SAHI](https://arxiv.org/abs/2202.06934),
-  [ASAHI](https://arxiv.org/abs/2604.19233), [DQ-DETR](https://arxiv.org/abs/2404.03507),
+  [DQ-DETR](https://arxiv.org/abs/2404.03507),
   [Dome-DETR](https://arxiv.org/abs/2505.05741), [MS-DETR](https://arxiv.org/abs/2401.03989),
   [SAM 3](https://arxiv.org/abs/2511.16719)
 - Multivista: [VGGT](https://arxiv.org/abs/2503.11651), [VidEoMT](https://arxiv.org/abs/2602.17807),

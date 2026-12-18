@@ -18,8 +18,10 @@ it did):
 - **MAL class loss, as an option** (`model.mal_gamma`, default 0: the `(1 + IoU) / 2` target): DEIM's
   matchability-aware loss on the softmax with "no object": a matched query's target is `IoU ** gamma`, an unmatched
   query's "no object" term is weighted by its objectness `** gamma`. Inference is unchanged, but the scores come out
-  lower: retune a threshold. A multi-view post-training keeps its checkpoint's class loss. Not a default: in a first
-  fine-tuning test, with mosaic and copy-paste, it lost a lot.
+  lower: retune a threshold. A multi-view post-training keeps its checkpoint's class loss. Not a default: in
+  fine-tuning tests it lost a lot, with and without mosaic and copy-paste. It is an adaptation of DEIM's loss, not a
+  copy: DEIM's is a BCE on the sigmoid scores whose negatives are weighted by the detached score alone; here it is the
+  softmax CE, the weight keeps its gradient and it multiplies `no_object_weight`.
 - **Set matcher**: relative positions in the attention within a photo (2D rotary on the box centres, LightGlue; no
   parameters: `DEFAULT_MATCHER["rel_pos"]`, off for a matcher trained without it) and its loss on every layer
   (`multiview.match_deep`, LightGlue's deep supervision); the links still read the last layer.

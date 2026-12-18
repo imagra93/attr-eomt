@@ -202,8 +202,9 @@ DEFAULT_LOSS_WEIGHTS: dict = {
     "quality_weight": 2.0,
     # MAL (DEIM's matchability-aware loss) on the softmax: a matched query's class target is IoU**gamma (not
     # (1 + IoU) / 2), and an unmatched query's "no object" term is weighted by its objectness**gamma, so the confident
-    # false detections dominate the negatives. 0 = off (the IoU-aware target above). Needs iou_aware_cls. Off: in a first
-    # fine-tuning test, together with mosaic and copy-paste, it lost a lot (under investigation).
+    # false detections dominate the negatives. 0 = off (the IoU-aware target above). Needs iou_aware_cls. Off: in
+    # fine-tuning tests it lost a lot, with and without mosaic and copy-paste. An adaptation of DEIM's loss, not a copy
+    # (EoMTLoss.loss_labels).
     "mal_gamma": 0.0,
 }
 

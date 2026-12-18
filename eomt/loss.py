@@ -270,7 +270,9 @@ class EoMTLoss(nn.Module):
         With ``mal_gamma`` > 0 (MAL, DEIM's matchability-aware loss, on the softmax with "no object"): the matched
         target is ``IoU ** gamma`` (the rest "no object"), and an unmatched query's term is also weighted by its
         objectness ``(1 - p(no object)) ** gamma``: an easy negative adds almost nothing, a confident false detection
-        weighs as before."""
+        weighs as before. An adaptation, not DEIM's criterion: that one is a BCE on the sigmoid scores whose negatives
+        are weighted by the detached score alone; here it is the softmax CE, the weight keeps its gradient and it
+        multiplies ``no_object_weight``."""
         pred_logits = class_queries_logits
         batch_size, num_queries, _ = pred_logits.shape
         idx = self._get_predictions_permutation_indices(indices)
@@ -297,7 +299,7 @@ class EoMTLoss(nn.Module):
             unmatched[idx] = False
         if negatives is not None:
             kept = torch.where(unmatched, weight * negatives.to(weight), weight)
-        if self.mal_gamma > 0:  # MAL: the negatives weighted by their objectness (with its gradient, as in MAL)
+        if self.mal_gamma > 0:  # the negatives weighted by their objectness, with its gradient (DEIM detaches it)
             objectness = (1 - log_p[..., -1].exp()).clamp(min=0) ** self.mal_gamma
             kept = torch.where(unmatched, kept * objectness, kept)
         loss = -(target * log_p).sum(-1)
