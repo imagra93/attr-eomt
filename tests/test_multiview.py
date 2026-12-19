@@ -428,6 +428,29 @@ def test_post_training_with_trunk_cross_view_from_the_start_checkpoint(tmp_path)
         assert got[key] == pytest.approx(float(row[f"val/{key}"]), abs=1e-6), key
 
 
+def test_post_training_with_loss_weights_of_its_own(tmp_path):
+    import yaml
+
+    img_dir, jf = _subject_coco(tmp_path)
+    specs = CocoInstanceSeg(img_dir, jf, imgsz=112).aux_specs
+    torch.manual_seed(0)
+    start = build_model("s", nc=2, imgsz=112, aux_heads=specs, loss_weights={"iou_aware_cls": False})
+    init = tmp_path / "init.pt"                                       # a class target that is not the default one
+    save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, aux_heads=specs,
+                                    aux_head_arch=start.aux_head_arch, fpn_scales=start.fpn_scales,
+                                    loss_weights=start.loss_weights, inference={"conf_thres": 0.0}), init)
+    kept = load_model(_post_train(tmp_path, img_dir, jf, init, "kept", xview=False)["best"], device="cpu")
+    assert kept.loss_weights == start.loss_weights and not kept.eomt.criterion.iou_aware_cls  # the checkpoint's stay
+    res = _post_train(tmp_path, img_dir, jf, init, "own", xview=False, loss_weights={"iou_aware_cls": True})
+    own = load_model(res["best"], device="cpu")
+    assert own.loss_weights == {**start.loss_weights, "iou_aware_cls": True} and own.eomt.criterion.iou_aware_cls
+    args = yaml.safe_load((tmp_path / "runs" / "own" / "args.yaml").read_text())
+    assert args["model"]["loss_weights"]["iou_aware_cls"] is True
+    assert args["multiview"]["loss_weights"] == {"iou_aware_cls": True}
+    with pytest.raises(ValueError, match="quality head"):
+        _post_train(tmp_path, img_dir, jf, init, "noq", xview=False, loss_weights={"quality_weight": 0.0})
+
+
 def test_matching_without_cross_view(tmp_path):
     img_dir, jf = _subject_coco(tmp_path)
     _, init = _init_checkpoint(tmp_path, img_dir, jf)

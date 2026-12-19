@@ -251,6 +251,16 @@ def _matcher_config(src: Mapping | None, rel_pos: bool) -> dict:
     return {**DEFAULT_MATCHER, **({"rel_pos": False, **src} if src else {"rel_pos": bool(rel_pos)})}
 
 
+def _post_loss_weights(ckpt: Mapping, own: Mapping | None) -> dict:
+    """The loss weights of a new multi-view post-training: its checkpoint's, with ``multiview.loss_weights`` over
+    them. The quality head is the checkpoint's, so its weight cannot go to or from 0."""
+    out = normalize_loss_weights({**ckpt, **{k: v for k, v in (own or {}).items() if v is not None}})
+    if bool(out["quality_weight"]) != bool(ckpt["quality_weight"]):
+        raise ValueError("multiview.loss_weights cannot add or remove the quality head (quality_weight 0 or not): "
+                         "the head is the checkpoint's")
+    return out
+
+
 @dataclass
 class MultiviewConfig:
     """A post-training of an instance-segmentation checkpoint (``init_weights``) on sets of photos of one subject: the
@@ -276,7 +286,10 @@ class MultiviewConfig:
     post-training from a checkpoint without cross-view attention: one with it keeps its own. ``match_deep``: the set
     matcher's loss on every one of its layers, not only the last (LightGlue). ``match_rel_pos``: relative positions in
     a new set matcher's attention within a photo (:data:`~eomt.matcher.DEFAULT_MATCHER`); a checkpoint's matcher keeps
-    its own.
+    its own. ``loss_weights``: a post-training trains with the loss weights of its checkpoint (the ``model`` section's
+    are not read); the keys given here replace them in a new one, e.g. ``{"iou_aware_cls": False}`` for a class target
+    without the mask overlap. They act on what ``trainable`` trains (the heads are frozen with ``"new"``), and
+    ``quality_weight`` cannot go to or from 0: the quality head is the checkpoint's.
     """
 
     xview: bool = True
@@ -291,10 +304,16 @@ class MultiviewConfig:
     trunk: int | list[int] = 4
     match_deep: bool = True
     match_rel_pos: bool = True
+    loss_weights: dict | None = None
 
     def __post_init__(self) -> None:
         if not (self.xview or self.matching):
             raise ValueError("multiview: xview and matching are both off, nothing to train")
+        if self.loss_weights is not None:
+            if not isinstance(self.loss_weights, Mapping):
+                raise ValueError(f"multiview.loss_weights is a dict of loss weights, got {self.loss_weights!r}")
+            normalize_loss_weights(self.loss_weights)  # unknown keys are refused here, before the checkpoint is read
+            self.loss_weights = dict(self.loss_weights)
         if isinstance(self.sets, Mapping):
             self.sets = SubjectSetConfig(**self.sets)
         if isinstance(self.trainable, str) and self.trainable not in TRAINABLE_PRESETS:
@@ -1068,6 +1087,16 @@ def train(
             detail_branch, own_branch = src.get("detail_branch"), True
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
+            if mv is not None and not resume and not is_detect:
+                kept, loss_weights = loss_weights, _post_loss_weights(loss_weights, mv.loss_weights)
+                own = {k: v for k, v in loss_weights.items() if v != kept[k]}
+                unread = ", ".join(f"{k}={kept[k]} (model section: {v})" for k, v in mcfg.loss_weights(family).items()
+                                   if v != kept[k] and k not in (mv.loss_weights or {}))
+                if main and own:
+                    LOG.info(f"[multiview] loss weights of this post-training, over its checkpoint's: {own}")
+                if main and unread:
+                    LOG.info(f"[multiview] a post-training keeps its checkpoint's loss weights: {unread}. The model "
+                             "section is not read; multiview.loss_weights changes them")
     if not own_branch and not is_detect:  # the branch is the instance family's
         detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
     mask_anneal = ocfg.mask_anneal and not is_detect and mv is None

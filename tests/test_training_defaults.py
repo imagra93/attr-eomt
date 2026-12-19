@@ -173,6 +173,23 @@ def test_a_new_matcher_has_relative_positions_unless_the_run_says_no_and_a_check
     assert _matcher_config({**before, "rel_pos": True}, False)["rel_pos"] is True
 
 
+def test_a_post_training_keeps_its_checkpoints_loss_weights_unless_the_run_gives_its_own():
+    from eomt.config import normalize_loss_weights
+    from eomt.engine.train import _post_loss_weights
+
+    ckpt = normalize_loss_weights({"iou_aware_cls": True, "quality_weight": 2.0, "class_weight": 3.0})
+    assert MultiviewConfig().loss_weights is None and _post_loss_weights(ckpt, None) == ckpt
+    assert _post_loss_weights(ckpt, {"iou_aware_cls": False, "mask_weight": None}) == {**ckpt, "iou_aware_cls": False}
+    assert _post_loss_weights(ckpt, {"quality_weight": 1.0})["quality_weight"] == 1.0
+    for start, own in ((ckpt, 0.0), ({**ckpt, "quality_weight": 0.0}, 1.0)):  # the quality head is the checkpoint's
+        with pytest.raises(ValueError, match="quality head"):
+            _post_loss_weights(start, {"quality_weight": own})
+    with pytest.raises(ValueError, match="unknown loss_weights keys"):
+        MultiviewConfig(loss_weights={"iou_aware": False})
+    with pytest.raises(ValueError, match="a dict of loss weights"):
+        MultiviewConfig(loss_weights="untied")
+
+
 # ----------------------------------------------------------------------------- input sizes by batch, memory option
 
 

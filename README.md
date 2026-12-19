@@ -270,6 +270,12 @@ occluded) while its companions stay as they are, so the evidence has to come fro
 `{xview: 1.0, aux_heads.price: 0.0}`). The detail branch's deformable attention trains with `query_blocks` and its
 readouts of the mask with `heads`; its CNN stays frozen, like the FPN.
 
+A post-training trains with the loss weights of its checkpoint: the `model` section is a new model's and is not read
+(the log says so when the two differ). `multiview.loss_weights` replaces the keys it gives in a new post-training,
+e.g. `loss_weights: {iou_aware_cls: false}` for a class target without the mask overlap. They act on what `trainable`
+trains (with `new` the heads are frozen), and `quality_weight` cannot go to or from 0: the quality head is the
+checkpoint's.
+
 When your application predicts fixed groups of photos (decided before the model sees them), train on those groups:
 `sets: {groups: <image field>, p_random: 0.25}` makes the photos of a subject sharing that field's value one set (split
 into sets of `max_views`), each once per epoch, plus a `p_random` share of sets drawn at random as above, as

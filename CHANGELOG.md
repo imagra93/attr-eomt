@@ -25,6 +25,11 @@ it did):
 - **Set matcher**: relative positions in the attention within a photo (2D rotary on the box centres, LightGlue; no
   parameters: `multiview.match_rel_pos`, on for a new matcher, off for one trained without them) and its loss on every
   layer (`multiview.match_deep`, LightGlue's deep supervision); the links still read the last layer.
+- **Loss weights of its own for a multi-view post-training** (`multiview.loss_weights`, default none: its
+  checkpoint's, as before): the keys given replace the checkpoint's in a new post-training, e.g.
+  `{iou_aware_cls: false}` for a class target without the mask overlap. They act on what `multiview.trainable` trains,
+  and `quality_weight` cannot go to or from 0 (the quality head is the checkpoint's). The run's log now says when the
+  `model` section's loss weights differ from the checkpoint's: a post-training does not read them.
 - **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
   each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
   Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.
