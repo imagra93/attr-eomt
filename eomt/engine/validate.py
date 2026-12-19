@@ -27,7 +27,7 @@ from torch.utils.data import DataLoader
 
 from ..data import collate_val
 from ..matcher import link_probabilities, mask_boxes
-from ..postprocess import postprocess_detection, postprocess_instance, slice_batch
+from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
 from ..progress import progress
 from ..tta import TTAConfig, predict_views
 from .distributed import broadcast, gather, shard, shard_groups, sum_over_processes
@@ -319,11 +319,13 @@ def evaluate(
     attributes: bool = False,
     attr_iou: float = 0.5,
     group_by: str | list[str] | None = None,
+    score: str = "quality",
 ) -> dict[str, float]:
     """Evaluate ``model`` on ``val_ds`` and return a COCO metrics dict.
 
     ``augment`` / ``tiles`` (see :mod:`eomt.tta`) evaluate with test-time augmentation / tiled inference: each image is
-    predicted alone from its views, at ``val_ds.imgsz`` with its letterbox and normalisation.
+    predicted alone from its views, at ``val_ds.imgsz`` with its letterbox and normalisation. ``score``: what the
+    detections are kept and ranked by (:data:`eomt.config.SCORES`); a training run validates with ``"quality"``.
 
     ``attributes`` adds the secondary heads' metrics, scored on the same predictions as the mAP (so also under
     ``augment`` / ``tiles``): ``aux_acc/<head>`` accuracy, or for a regression head ``aux_mae/<head>`` mean absolute
@@ -338,6 +340,7 @@ def evaluate(
     model.eval()
     _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
+    aware = is_iou_aware(model)
     cfg = TTAConfig.resolve(augment, tiles)
     if cfg is not None and not getattr(val_ds, "raw", False):  # the views are cut from the original image
         val_ds = copy.copy(val_ds)
@@ -361,7 +364,7 @@ def evaluate(
                 predict_views(
                     model, image, cfg, imgsz=val_ds.imgsz, conf_thres=conf_thres, max_det=max_det,
                     mask_thresh=mask_thresh, min_mask_area=min_mask_area, letterbox=val_ds.letterbox,
-                    mean=val_ds.mean, std=val_ds.std, amp_dtype=amp_dtype(device, amp),
+                    mean=val_ds.mean, std=val_ds.std, amp_dtype=amp_dtype(device, amp), score=score,
                 )
                 for image in pixel_values
             ]
@@ -386,6 +389,8 @@ def evaluate(
                     mask_thresh=mask_thresh,
                     min_mask_area=min_mask_area,
                     preprocess_meta=meta,
+                    score=score,
+                    iou_aware=aware,
                 )
                 for b, ((orig_w, orig_h), meta) in enumerate(zip(sizes, metas))
             ]

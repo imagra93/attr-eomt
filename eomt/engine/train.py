@@ -42,7 +42,14 @@ from .._log import LOG
 from ..aux_cls import aux_loss, gate_indices, xview_attention_loss
 from ..lora import add_lora, has_lora, merge_state
 from ..matcher import DEFAULT_MATCHER, set_match_loss
-from ..config import DEFAULT_IMAGE_SIZE, INFERENCE_DEFAULTS, PATCH_SIZE, aux_specs_from_meta, normalize_loss_weights
+from ..config import (
+    DEFAULT_IMAGE_SIZE,
+    INFERENCE_DEFAULTS,
+    PATCH_SIZE,
+    aux_specs_from_meta,
+    check_score,
+    normalize_loss_weights,
+)
 from ..data import CocoDetection, CocoInstanceSeg, CocoSubjectSets, CocoValImages, collate_sets, collate_train
 from ..data.coco import _attr_label
 from ..data.subjects import SubjectSetConfig
@@ -884,6 +891,8 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, famil
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
+    if inference and inference.get("score") is not None:
+        check_score(inference["score"])
     if resume and init_weights:
         raise ValueError("pass either resume (continue a run) or init_weights (warm-start a new run), not both")
     if epochs < 1:

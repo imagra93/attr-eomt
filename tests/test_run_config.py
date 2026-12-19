@@ -50,7 +50,7 @@ def test_the_shipped_template_builds_the_sample_dataset_heads():
     cfg = load_data_config(run, autodownload=False)
     ds = CocoInstanceSeg(cfg["train_images"], cfg["train_json"], imgsz=112, attributes=cfg["attributes"])
     assert [s.name for s in ds.aux_specs] == ["scale", "viewpoint"]
-    assert set(cfg["train"]) >= {"epochs", "imgsz", "batch"} and set(cfg["inference"]) == {"conf_thres", "mask_thresh", "max_det"}
+    assert set(cfg["train"]) >= {"epochs", "imgsz", "batch"} and set(cfg["inference"]) == {"conf_thres", "mask_thresh", "max_det", "score"}
 
 
 def test_the_run_config_picks_the_attributes_that_train_and_how(tmp_path):

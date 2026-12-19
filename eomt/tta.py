@@ -45,7 +45,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from .postprocess import _masks_to_original, aux_result, aux_value_result, boxes_from_masks, query_scores
+from .postprocess import _masks_to_original, aux_result, aux_value_result, boxes_from_masks, is_iou_aware, query_scores
 from .preprocess import preprocess_numpy, preprocess_torch
 
 _AUGMENT_KEYS = {"flip", "scales"}
@@ -174,12 +174,14 @@ def _crop(image: np.ndarray, view: View) -> np.ndarray:
     return np.ascontiguousarray(crop[:, ::-1] if view.flip else crop)
 
 
-def _view_instances(out, b, view, meta, cells, conf_thres, max_det, mask_thresh, embed, flip_perms=None) -> dict | None:
+def _view_instances(out, b, view, meta, cells, conf_thres, max_det, mask_thresh, embed, flip_perms=None,
+                    score="quality", iou_aware=False) -> dict | None:
     """One view's kept queries, their mask logits resampled onto the view's grid ``cells`` (None when it kept none)."""
     mask_logits = out["masks_queries_logits"][b].float()
     quality = out.get("quality_logits")
     scores, classes = query_scores(
-        out["class_queries_logits"][b], mask_logits, None if quality is None else quality[b], mask_thresh
+        out["class_queries_logits"][b], mask_logits, None if quality is None else quality[b], mask_thresh,
+        score=score, iou_aware=iou_aware,
     )
     sel = (scores >= conf_thres).nonzero(as_tuple=True)[0]
     if sel.numel() == 0:
@@ -288,12 +290,14 @@ def predict_views(
     aux_scopes: dict | None = None,
     embed: bool = False,
     device_preprocess: bool = False,
+    score: str = "quality",
 ) -> dict:
     """Instances of the RGB ``image`` ``(H, W, 3)`` uint8, merged over the views of ``cfg``.
 
     Returns the :func:`~eomt.postprocess.postprocess_instance` dict (``boxes`` / ``scores`` / ``classes`` / ``masks``
     and, with attribute heads, ``aux``), plus ``embed`` ``(N, hidden)`` with ``embed=True``. There is no ``query_idx``:
-    a merged instance comes from several queries.
+    a merged instance comes from several queries. ``score``: what each view's queries are kept and merged by
+    (:data:`eomt.config.SCORES`).
 
     On a CUDA model the photo is uploaded once and each view cut, mirrored and resized on the GPU
     (:func:`~eomt.preprocess.preprocess_torch`, the same input as PIL's bit for bit); on a CPU model PIL resizes the
@@ -315,6 +319,7 @@ def predict_views(
     view_cells = [_grid_cells(v.rect, g, hg, wg) for v in views]
 
     flip_perms = {s.name: s.flip_perm() for s in getattr(model, "aux_specs", []) if s.flip_perm() is not None}
+    aware = is_iou_aware(model)
     on_gpu = dev.type == "cuda"
     image_t = None
     if on_gpu or device_preprocess:  # uploaded once; each view cut, mirrored and resized where the model is
@@ -342,7 +347,7 @@ def predict_views(
                 out = model(x)
             for b, (i, (_, meta)) in enumerate(zip(chunk, pre)):
                 inst = _view_instances(out, b, views[i], meta, view_cells[i], conf_thres, max_det, mask_thresh, embed,
-                                       flip_perms)
+                                       flip_perms, score, aware)
                 if inst is not None:
                     inst["view"] = i
                     found.append(inst)

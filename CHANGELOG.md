@@ -36,6 +36,12 @@ it did):
 - **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
   recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
   of 4 photos at 770 px, about 10 % slower.
+- **The score of a detection, by name** (`inference.score`, `predict(score=...)`, `match(score=...)`,
+  `val(score=...)`; default `quality`, as before: the class probability times the mask score): `class` is the class
+  probability alone and `presence` how likely the object is there however good its mask (`2p / (1 + q)` for a model
+  trained with the mask IoU in its class target, the class probability for any other). It is what `conf_thres` cuts
+  and the detections are ranked by, also across the views of `augment` / `tiles`; saved in the checkpoint with the
+  other inference settings. A training run validates, and trains and calibrates its links, with `quality`.
 - **Fix**: the attribute gate's class check (`aux.class_gate`) reads the most likely real class, not "no object".
 
 - **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %

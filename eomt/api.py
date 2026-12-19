@@ -20,7 +20,7 @@ import warnings
 from pathlib import Path
 
 from ._log import LOG
-from .config import INFERENCE_DEFAULTS, SIZES
+from .config import INFERENCE_DEFAULTS, SIZES, check_score
 from .data import CocoValImages, load_data_config
 from .device import resolve_device
 from .model import build_model, load_dinov2_backbone
@@ -80,7 +80,9 @@ def _looks_like_checkpoint(spec: str | Path) -> bool:
 def _inference_kw(model, **given) -> dict:
     """Each setting as the call gives it, else as the checkpoint saved it, else :data:`INFERENCE_DEFAULTS`."""
     saved = getattr(model, "inference", None) or {}
-    return {k: given[k] if given.get(k) is not None else saved.get(k, d) for k, d in INFERENCE_DEFAULTS.items()}
+    kw = {k: given[k] if given.get(k) is not None else saved.get(k, d) for k, d in INFERENCE_DEFAULTS.items()}
+    check_score(kw["score"])
+    return kw
 
 
 def _resolve_imgsz(imgsz: int | None, model) -> int:
@@ -295,7 +297,8 @@ class EoMT:
     def val(self, data: str | Path | None = None, *, batch: int = 4, workers: int = 4, conf_thres: float = 0.0,
             max_det: int = 100, imgsz: int | None = None, augment: bool | dict = False, tiles: bool | int | dict = False,
             attributes: bool = True, multiview: bool | dict = False, run: str | Path | None = None,
-            sets_file: str | Path | None = None, group_by: str | list[str] | None = None) -> dict:
+            sets_file: str | Path | None = None, group_by: str | list[str] | None = None,
+            score: str = "quality") -> dict:
         """Evaluate on a validation split, returning COCO metrics (``segm/*`` and ``bbox/*``; ``bbox/*`` only for the
         detect family) and, for a model with attribute heads, ``aux_acc/<head>`` (accuracy) and ``aux_mae/<head>``
         (regression heads, real units), scored on the same predictions as the mAP.
@@ -303,7 +306,9 @@ class EoMT:
         ``data``: a run config YAML (or ``"coco"``); by default the validation data of the run that trained this model
         (or of ``run``). ``imgsz`` overrides the input size (any multiple of 14). ``augment`` / ``tiles`` evaluate
         with test-time augmentation / tiled inference (instance family, see :mod:`eomt.tta`). ``group_by`` (an image
-        field) adds the mAP per value of the field.
+        field) adds the mAP per value of the field. ``score``: what the detections are ranked by
+        (:data:`~eomt.config.SCORES`, instance family); ``"quality"`` whatever the checkpoint's ``inference`` says, as a
+        training run validates, so that the numbers compare with its ``metrics.csv``.
 
         ``multiview=True`` runs the validation of a multi-view post-training as the trainer runs it, with the same keys
         as its ``metrics.csv`` (without ``val/``): the photos one by one and the sets of photos of each subject, from
@@ -322,6 +327,9 @@ class EoMT:
             val_images, val_json = rc.get("val_images"), rc.get("val_json")
         if not (val_images and val_json):
             raise ValueError("no validation data: pass data=<run config YAML> (the checkpoint records none)")
+        if check_score(score) != "quality" and (multiview or model.family == "detect"):
+            raise ValueError("val(score=...): the photos one by one, instance family (the sets of a multi-view "
+                             "validation are scored as the trainer scores them)")
         if multiview:
             return self._val_sets(rc, multiview, val_images, val_json, batch=batch, workers=workers,
                                   conf_thres=conf_thres, max_det=max_det, imgsz=imgsz, sets_file=sets_file,
@@ -336,7 +344,7 @@ class EoMT:
                                       group_by=group_by)
         return evaluate(model, val_ds, device=dev, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
                         max_det=max_det, amp=True, augment=augment, tiles=tiles, group_by=group_by,
-                        attributes=attributes)
+                        attributes=attributes, score=score)
 
     def _val_sets(self, rc: dict, multiview, val_images, val_json, *, batch, workers, conf_thres, max_det, imgsz,
                   sets_file, group_by) -> dict:
@@ -378,15 +386,18 @@ class EoMT:
     # ---------------------------------------------------------------- predict
     def predict(self, source, *, plot: bool = False, save: str | None = "runs/predict",
                 conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
-                imgsz: int | None = None, batch: int = 8, stream: bool = False, amp: bool | str = "auto",
-                augment: bool | dict = False, tiles: bool | int | dict = False, subject: bool = False,
-                fill: bool = False, **draw):
+                score: str | None = None, imgsz: int | None = None, batch: int = 8, stream: bool = False,
+                amp: bool | str = "auto", augment: bool | dict = False, tiles: bool | int | dict = False,
+                subject: bool = False, fill: bool = False, **draw):
         """Run inference on ``source``: an image file, a folder, a list of files, a PIL image, an RGB ``(H, W, 3)`` uint8
         array or a list of them (:func:`eomt.engine.predict.predict`): one result dict per image, on the CPU
         (``boxes`` / ``scores`` / ``classes`` / ``masks`` and, with attribute heads, ``aux`` / ``aux_values``), or a
         generator of them with ``stream=True``. ``batch`` photos per forward pass, in bf16 where the GPU has it.
-        ``conf_thres`` / ``max_det`` / ``mask_thresh`` left out are the checkpoint's (its run config's ``inference``),
-        else :data:`~eomt.config.INFERENCE_DEFAULTS`; ``imgsz`` the trained size. ``plot=True`` renders every image
+        ``conf_thres`` / ``max_det`` / ``mask_thresh`` / ``score`` left out are the checkpoint's (its run config's
+        ``inference``), else :data:`~eomt.config.INFERENCE_DEFAULTS`; ``imgsz`` the trained size. ``score`` is what
+        ``conf_thres`` cuts and the detections are ranked by (:data:`~eomt.config.SCORES`): ``"quality"``, the class
+        probability times the mask score; ``"class"``, the class probability alone; ``"presence"``, how likely the object
+        is there whatever its mask (instance family; boxes have the class probability). ``plot=True`` renders every image
         under ``save``; ``augment`` / ``tiles`` add test-time augmentation / tiled inference; ``subject=True`` predicts
         the photos of each subject together (a model post-trained with ``multiview``): ``source`` holds one subject's
         photos, or a subfolder per subject; ``fill`` tops a subject's last group up with the photos before it (5 photos
@@ -395,16 +406,17 @@ class EoMT:
         from .engine.predict import predict as _predict
 
         return _predict(self.model, source, plot=plot, save=save,
-                        **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh),
+                        **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
+                                        score=score),
                         imgsz=_resolve_imgsz(imgsz, self.model), batch=batch, stream=stream, amp=amp, augment=augment,
                         tiles=tiles, subject=subject, fill=fill, **draw)
 
     # ------------------------------------------------------------------ match
     def match(self, source: str | Path, *, plot: bool = True, save: str | None = "runs/match",
               conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
-              imgsz: int | None = None, amp: bool | str = "auto", groups: list[list[int]] | None = None,
-              group_by: tuple[str, ...] | str | None = "auto", sim_thres: float | None = None, fill: bool = False,
-              **draw) -> dict:
+              score: str | None = None, imgsz: int | None = None, amp: bool | str = "auto",
+              groups: list[list[int]] | None = None, group_by: tuple[str, ...] | str | None = "auto",
+              sim_thres: float | None = None, fill: bool = False, **draw) -> dict:
         """Which detections across the photos of one subject (a folder) are the same physical instance
         (:func:`eomt.engine.match.match`): one identity per instance, with its members, fused attributes and values.
 
@@ -415,12 +427,14 @@ class EoMT:
         ``group_by`` override them. A cross-view model predicts the photos together, its ``max_views`` at a time
         (``groups`` chooses them, and may repeat a photo as context, e.g. :func:`eomt.engine.predict.similar_groups`;
         ``fill`` tops the default last group up instead of leaving it short). With ``plot``, a grid of the photos
-        colored by identity and a JSON summary are written under ``save``.
+        colored by identity and a JSON summary are written under ``save``. ``conf_thres`` / ``max_det`` /
+        ``mask_thresh`` / ``score`` as in :meth:`predict`.
         """
         from .engine.match import match as _match
 
         return _match(self.model, str(source), plot=plot, save=save,
-                      **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh),
+                      **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
+                                      score=score),
                       imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, groups=groups, group_by=group_by,
                       sim_thres=sim_thres, fill=fill, **draw)
 

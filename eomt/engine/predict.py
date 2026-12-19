@@ -26,8 +26,9 @@ import torch
 from PIL import Image
 
 from .._log import LOG
+from ..config import check_score
 from ..matcher import link_probabilities, mask_boxes
-from ..postprocess import postprocess_detection, postprocess_instance, slice_batch
+from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
 from ..preprocess import decode_image, open_image, orient, preprocess_numpy, preprocess_torch
 from ..serialization import load_model
 from ..tta import TTAConfig, predict_views
@@ -206,31 +207,33 @@ def _inputs(model, images: list, prepared: list | None, sizes: list | None, imgs
     return prepared, sizes
 
 
-def _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh) -> dict:
+def _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh, score="quality") -> dict:
     """Photo ``b`` of a batched forward as a result dict (boxes for the detect family, else masks too)."""
     one = slice_batch(out, b)
-    if getattr(model, "family", "instance") == "detect":
+    if getattr(model, "family", "instance") == "detect":  # boxes have one score: the class probability
         return postprocess_detection(one, conf_thres, size, max_det=max_det, preprocess_meta=meta,
                                      aux_scopes=_aux_scopes(model))
     return postprocess_instance(one, conf_thres, size, max_det=max_det, mask_thresh=mask_thresh, preprocess_meta=meta,
-                                aux_scopes=_aux_scopes(model))
+                                aux_scopes=_aux_scopes(model), score=score, iou_aware=is_iou_aware(model))
 
 
 @torch.no_grad()
 def predict_batch(model, images: list, *, device, imgsz: int, conf_thres: float = 0.3, max_det: int = 100,
                   mask_thresh: float = 0.5, letterbox: bool = True, amp: bool | str = "auto", embed: bool = False,
-                  prepared: list | None = None, sizes: list | None = None, photo_embed: bool = False) -> list[dict]:
+                  prepared: list | None = None, sizes: list | None = None, photo_embed: bool = False,
+                  score: str = "quality") -> list[dict]:
     """Several independent photos (PIL images or RGB arrays) in one forward pass, one result dict per photo (see
     :func:`predict_image`). ``prepared`` (one ``(chw, meta)`` per photo, from
     :func:`eomt.preprocess.preprocess_numpy` or :func:`eomt.preprocess.preprocess_torch`, e.g. already on the GPU)
     skips the preprocessing; ``sizes`` (one ``(w, h)`` per photo) returns the boxes and masks at that size instead of
     the photo's own (e.g. a fixed mask grid). ``photo_embed`` adds ``"photo_embed"`` ``(hidden,)``, the photo's mean
-    final patch token (to compare photos by appearance, :func:`similar_groups`)."""
+    final patch token (to compare photos by appearance, :func:`similar_groups`). ``score``: what ``conf_thres`` cuts and
+    the detections are ranked by (:data:`eomt.config.SCORES`; instance family)."""
     prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
     out = _forward(model, _stack(prepared, device), device, amp)
     results = []
     for b, (size, (_, meta)) in enumerate(zip(sizes, prepared)):
-        res = _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh)
+        res = _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh, score)
         if embed:  # the per-query embedding of each kept detection (raw: normalising is the linker's job)
             res["embed"] = out["query_embed"][b, res["query_idx"]].float().cpu()
         if photo_embed and "photo_embed" in out:
@@ -254,6 +257,7 @@ def predict_image(
     amp: bool | str = "auto",
     augment: bool | dict = False,
     tiles: bool | int | dict = False,
+    score: str = "quality",
 ) -> dict:
     """Run the model on one PIL image (or RGB array) and return a result dict: ``boxes`` (xyxy, original pixels), ``scores``,
     ``classes``, ``masks`` (bool, original resolution; not for the detect family), ``query_idx`` and, with attribute
@@ -264,6 +268,7 @@ def predict_image(
     (test-time augmentation) and ``tiles=True`` runs overlapping native-resolution tiles plus the whole image; the views'
     instances are merged. Each also takes a dict of options (``tiles`` an int tile size); see :mod:`eomt.tta`. Instance
     family only; the result then has no ``query_idx`` and ``embed`` is the score-weighted mean of the merged queries'.
+    ``score``: what ``conf_thres`` cuts and the detections are ranked by (:data:`eomt.config.SCORES`).
     """
     cfg = TTAConfig.resolve(augment, tiles)
     if cfg is not None:
@@ -271,10 +276,10 @@ def predict_image(
             model, _rgb(image), cfg, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det,
             mask_thresh=mask_thresh, letterbox=letterbox, mean=getattr(model, "pixel_mean", None),
             std=getattr(model, "pixel_std", None), amp_dtype=_amp_dtype(device, amp), aux_scopes=_aux_scopes(model),
-            embed=embed,
+            embed=embed, score=score,
         )
     return predict_batch(model, [image], device=device, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det,
-                         mask_thresh=mask_thresh, letterbox=letterbox, amp=amp, embed=embed)[0]
+                         mask_thresh=mask_thresh, letterbox=letterbox, amp=amp, embed=embed, score=score)[0]
 
 
 def link_defaults(model) -> tuple[float, tuple[str, ...] | None]:
@@ -307,10 +312,11 @@ def predict_set(
     amp: bool | str = "auto",
     prepared: list | None = None,
     sizes: list | None = None,
+    score: str = "quality",
 ) -> list[dict]:
     """Predict photos (PIL images or RGB arrays) of ONE subject in one forward pass: with cross-view sublayers the
     queries of each photo take what the others show (at most :func:`max_views` photos); a model without them predicts
-    each photo alone. ``prepared`` and ``sizes`` as in :func:`predict_batch`.
+    each photo alone. ``prepared``, ``sizes`` and ``score`` as in :func:`predict_batch`.
 
     ``model`` may be a wrapper of the network (e.g. one rescoring its outputs) whose ``forward`` passes ``set_ids`` on
     and keeps ``query_embed`` / ``masks_queries_logits`` in its output.
@@ -328,7 +334,7 @@ def predict_set(
     out = _forward(model, _stack(prepared, device), device, amp, set_ids=torch.zeros(len(images), dtype=torch.long))
     results = []
     for b, (size, (_, meta)) in enumerate(zip(sizes, prepared)):
-        res = _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh)
+        res = _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh, score)
         q = res["query_idx"].to(out["query_embed"].device)
         res["embed"] = out["query_embed"][b, q].float().cpu()
         res["link_box"] = mask_boxes(out["masks_queries_logits"][b, q]).cpu()
@@ -485,12 +491,13 @@ def predict_subject(
     fill: bool = False,
     prepared: list | None = None,
     sizes: list | None = None,
+    score: str = "quality",
 ) -> list[dict] | dict:
     """Predict every photo (PIL images or RGB arrays) of one subject, any number of them, together with other photos of
     it: grouped by :func:`subject_groups` (``groups`` gives them, e.g. each overview with the close-ups it shows, or
     :func:`similar_groups`; by default consecutive photos, ``fill`` topping the last group up), one :func:`predict_set`
     per group. A photo in several groups gets its result from the first (:func:`group_owners`). Returns one result per
-    photo, in input order. ``prepared`` / ``sizes``: one per photo, as in :func:`predict_batch`.
+    photo, in input order. ``prepared`` / ``sizes``: one per photo, and ``score``, as in :func:`predict_batch`.
 
     ``identities=True`` also links the detections of every photo with those of every other, across the groups too
     (:func:`link_results`), and returns ``{"images": [one result per photo, each with "identity_ids"], "identities":
@@ -502,7 +509,7 @@ def predict_subject(
     results: list[dict | None] = [None] * len(images)
     sets = subject_groups(model, len(images), groups, fill=fill)
     kw = dict(device=device, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
-              letterbox=letterbox, amp=amp)
+              letterbox=letterbox, amp=amp, score=score)
     pick = lambda seq, group: None if seq is None else [seq[i] for i in group]  # noqa: E731
     for group in sets:
         res = predict_set(model, [images[i] for i in group], prepared=pick(prepared, group), sizes=pick(sizes, group),
@@ -562,6 +569,7 @@ def predict(
     conf_thres: float = 0.3,
     max_det: int = 100,
     mask_thresh: float = 0.5,
+    score: str = "quality",
     device: str = "auto",
     imgsz: int | None = None,
     batch: int = 8,
@@ -589,21 +597,23 @@ def predict(
     tiled inference (one photo at a time). ``subject=True`` predicts the photos of each subject together
     (:func:`predict_subject`, for a model post-trained with ``multiview``): the photos of ``source`` are one subject and
     each of its subfolders is another, whose annotated images keep the subfolder under ``save``; ``fill`` tops each
-    subject's last group up with the photos before it (:func:`subject_groups`).
+    subject's last group up with the photos before it (:func:`subject_groups`). ``score``: what ``conf_thres`` cuts and
+    the detections are ranked by (:data:`eomt.config.SCORES`: ``"quality"``, ``"class"`` or ``"presence"``).
     """
     if subject and (augment or tiles):
         raise ValueError("predict(subject=True) predicts the photos together, without augment / tiles.")
+    check_score(score)
     if isinstance(model, (str, Path)):
         model = load_model(model, device=device)
     gen = _predict_iter(model, source, plot=plot, save=save, conf_thres=conf_thres, max_det=max_det,
-                        mask_thresh=mask_thresh, imgsz=imgsz, batch=batch, amp=amp, augment=augment, tiles=tiles,
+                        mask_thresh=mask_thresh, score=score, imgsz=imgsz, batch=batch, amp=amp, augment=augment, tiles=tiles,
                         subject=subject, fill=fill, alpha=alpha, draw_boxes=draw_boxes, show_scores=show_scores,
                         color_by=color_by, verbose=verbose)
     return gen if stream else list(gen)
 
 
-def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh, imgsz, batch, amp, augment, tiles,
-                  subject, fill, alpha, draw_boxes, show_scores, color_by, verbose):
+def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh, score, imgsz, batch, amp, augment,
+                  tiles, subject, fill, alpha, draw_boxes, show_scores, color_by, verbose):
     dev = next(model.parameters()).device
     imgsz = int(imgsz if imgsz is not None else model.image_size)
     letterbox = bool(getattr(model, "preprocess_letterbox", True))
@@ -618,7 +628,7 @@ def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh
     on_disk = isinstance(source, (str, Path))
     root = (Path(source) if Path(source).is_dir() else Path(source).parent) if on_disk else None
     kw = dict(device=dev, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
-              letterbox=letterbox, amp=amp)
+              letterbox=letterbox, amp=amp, score=score)
 
     # A CUDA model gets the files' inputs prepared on its GPU, on a stream of their own (beside the forwards)
     stream = torch.cuda.Stream(dev) if dev.type == "cuda" and not tta else None

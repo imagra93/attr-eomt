@@ -188,7 +188,7 @@ attributes:                              # which attributes get a head, and how 
 
 train: {epochs: 12, batch: 4, imgsz: 644}
 aug: {min_scale: 0.4, max_scale: 1.6}
-inference: {conf_thres: 0.3}             # saved with the model: the defaults of predict() / match()
+inference: {conf_thres: 0.3}             # saved with the model: the defaults of predict() / match() (also `score`)
 ```
 
 | section | what it holds (`eomt.engine.train`) |
@@ -387,9 +387,26 @@ m.predict("photo.jpg", augment={"flip": True})             # test-time augmentat
 m.save("best_bf16.pt", dtype="bf16")                       # half the file, the same scores
 ```
 
-`conf_thres`, `max_det` and `mask_thresh` default to the checkpoint's `inference` settings. Masks come back at the
-photo's resolution; the network runs in bf16 on a GPU (`amp=False`: fp32). What the library reports goes to the
+`conf_thres`, `max_det`, `mask_thresh` and `score` default to the checkpoint's `inference` settings. Masks come back
+at the photo's resolution; the network runs in bf16 on a GPU (`amp=False`: fp32). What the library reports goes to the
 standard `eomt` logger (stdout): `logging.getLogger("eomt").setLevel(logging.WARNING)` silences it.
+
+`score` names the number `conf_thres` cuts and the detections are ranked by:
+
+| `score` | what it is |
+|---|---|
+| `quality` (default) | the class probability times the mask score (the predicted mask IoU; without the quality head, the mask's mean probability): the better masks first, which is what COCO mAP rewards |
+| `class` | the class probability alone |
+| `presence` | how likely the object is there, however good its mask: for a model trained with the mask IoU in its class target (`iou_aware_cls`, the default) the class probability with the predicted IoU taken back out, `2p / (1 + q)`; for a model trained without it (or with `mal_gamma`, or without the quality head), the class probability |
+
+```python
+m.predict("photo.jpg", score="presence", conf_thres=0.5)   # is the object there? (a threshold of its own)
+```
+
+`presence` suits a yes / no decision (does the photo show one at all?), where a true object with a rough mask should
+not lose to a false one with a neat mask. A threshold tuned for one score does not carry over to another. A run config
+saves it with the model (`inference: {score: presence, conf_thres: 0.5}`); validation and the training of the links
+score with `quality` (`val(score=...)` scores the photos with another).
 
 ### TensorRT
 

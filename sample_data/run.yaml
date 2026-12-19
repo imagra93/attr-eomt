@@ -66,3 +66,4 @@ inference:
   conf_thres: 0.3
   mask_thresh: 0.5
   max_det: 100
+  score: quality                   # what conf_thres cuts: quality (class probability x mask score) | class | presence

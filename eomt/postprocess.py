@@ -16,6 +16,8 @@ import math
 import torch
 import torch.nn.functional as F  # noqa: N812
 
+from .config import check_score
+
 #: Bytes of float32 full-resolution mask logits upsampled at once (the masks are binarized chunk by chunk).
 _UPSAMPLE_BUDGET = 1 << 28
 
@@ -220,11 +222,31 @@ def slice_batch(output: dict, b: int) -> dict:
     }
 
 
-def query_scores(class_logits, mask_logits, quality_logits, mask_thresh: float = 0.5):
-    """Per-query ``(scores, classes)`` ``(Q,)`` of one image: the best non-background class probability times the mask
-    score, from ``class_logits`` ``(Q, C+1)``, ``mask_logits`` ``(Q, h, w)`` and ``quality_logits`` ``(Q,)`` or None."""
+def is_iou_aware(model) -> bool:
+    """Whether ``model`` was trained with the class target ``(1 + mask IoU) / 2`` (``iou_aware_cls``): what the
+    ``presence`` score takes back out (:func:`query_scores`). False for a model, or a wrapper of one, that does not
+    say, and for one trained with the MAL class loss (``mal_gamma``), whose target ``IoU ** gamma`` has no floor to
+    divide by: its ``presence`` is the class probability."""
+    weights = getattr(model, "loss_weights", None) or {}
+    return bool(weights.get("iou_aware_cls", False)) and not float(weights.get("mal_gamma", 0.0) or 0.0) > 0
+
+
+def query_scores(class_logits, mask_logits, quality_logits, mask_thresh: float = 0.5, score: str = "quality",
+                 iou_aware: bool = False):
+    """Per-query ``(scores, classes)`` ``(Q,)`` of one image, from ``class_logits`` ``(Q, C+1)``, ``mask_logits``
+    ``(Q, h, w)`` and ``quality_logits`` ``(Q,)`` or None. ``score`` (:data:`eomt.config.SCORES`): ``"quality"``, the
+    best non-background class probability times the mask score; ``"class"``, that probability alone; ``"presence"``,
+    how likely the object is there whatever its mask: ``2p / (1 + q)`` (at most 1) for a model trained with the class
+    target ``(1 + mask IoU) / 2`` (``iou_aware``, :func:`is_iou_aware`) that predicts that IoU (``q``), the class
+    probability for any other."""
     # Last column is the "no-object" class — drop it.
     cls_scores, classes = class_logits.float().softmax(dim=-1)[:, :-1].max(dim=-1)  # (Q,)
+    if check_score(score) != "quality":
+        if score == "presence" and iou_aware and quality_logits is not None:
+            # the class target of a matched query was (1 + IoU) / 2: dividing by it with the predicted IoU leaves
+            # the probability that there is an object at all
+            cls_scores = (2.0 * cls_scores / (1.0 + quality_logits.float().sigmoid())).clamp(max=1.0)
+        return cls_scores, classes
 
     # Mask2Former-style score: weight the class confidence by mask "objectness"
     # (mean sigmoid over the binarized region), computed on the low-res logits.
@@ -249,13 +271,16 @@ def postprocess_instance(
     min_mask_area: float = 0.0,
     preprocess_meta: dict | None = None,
     aux_scopes: dict | None = None,
+    score: str = "quality",
+    iou_aware: bool = False,
 ) -> dict:
     """Convert raw EoMT output to the canonical instance-seg dict.
 
     Args:
         output: ``{"masks_queries_logits": (1, Q, h, w),
                    "class_queries_logits": (1, Q, C+1)}``.
-        conf_thres: minimum class confidence to keep a query.
+        conf_thres: minimum score to keep a query.
+        score, iou_aware: what the score is (:func:`query_scores`).
         original_size: ``(width, height)`` of the source image.
         max_det: cap on returned instances; they are returned highest score first.
         mask_thresh: sigmoid threshold for binarizing masks.
@@ -279,7 +304,8 @@ def postprocess_instance(
     aux_values = output.get("aux_queries_values")  # {name: (1, Q)} real values of the regression heads, or None
     quality = output.get("quality_logits")
     scores, classes = query_scores(
-        output["class_queries_logits"][0], mask_logits, None if quality is None else quality[0], mask_thresh
+        output["class_queries_logits"][0], mask_logits, None if quality is None else quality[0], mask_thresh,
+        score=score, iou_aware=iou_aware,
     )
 
     orig_w, orig_h = original_size

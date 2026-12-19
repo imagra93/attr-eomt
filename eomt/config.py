@@ -26,9 +26,24 @@ from dataclasses import dataclass, field
 DEFAULT_IMAGE_SIZE = 644
 #: DINOv2 / EoMT patch size.
 PATCH_SIZE = 14
+#: What a detection's score can be (``inference.score``): the number ``conf_thres`` cuts and the detections are ranked
+#: by. ``quality``: the class probability times the mask score (the predicted mask IoU of a model with the quality
+#: head, else the mask's mean probability), which ranks the better masks first (what COCO mAP rewards). ``class``: the
+#: class probability alone. ``presence``: how likely it is that the object is there, however good its mask: for a
+#: model whose class target carries the mask IoU (``iou_aware_cls``: ``(1 + IoU) / 2``) and that predicts it, the class
+#: probability with the predicted IoU taken back out, ``2p / (1 + q)``; for any other model (trained without it, with
+#: the MAL class loss or without the quality head) the class probability.
+SCORES = ("quality", "class", "presence")
 #: The inference settings a run config may save in a checkpoint (``inference:``), with the defaults of predict() /
-#: track() for a checkpoint that saves none.
-INFERENCE_DEFAULTS = {"conf_thres": 0.3, "max_det": 100, "mask_thresh": 0.5}
+#: match() for a checkpoint that saves none.
+INFERENCE_DEFAULTS = {"conf_thres": 0.3, "max_det": 100, "mask_thresh": 0.5, "score": "quality"}
+
+
+def check_score(score: str) -> str:
+    """``score`` if it names one of :data:`SCORES` (a ``ValueError`` otherwise)."""
+    if score not in SCORES:
+        raise ValueError(f"score={score!r}: one of {', '.join(SCORES)}")
+    return score
 
 
 @dataclass
