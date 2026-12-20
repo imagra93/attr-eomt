@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.3.0 (unreleased)
 
 New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as
 it did):
