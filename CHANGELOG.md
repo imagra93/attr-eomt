@@ -8,9 +8,9 @@ it did):
 - **`torch.compile`** (`train(compile=True)`, on a GPU): the blocks a step repeats are compiled in place
   (`EoMTModel.compile_blocks()`); the checkpoints are the same. On an RTX 5090: 8-11 % per step in `scripts/bench.py`,
   4 % with real photos (the first steps of each input shape are slower).
-- **Cross-view attention in the trunk for a new multi-view post-training** (`multiview.trunk`, default 4: after the 4
-  ViT blocks right below the queries, blocks 16-19 of L; `0`: none). A post-training from a checkpoint with cross-view
-  attention keeps its own.
+- **Cross-view attention in the trunk for a new multi-view post-training, as an option** (`multiview.trunk`, default
+  `0`: none; `4`: after the 4 ViT blocks right below the queries, blocks 16-19 of L). A post-training from a checkpoint
+  with cross-view attention keeps its own. Not a default: no full-length training has shown it better yet.
 - **Multi-image augmentations only in the first part of the training** (`aug.multi_until`, default 0.5: DEIM): with
   `aug.mosaic_prob` / `copy_paste_prob` / `mixup_prob` set, they stop after that share of the epochs, and the photos
   are seen as they are for the rest. The trainer moves `TrainAugment.progress` on at each epoch, in shared memory so
@@ -23,8 +23,9 @@ it did):
   copy: DEIM's is a BCE on the sigmoid scores whose negatives are weighted by the detached score alone; here it is the
   softmax CE, the weight keeps its gradient and it multiplies `no_object_weight`.
 - **Set matcher**: relative positions in the attention within a photo (2D rotary on the box centres, LightGlue; no
-  parameters: `multiview.match_rel_pos`, on for a new matcher, off for one trained without them) and its loss on every
-  layer (`multiview.match_deep`, LightGlue's deep supervision); the links still read the last layer.
+  parameters: `multiview.match_rel_pos`, on for a new matcher, off for one trained without them) and, as an option,
+  its loss on every layer (`multiview.match_deep`, LightGlue's deep supervision, off by default: not shown better in a
+  full-length training yet); the links still read the last layer.
 - **Loss weights of its own for a multi-view post-training** (`multiview.loss_weights`, default none: its
   checkpoint's, as before): the keys given replace the checkpoint's in a new post-training, e.g.
   `{iou_aware_cls: false}` for a class target without the mask overlap. They act on what `multiview.trainable` trains,

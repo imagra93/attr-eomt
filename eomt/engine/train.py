@@ -289,9 +289,10 @@ class MultiviewConfig:
     (:class:`~eomt.data.subjects.SubjectSetConfig`; its ``max_views`` is the most photos predicted together).
     ``val_sets``: a file of fixed validation sets (every run writes its own as ``val_sets.json``), to score runs on the
     same sets. ``trunk``: cross-view sublayers in the trunk too (patches only), after the ``trunk`` ViT blocks right below
-    the queries (an int; blocks 16-19 of L by default) or after the blocks listed; 0 or ``[]``: none. It applies to a
-    post-training from a checkpoint without cross-view attention: one with it keeps its own. ``match_deep``: the set
-    matcher's loss on every one of its layers, not only the last (LightGlue). ``match_rel_pos``: relative positions in
+    the queries (an int: 4 is blocks 16-19 of L) or after the blocks listed; 0 or ``[]``, the default: none. It applies
+    to a post-training from a checkpoint without cross-view attention: one with it keeps its own. ``match_deep``: the
+    set matcher's loss on every one of its layers, not only the last (LightGlue); off by default. Both are options: no
+    full-length training has shown them better yet. ``match_rel_pos``: relative positions in
     a new set matcher's attention within a photo (:data:`~eomt.matcher.DEFAULT_MATCHER`); a checkpoint's matcher keeps
     its own. ``loss_weights``: a post-training trains with the loss weights of its checkpoint (the ``model`` section's
     are not read); the keys given here replace them in a new one, e.g. ``{"iou_aware_cls": False}`` for a class target
@@ -308,8 +309,8 @@ class MultiviewConfig:
     trainable: str | dict = "new"
     sets: SubjectSetConfig | dict = field(default_factory=SubjectSetConfig)
     val_sets: str | None = None
-    trunk: int | list[int] = 4
-    match_deep: bool = True
+    trunk: int | list[int] = 0
+    match_deep: bool = False
     match_rel_pos: bool = True
     loss_weights: dict | None = None
 

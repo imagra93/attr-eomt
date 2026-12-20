@@ -1,6 +1,6 @@
-"""The training defaults added after 3.2.0, each on and checked: the trunk's cross-view sublayers of a new post-training,
-torch.compile, mosaic and copy-paste in the first half, the MAL class loss, the set matcher's relative positions and
-per-layer loss; and the checkpoints from before them load and train as they did."""
+"""The training defaults and options added after 3.2.0, each on and checked: the trunk's cross-view sublayers of a new
+post-training, torch.compile, mosaic and copy-paste in the first half, the MAL class loss, the set matcher's relative
+positions and per-layer loss; and the checkpoints from before them load and train as they did."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _model(**kw):
 
 
 def test_a_new_post_training_puts_cross_view_after_the_blocks_right_below_the_queries():
-    assert MultiviewConfig().trunk == 4
+    assert MultiviewConfig().trunk == 0 and MultiviewConfig().match_deep is False  # options, off until a full run shows a gain
     m = _model(xview={"trunk": 2})
     first = m.config.num_hidden_layers - m.config.num_blocks
     assert m.xview_cfg["trunk"] == [first - 2, first - 1]  # recorded as the blocks, as the checkpoint keeps it
