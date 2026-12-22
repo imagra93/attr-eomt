@@ -46,7 +46,9 @@ it did):
     photos beside it. A checkpoint trained on squares keeps them, and so does a training that starts from it unless
     `rect=True`: without their padding it loses mAP.
   - TensorRT: an engine for 4:3, 16:9, 3:4 and square inputs, instead of one (each holds its own weights); a photo of
-    another shape goes in the smallest that holds it.
+    another shape goes in the smallest that holds it. The photos of a set (`compile(sets=True)`) take an engine of the
+    ViT blocks before the queries for each shape, and the rest of their pass runs in PyTorch: 25 % less time for a set
+    of 4 (L, 644 px, RTX 3090), where the engines of a whole set of squares save more.
   - Instance family with the built-in augmentation; the detect family keeps square inputs.
 - **A new model can start from EoMT trained on COCO** (`pretrained: coco`, `EoMT("l", pretrained="coco")`; default: the
   DINOv2 backbone alone, as before): the authors' weights of each size on the Hugging Face Hub, or any EoMT in Hugging

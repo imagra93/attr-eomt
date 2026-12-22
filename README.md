@@ -434,7 +434,8 @@ m = EoMT("best.pt")
 m.compile()                              # engines for one photo and batches of 2-8 at the trained size
 m.predict("folder/")                     # the same calls; the network passes run in TensorRT
 m.compile(tiles=True, max_image_side=2048)   # + the passes tiled inference makes on photos up to that side
-m.compile(sets=True)                     # a multiview model: sets of 2 to max_views photos (trunk + head engines)
+m.compile(sets=True)                     # a multiview model: sets of 2 to max_views photos (trunk + head engines; with
+                                         # rectangular inputs, a trunk engine per shape and the rest of the pass in PyTorch)
 m.uncompile()                            # back to PyTorch
 ```
 

@@ -393,6 +393,58 @@ def test_a_model_of_rectangular_inputs_has_an_engine_per_shape(fake, tmp_path):
     assert [tuple(x.shape[-2:]) for _, x, _ in rect_inputs(torch.zeros(1, 3, 644, 644), metas[2:3], net)] == [(644, 364)]
 
 
+def test_the_photos_of_a_set_each_take_the_engine_of_their_shape(monkeypatch, tmp_path):
+    """A model of rectangular inputs with cross-view attention: the ViT below the queries in an engine per shape, one photo
+    at a time, whatever the set's size; a shape without an engine, and the rest of the pass, in PyTorch."""
+    from eomt import build_model
+    from eomt.engine.predict import predict_set
+
+    torch.manual_seed(0)
+    net = build_model("s", nc=2, imgsz=112, xview={"max_views": 4}, matcher={}).eval()
+    net.init_xview()
+    net.rect, ran = True, []
+    canvases = [(84, 112), (112, 84), 112]
+    shapes = plan(net, 112, set_sizes=(2, 3, 4))
+    assert shapes == [*(EngineShape(c) for c in canvases), *(EngineShape(c, trunk=True) for c in canvases)]
+    assert [str(s) for s in shapes[3:]] == ["112x84px in a set", "84x112px in a set", "112px in a set"]
+    with pytest.raises(ValueError):
+        EngineShape(112, max_batch=2, trunk=True)
+
+    def compile(module, **kw):  # noqa: A001 - the "engine": the float16 module itself
+        name = type(module).__name__
+
+        def engine(x):
+            ran.append((name, x.dtype, tuple(x.shape)))
+            return module(x)
+        return engine
+
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(
+        compile=compile, Input=lambda **kw: kw, __version__=torch.__version__))
+    monkeypatch.setattr(trt, "available", lambda device: (True, ""))
+    x, own = torch.randn(4, 3, 112, 112), [(84, 112), (112, 84), (84, 112), (112, 56)]
+    ids = torch.zeros(4, dtype=torch.long)
+    with torch.no_grad():
+        want = net(x, set_ids=ids, canvas=own)
+        report = install(net, shapes, cache_dir=tmp_path)
+        assert len(report["engines"]) == 6 and not report["refused"] and not report["failed"], report
+        ran.clear()
+        got = net(x, set_ids=ids, canvas=own)
+        assert ran == [("_Trunk", torch.float16, (1, 3, *hw)) for hw in ((84, 112), (84, 112), (112, 84))]  # none of 112 x 56
+        assert report["passes"] == {"tensorrt": 1, "pytorch": 0}
+        assert engine_gap(want, got) < trt.MAX_GAP and trt.mask_gap(want, got) < trt.MAX_MASK_GAP
+        assert got["masks_queries_logits"].dtype == want["masks_queries_logits"].dtype
+        net(x[:1], set_ids=ids[:1], canvas=own[3:])  # no engine of its shape: PyTorch
+        assert report["passes"] == {"tensorrt": 1, "pytorch": 1}
+        ran.clear()
+        photo = torch.zeros(90, 120, 3, dtype=torch.uint8).numpy()
+        predict_set(net, [photo], device="cpu", imgsz=112)  # a photo alone: the whole model's engine
+        predict_set(net, [photo, photo.transpose(1, 0, 2)], device="cpu", imgsz=112)
+        assert [(name, shape[-2:]) for name, _, shape in ran] == [
+            ("EoMTModel", (84, 112)), ("_Trunk", (84, 112)), ("_Trunk", (112, 84))]
+    uninstall(net)
+    assert "forward" not in vars(net)
+
+
 def test_the_gap_is_the_class_logits_share_and_nan_when_not_finite():
     ref = {"class_queries_logits": torch.full((1, 4, 3), 10.0), "masks_queries_logits": torch.zeros(1, 4, 8, 8)}
     out = {"class_queries_logits": torch.full((1, 4, 3), 10.5), "masks_queries_logits": torch.zeros(1, 4, 8, 8)}
@@ -528,3 +580,23 @@ def test_cross_view_pool_ceil_mode_only_when_it_matters():
     with torch.no_grad():
         out = model(torch.randn(2, 3, 238, 238), one_set=True)
     assert torch.isfinite(out["class_queries_logits"]).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("torch_tensorrt") is None,
+                    reason="needs a GPU and torch-tensorrt")
+def test_real_trunk_engines_of_a_set_in_its_own_shapes(tmp_path):
+    ok, why = trt.available("cuda")
+    if not ok:
+        pytest.skip(why)
+    model = _live(ARCHS[1]).cuda()
+    x, ids, canvas = torch.randn(3, 3, 224, 224, device="cuda"), torch.zeros(3, dtype=torch.long), [(168, 224), (224, 168), (224, 224)]
+    low = copy.deepcopy(model).half()
+    with torch.no_grad():
+        ref = low(x.half(), set_ids=ids, canvas=canvas)
+        report = install(model, [EngineShape(c, trunk=True) for c in canvas], cache_dir=tmp_path)
+        assert len(report["engines"]) == 3 and not report["refused"], report
+        with torch.autocast("cuda", torch.bfloat16):
+            out = model(x, set_ids=ids, canvas=canvas)
+    assert report["passes"] == {"tensorrt": 1, "pytorch": 0}
+    assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
+    assert trt.other_gap(ref, out) < trt.MAX_OTHER_GAP
