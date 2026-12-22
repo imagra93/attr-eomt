@@ -72,3 +72,22 @@ def test_train_on_two_gpus(tmp_path):
     assert (args["gpus"], args["accum"], args["effective_batch"]) == (2, 2, 4)
     assert len(rows) == 1 and rows[0]["val/segm/mAP"] != "nan"  # the main process got the gathered val metrics
     assert result["last"] == str(run / "weights" / "last.pt") and (run / "weights" / "last.pt").is_file()
+
+
+def test_rectangular_inputs_and_a_resume_within_an_epoch_on_two_gpus(tmp_path):
+    from test_rect import _data
+
+    from eomt.engine.train import train
+
+    images, ann = (str(p) for p in _data(tmp_path / "data"))
+    kw = dict(train_images=images, train_json=ann, val_images=images, val_json=ann, device="0,1", size="s", imgsz=112,
+              batch=1, nominal_batch=4, epochs=2, workers=1, pretrained=False, rect=True, seed=0, compile=False,
+              optim={"warmup_steps": (1, 1)}, project=str(tmp_path / "runs"))
+    first = train(**kw, stop_after_epochs=1, name="a")
+    state = torch.load(first["last"], weights_only=True)
+    assert state["step"] == [0, 6] and state["rect"]  # 13 photos, 2 at each step
+    torch.save({**state, "epoch": -1, "step": [4, 6]}, tmp_path / "last.pt")  # as one saved within the first epoch
+    train(**{**kw, "seed": None}, resume=str(tmp_path / "last.pt"), name="b")
+    with (tmp_path / "runs" / "b" / "metrics.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert [r["epoch"] for r in rows] == ["0", "1"] and all(float(r["train/loss"]) > 0 for r in rows)

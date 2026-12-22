@@ -37,7 +37,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import BatchSampler, ConcatDataset, DataLoader, DistributedSampler, RandomSampler
+from torch.utils.data import ConcatDataset, DataLoader
 
 from .._log import LOG
 from ..aux_cls import aux_loss, gate_indices, xview_attention_loss
@@ -72,7 +72,8 @@ from ..serialization import (
     save_checkpoint,
     wrap_checkpoint,
 )
-from .distributed import is_main, launch, rank, sum_over_processes, world_size
+from .batches import Batches, Seeded
+from .distributed import broadcast, is_main, launch, rank, sum_over_processes, world_size
 from .validate import (
     _SEGM_KEYS,
     LOADER_TIMEOUT,
@@ -753,6 +754,7 @@ class _CsvLogger:
     def __init__(self, path: Path, fields: list[str]):
         self.path = path
         self.fields = fields
+        self.epochs: set[int] | None = None  # those of a run that goes on in its own folder
         if not path.exists() or path.stat().st_size == 0:
             with path.open("w", newline="") as f:
                 csv.writer(f).writerow(fields)
@@ -760,11 +762,16 @@ class _CsvLogger:
         with path.open(newline="") as f:
             reader = csv.DictReader(f)
             old, rows = reader.fieldnames or [], list(reader)
+        self.epochs = {int(r["epoch"]) for r in rows if (r.get("epoch") or "").isdigit()}
         if old != fields:
             with path.open("w", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(fields)
                 w.writerows([[r.get(k) if r.get(k) not in (None, "") else float("nan") for k in fields] for r in rows])
+
+    def lacks(self, epoch: int) -> bool:
+        """Whether the file was there before and has no row of ``epoch``: the run was cut short before its end."""
+        return self.epochs is not None and epoch not in self.epochs
 
     def append(self, row: dict):
         with self.path.open("a", newline="") as f:
@@ -863,55 +870,6 @@ def _save_epoch_set(save_epochs, epochs: int) -> set[int]:
     if bad:
         raise ValueError(f"save_epochs: {bad} outside the run's epochs 0-{epochs - 1} (numbered from 0)")
     return out
-
-
-class _RectBatches:
-    """The batches of a dataset of rectangular inputs (``canvas``, each photo's ``(height, width)``), in an order drawn
-    from the seed and :attr:`epoch` alike in every process. ``batch`` photos per process of one shape at each step, the
-    same shape on every GPU. The few left over at the end of an epoch (less than one step per shape) go together, padded
-    (:func:`~eomt.data.collate_train`): as many batches as without the shapes."""
-
-    def __init__(self, canvas, batch: int, *, seed: int, drop_last: bool):
-        self.keys, self.step, self.seed, self.drop_last, self.epoch = \
-            [tuple(c) for c in canvas.tolist()], batch * world_size(), seed, drop_last, 0
-
-    def __len__(self) -> int:
-        return len(self.keys) // self.step if self.drop_last else math.ceil(len(self.keys) / self.step)
-
-    def __iter__(self):
-        rng = random.Random(f"{self.seed}-{self.epoch}")
-        steps, waiting = [], {}
-        for i in rng.sample(range(len(self.keys)), len(self.keys)):
-            same = waiting.setdefault(self.keys[i], [])
-            same.append(i)
-            if len(same) == self.step:
-                steps.append(waiting.pop(self.keys[i]))
-        rest = [i for key in sorted(waiting) for i in waiting[key]]
-        steps += [rest[k:k + self.step] for k in range(0, len(rest), self.step)]
-        steps = steps[:len(self)]  # drop_last: the last, incomplete one
-        rng.shuffle(steps)
-        world = world_size()
-        for step in steps:  # an incomplete one (no drop_last): some photos twice, so that every process has as many
-            yield (step * world)[:math.ceil(len(step) / world) * world][rank()::world]
-
-
-class _SizedBatches:
-    """The batches of ``sampler`` with an input size each, for a dataset made of ``n`` items repeated once per size
-    (``ConcatDataset`` of :meth:`~eomt.data.CocoInstanceSeg.at_imgsz` views): every index of a batch moves to the view
-    drawn with probability ``shares[k]``. The draws depend on the seed and :attr:`epoch` only, so every process has the
-    same size at the same step."""
-
-    def __init__(self, sampler, n: int, shares: list[float], seed: int):
-        self.sampler, self.n, self.shares, self.seed, self.epoch = sampler, n, shares, seed, 0
-
-    def __len__(self) -> int:
-        return len(self.sampler)
-
-    def __iter__(self):
-        rng = random.Random(f"{self.seed}-{self.epoch}")
-        for idx in self.sampler:
-            k = rng.choices(range(len(self.shares)), self.shares)[0]
-            yield [i + k * self.n for i in idx]
 
 
 def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
@@ -1024,6 +982,7 @@ def train(
     keep_empty: bool = False,
     stop_after_epochs: int | None = None,
     save_epochs: int | list[int] | None = None,
+    save_minutes: float | None = 30,
     logger: str = "none",
     model: ModelConfig | dict | None = None,
     optim: OptimConfig | dict | None = None,
@@ -1044,7 +1003,10 @@ def train(
     all but its classes (or a Hub repository or folder of another EoMT in Hugging Face's format:
     :func:`eomt.model.load_pretrained`); ``False``, random. ``init_weights`` warm-starts from a checkpoint instead
     (weights only, a new run from epoch 0); ``resume`` continues a run from its ``last.pt`` exactly (epoch, optimizer,
-    schedule, EMA, best). The two exclude each other, and both keep their checkpoint's size, family and input size.
+    schedule, EMA, best, random numbers), from the middle of an epoch too: what it sees next are the photos and
+    augmentations it would have seen. The two exclude each other, and both keep their checkpoint's size, family and input
+    size. ``seed`` fixes the initial weights, the order of the photos and each one's augmentation, whatever the number of
+    ``workers``; a resume keeps its run's.
 
     ``imgsz_mix`` trains part of the batches at other input sizes, with the same augmentation settings: ``{966: 0.33}``
     makes a third of them 966 px, the rest ``imgsz`` (for a model also run larger, as ``augment=True`` does). Validation
@@ -1068,8 +1030,9 @@ def train(
     770 px), about 10 % slower.
 
     The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``
-    and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written before each validation, so a crash
-    there costs only the validation), ``best.pt`` (the EMA weights, mask-free, of the best validation on
+    and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written every ``save_minutes`` within an epoch,
+    None: never, and before each validation: a run cut short, by a reboot for example, loses no more than that, and a
+    resume starts by a validation that was cut short), ``best.pt`` (the EMA weights, mask-free, of the best validation on
     ``val.best_key``; only once the masked-attention annealing is over, so it runs as predict runs it) and, once the
     schedule is complete, ``final.pt`` (the last epoch's EMA weights, mask-free, LoRA merged: the checkpoint to deploy
     when the last epoch, not the best validation, is the rule). ``save_epochs``
@@ -1201,32 +1164,26 @@ def train(
     LOG.info(f"[data] {nc} classes" + ("; attribute heads: " + "; ".join(_head_banner(s, names, train_ds) for s in aux_specs)
                                     if aux_specs else ""))
     drop_last = len(train_ds) >= batch * world  # a dataset smaller than one batch trains on a partial one
-    sampler = (DistributedSampler(train_ds, shuffle=True, seed=seed or 0, drop_last=drop_last)
-               if world > 1 and not rect else None)
-    # with a seed, the loader draws from its own RNG (the photo order without DDP, the workers' augmentation seeds), not
-    # from the global one the model's init has consumed: every architecture sees the same photos and augmentations
-    loader_rng = torch.Generator().manual_seed(seed + rank()) if seed is not None else None
-    sized = rects = None
-    if rect:  # each batch from the photos of one shape
-        rects = _RectBatches(train_ds.canvas, batch, seed=seed or 0, drop_last=drop_last)
-        shapes = Counter(rects.keys)
+    # the seed of what the run sees (the order of the photos, their augmentations): a resume keeps its run's; without a
+    # seed, one of its own
+    data_seed = (resume_ckpt or {}).get("data_seed")
+    if data_seed is None:
+        data_seed = seed if seed is not None else broadcast(random.SystemRandom().randrange(2**31))
+    if rect:
+        shapes = Counter(tuple(c) for c in train_ds.canvas.tolist())
         patches = sum(n * h * w for (h, w), n in shapes.items()) / (len(train_ds) * imgsz * imgsz)
         LOG.info("[data] rectangular inputs: " + ", ".join(f"{w} x {h} px {n / len(train_ds):.0%}" for (h, w), n in
                                                          shapes.most_common()) + f"; {1 - patches:.0%} fewer patches")
-        loader_kw = {"dataset": train_ds, "batch_sampler": rects}
+    shares = (1 - sum(imgsz_mix.values()), *imgsz_mix.values()) if imgsz_mix else ()
     if imgsz_mix:  # one view of the data per size, and each batch from one of them
-        order = RandomSampler(train_ds, generator=loader_rng) if sampler is None else sampler
-        sized = _SizedBatches(rects or BatchSampler(order, batch, drop_last), len(train_ds),
-                              [1 - sum(imgsz_mix.values()), *imgsz_mix.values()], seed or 0)
-        loader_kw = {"dataset": ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)]),
-                     "batch_sampler": sized}
         LOG.info("[data] share of the batches at each size: "
-                 + ", ".join(f"{s} px {p:.0%}" for s, p in zip((imgsz, *imgsz_mix), sized.shares)))
-    elif not rect:
-        loader_kw = {"dataset": train_ds, "batch_size": batch, "shuffle": sampler is None, "sampler": sampler,
-                     "drop_last": drop_last}
+                 + ", ".join(f"{s} px {p:.0%}" for s, p in zip((imgsz, *imgsz_mix), shares)))
+    batches = Batches(len(train_ds), batch, seed=data_seed, drop_last=drop_last, shares=shares,
+                      shapes=train_ds.canvas.tolist() if rect else None)
+    seen = train_ds if not imgsz_mix else ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)])
     train_loader = DataLoader(
-        **loader_kw, num_workers=workers, generator=loader_rng,
+        Seeded(seen, data_seed), batch_sampler=batches, num_workers=workers,
+        generator=torch.Generator().manual_seed(0),  # of its own: the model's random numbers stay apart
         collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda",
         persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None,
         timeout=LOADER_TIMEOUT if workers > 0 else 0, worker_init_fn=init_worker,
@@ -1370,13 +1327,12 @@ def train(
     if resume_ckpt is not None:
         net.load_state_dict(resume_ckpt["model"])
         optimizer.load_state_dict(resume_ckpt["optimizer"])
-        start_epoch = int(resume_ckpt.get("epoch", -1)) + 1
+        start_epoch = int(resume_ckpt.get("epoch", -1)) + 1  # the first epoch not complete
         # best.pt may be newer than last.pt (written after it, before a crash): never overwrite it with a worse one
         best_path = weights_dir / "best.pt"
         best_metric = max(float(resume_ckpt.get("best_metric", float("-inf"))),
                           float(load_raw(best_path).get("best_metric", float("-inf"))) if best_path.is_file()
                           else float("-inf"))
-        LOG.info(f"[resume] at epoch {start_epoch} (best {best_metric:.4f})")
     cross_view = net.eomt.xview is not None
     geom_key = "box_labels" if is_detect else "mask_labels"
 
@@ -1470,8 +1426,10 @@ def train(
     link = {"match_thres": (src or {}).get("match_thres") if net.matcher is not None or cross_view else None,
             "link_group_by": list(mv.gate) if mv is not None and mv.gate else None}
 
-    def _save(path: Path, *, state_dict, trainer_state: bool, row: dict, best: float, selection: str | None = None):
-        extra = {"epoch": epoch, "best_metric": best, "best_key": best_key, "metrics": row,
+    def _save(path: Path, *, state_dict, trainer_state: bool, row: dict, best: float, selection: str | None = None,
+              step: int = 0):
+        """``step``: that many batches into the epoch, whose number is then the last complete one's."""
+        extra = {"epoch": epoch - bool(step), "best_metric": best, "best_key": best_key, "metrics": row,
                  "weights": "ema" if ema_model is not None and not trainer_state else "raw"}
         if selection:
             extra["selection"] = selection
@@ -1482,6 +1440,9 @@ def train(
             if ema_model is not None:
                 extra["ema"] = ema_model.state_dict()
             extra["lora"] = lora_cfg  # the factors stay apart in the trainer state (resume)
+            extra.update(data_seed=data_seed, step=[step, iters_per_epoch], scaler=scaler.state_dict() or None,
+                         rng={"cpu": torch.get_rng_state(),
+                              **({"cuda": torch.cuda.get_rng_state(dev)} if dev.type == "cuda" else {})})
         elif lora_cfg:  # an exported checkpoint: the LoRA factors merged into the weights
             state_dict = merge_state(state_dict, scale=lora_cfg["alpha"] / lora_cfg["rank"])
         save_checkpoint(wrap_checkpoint(
@@ -1514,15 +1475,31 @@ def train(
     if val_keys and best_key not in val_keys:
         raise ValueError(f"val.best_key {best_key!r}: not a validation metric of this run (e.g. {val_keys[:3]} ...)")
 
+    # --- where a resumed run goes on: the first batch it had not trained on, or the validation it did not finish
+    start_step = 0
+    if resume_ckpt is not None:
+        done, of = resume_ckpt.get("step") or (0, 1)
+        start_step = done if of == iters_per_epoch else round(done / of * iters_per_epoch / accum_steps) * accum_steps
+        if not done and start_epoch and broadcast(csv_log.lacks(start_epoch - 1) if main else None):
+            start_epoch, start_step = start_epoch - 1, iters_per_epoch
+        scaler.load_state_dict(resume_ckpt.get("scaler") or scaler.state_dict())
+        if main and resume_ckpt.get("rng"):  # the main process's: the others draw new ones
+            torch.set_rng_state(resume_ckpt["rng"]["cpu"])
+            if dev.type == "cuda" and "cuda" in resume_ckpt["rng"]:
+                torch.cuda.set_rng_state(resume_ckpt["rng"]["cuda"], dev)
+        elif resume_ckpt.get("rng"):
+            torch.manual_seed(random.Random(f"{data_seed}-{rank()}-{start_epoch}-{start_step}").getrandbits(63))
+        at = (f"the validation of epoch {start_epoch}" if start_step == iters_per_epoch else f"epoch {start_epoch}"
+              + (f", batch {start_step} of {iters_per_epoch}" if start_step else ""))
+        LOG.info(f"[resume] at {at} (best {best_metric:.4f})")
+
     # --- epochs
     epoch, written = start_epoch, set()  # written: the deployable checkpoints ("best", "final") this call wrote
+    saved_at = time.perf_counter()
     for epoch in range(start_epoch, epochs):
         step_model.train()
-        if sampler is not None:
-            sampler.set_epoch(epoch)
-        for batches in (rects, sized):
-            if batches is not None:
-                batches.epoch = epoch
+        batches.epoch, batches.start = epoch, start_step if epoch == start_epoch else 0
+        first, trained = batches.start, iters_per_epoch - batches.start  # the batches of the epoch this call trains on
         tf = getattr(train_ds, "transform", None)
         if hasattr(tf, "progress"):  # the multi-image augmentations stop at aug.multi_until of the epochs
             tf.progress.fill_(epoch / epochs)
@@ -1538,8 +1515,8 @@ def train(
             torch.cuda.reset_peak_memory_stats(dev)
         epoch_t0 = data_t = time.perf_counter()
         data_wait = 0.0
-        pbar = progress(train_loader, desc=f"epoch {epoch}/{epochs - 1}", unit="batch", disable=not main)
-        for step, batch_data in enumerate(pbar):
+        pbar = progress(train_loader, desc=f"epoch {epoch}/{epochs - 1}", unit="batch", disable=not main, initial=first)
+        for step, batch_data in enumerate(pbar, first):
             data_wait += time.perf_counter() - data_t
             pixel_values, geom_labels, class_labels, aux_labels = batch_data[:4]
             if mv is not None:
@@ -1579,6 +1556,11 @@ def train(
                 scaler.update()
                 if ema_model is not None:
                     ema_model.update(net)
+                if main and save_minutes and step + 1 < iters_per_epoch \
+                        and time.perf_counter() - saved_at >= 60 * save_minutes:
+                    _save(weights_dir / "last.pt", state_dict=net.state_dict(), trainer_state=True, row={},
+                          best=best_metric, step=step + 1)
+                    saved_at = time.perf_counter()
 
             running += loss.detach()
             if "match" in stats:
@@ -1593,29 +1575,29 @@ def train(
                 aux_sums[n][0] += hit
                 aux_sums[n][1] += cnt
             if main and (step % LOG_EVERY == 0 or step + 1 == iters_per_epoch):  # the only reads of the GPU in a step
-                postfix = {"loss": f"{float(loss.detach()):.3f}", "avg": f"{float(running) / (step + 1):.3f}",
+                postfix = {"loss": f"{float(loss.detach()):.3f}", "avg": f"{float(running) / (step + 1 - first):.3f}",
                            "lr": f"{head_group['lr']:.2e}"}
                 if aux_specs:
                     postfix["aux"] = " ".join(f"{n}={_fmt(float(s) / float(c) if float(c) else float('nan'), 2)}"
                                               for n, (s, c) in aux_sums.items())
                 if matching:
-                    postfix["match"] = f"{float(running_match) / (step + 1):.3f}"
+                    postfix["match"] = f"{float(running_match) / (step + 1 - first):.3f}"
                 if attn_on:
-                    postfix["attn"] = f"{float(running_attn) / (step + 1):.3f}"
+                    postfix["attn"] = f"{float(running_attn) / (step + 1 - first):.3f}"
                 pbar.set_postfix(postfix)
                 if tb is not None:
                     tb.log({"train/loss": float(loss.detach()), "lr/head": head_group["lr"]}, it)
             data_t = time.perf_counter()
 
-        # --- the epoch's train metrics, summed over the GPUs on the main process
+        # --- the epoch's train metrics (of the batches since a resume), summed over the GPUs on the main process
         epoch_s = time.perf_counter() - epoch_t0
         totals = sum_over_processes((float(running), float(running_match),
                                      {k: [float(s), float(c)] for k, (s, c) in match_sums.items()}, data_wait,
                                      {n: [float(s), float(c)] for n, (s, c) in aux_sums.items()}, float(running_attn)))
-        row: dict = {"epoch": epoch}
-        if main:
+        row: dict = {"epoch": epoch} if trained else {**(resume_ckpt.get("metrics") or {}), "epoch": epoch}
+        if main and trained:
             running_f, match_f, match_tot, wait_f, aux_tot, attn_f = totals
-            row["train/loss"] = running_f / (iters_per_epoch * world)
+            row["train/loss"] = running_f / (trained * world)
             row["train/data_wait"] = wait_f / world / max(epoch_s, 1e-9)
             aux_acc = {n: s / c if c else float("nan") for n, (s, c) in aux_tot.items()}
             row.update({f"train/{metric_of[n]}/{n}": v for n, v in aux_acc.items()})
@@ -1624,13 +1606,13 @@ def train(
                       f"{n} {metric_of[n][4:]}={v:.3f}" for n, v in aux_acc.items()) if aux_specs else ""))
             if matching:
                 seen = {k: s / c if c else float("nan") for k, (s, c) in match_tot.items()}
-                row["train/match_loss"] = match_f / (iters_per_epoch * world)
+                row["train/match_loss"] = match_f / (trained * world)
                 row.update({f"train/match/{k}": v for k, v in seen.items()})
                 LOG.info(f"[epoch {epoch}] set matcher loss {row['train/match_loss']:.4f}: true pairs at probability "
                          f"{_fmt(seen['pos_p'])}, {_fmt(100 * seen['paired'], 0)} % of the instances of a set of several "
                          "photos with a partner in it")
             if attn_on:
-                row["train/attn_loss"] = attn_f / (iters_per_epoch * world)
+                row["train/attn_loss"] = attn_f / (trained * world)
                 LOG.info(f"[epoch {epoch}] cross-view attention loss {row['train/attn_loss']:.4f}")
             if tb is not None and aux_specs:
                 tb.log({f"train/{metric_of[n]}/{n}": v for n, v in aux_acc.items()}, epoch)
@@ -1642,8 +1624,9 @@ def train(
                                       ocfg.mask_anneal_span) if mask_anneal else [0.0] * net.config.num_blocks)
         deployable = not any(val_probs)  # best.pt must run mask-free, as predict runs it
         last_epoch = epoch + 1 in (epochs, stop_after_epochs)
-        if main:  # the trainer state first: a crash in the validation then costs only the validation
+        if main and trained:  # the trainer state first: a resume starts by the validation, if that is cut short
             _save(weights_dir / "last.pt", state_dict=net.state_dict(), trainer_state=True, row=row, best=best_metric)
+            saved_at = time.perf_counter()
         metrics: dict = {}
         aux_pc = None
         if val_parts and (last_epoch or (epoch + 1) % max(1, vcfg.interval) == 0

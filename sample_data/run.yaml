@@ -37,6 +37,7 @@ train:
   nominal_batch: 16
   # init_weights: ../runs/train/eomt-l/weights/best.pt   # warm start from a checkpoint instead of DINOv2
   # save_epochs: [5, 8, 11]        # also keep these epochs' weights (weights/epoch<N>.pt, numbered from 0), or k: every k-th
+  # save_minutes: 30               # the trainer state (weights/last.pt), to resume from, also this often within an epoch
 
 # --- augmentation (eomt.data.transforms.AugConfig): the defaults are a strong general recipe
 aug:

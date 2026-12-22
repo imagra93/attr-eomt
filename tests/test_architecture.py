@@ -426,8 +426,8 @@ def test_stop_after_epochs_truncates_a_run_but_keeps_its_schedule(tmp_path):
 
 
 def test_last_pt_is_written_before_validation_and_resume_keeps_the_best(tmp_path, monkeypatch):
-    """A crash in validation (a stalled read) costs only the validation: the epoch is in last.pt. And a resumed run
-    never overwrites best.pt with a worse epoch: the best so far is read from best.pt too."""
+    """A crash in validation (a stalled read) costs nothing: the epoch is in last.pt, and the resume validates it. And a
+    resumed run never overwrites best.pt with a worse epoch: the best so far is read from best.pt too."""
     import sys
 
     from eomt.engine.train import train
@@ -440,9 +440,10 @@ def test_last_pt_is_written_before_validation_and_resume_keeps_the_best(tmp_path
     with pytest.raises(RuntimeError, match="stalled"):
         train(epochs=3, **kw)
     assert torch.load(last, weights_only=True)["epoch"] == 0
-    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": 0.7})
+    scores = iter([0.6, 0.7])  # of epoch 0, whose validation was cut short, and of epoch 1
+    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": next(scores)})
     assert train(epochs=3, stop_after_epochs=2, resume=str(last), **{**kw, "seed": None})["best_metric"] == 0.7
-    assert torch.load(last, weights_only=True)["best_metric"] < 0.7     # last.pt was written before epoch 1's validation
+    assert torch.load(last, weights_only=True)["best_metric"] == 0.6    # last.pt was written before epoch 1's validation
     monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": 0.5})
     res = train(epochs=3, resume=str(last), **{**kw, "seed": None})
     assert res["best_metric"] == 0.7 and torch.load(res["best"], weights_only=True)["best_metric"] == 0.7

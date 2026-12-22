@@ -3,7 +3,6 @@ batches to the prediction (CPU, no network)."""
 
 from __future__ import annotations
 
-import importlib
 import json
 
 import numpy as np
@@ -14,8 +13,10 @@ from PIL import Image
 from eomt import EoMT, build_model
 from eomt.data import CocoInstanceSeg, CocoValImages, collate_train
 from eomt.data.transforms import build_val_transform
+from eomt.engine import batches as engine_batches
+from eomt.engine.batches import Batches
 from eomt.engine.predict import predict_batch, predict_set
-from eomt.engine.train import _RectBatches, check_train, train
+from eomt.engine.train import check_train, train
 from eomt.engine.validate import evaluate
 from eomt.postprocess import masks_to_original
 from eomt.preprocess import preprocess_numpy, rect_canvas, rect_inputs
@@ -119,28 +120,27 @@ def test_masks_come_back_to_the_photo_as_from_the_square(model, hw):
 
 
 def test_the_batches_hold_photos_of_one_shape(data, monkeypatch):
-    t = importlib.import_module("eomt.engine.train")  # the module: the package's `train` is the function
     ds = CocoInstanceSeg(*data, imgsz=IMGSZ, rect=True)
     canvas = np.repeat(ds.canvas, 40, axis=0)
     ranks = []
     for r in range(2):
-        monkeypatch.setattr(t, "world_size", lambda: 2)
-        monkeypatch.setattr(t, "rank", lambda r=r: r)
-        ranks.append(_RectBatches(canvas, 4, seed=1, drop_last=True))
-        ranks[-1].batches = [list(b) for b in ranks[-1]]
-    a, b = (r.batches for r in ranks)
+        monkeypatch.setattr(engine_batches, "world_size", lambda: 2)
+        monkeypatch.setattr(engine_batches, "rank", lambda r=r: r)
+        ranks.append(Batches(len(canvas), 4, seed=1, drop_last=True, shapes=canvas.tolist()))
+        ranks[-1].got = [[i for _, i in b] for b in ranks[-1]]
+    a, b = (r.got for r in ranks)
     assert len(a) == len(b) == len(ranks[0]) == len(canvas) // 8
     seen = [i for x in a + b for i in x]
     assert len(seen) == len(set(seen)) == 8 * len(a)  # each photo once, the last incomplete step dropped
     shapes = [{tuple(canvas[i]) for i in x + y} for x, y in zip(a, b)]  # of a step, on both GPUs
     assert sum(len(s) > 1 for s in shapes) <= len({tuple(c) for c in canvas.tolist()})
-    monkeypatch.setattr(t, "rank", lambda: 0)
-    assert [list(x) for x in ranks[0]] == a  # the same epoch again (a resume)
+    monkeypatch.setattr(engine_batches, "rank", lambda: 0)
+    assert [[i for _, i in x] for x in ranks[0]] == a  # the same epoch again (a resume)
     ranks[0].epoch = 1
-    assert [list(x) for x in ranks[0]] != a
+    assert [[i for _, i in x] for x in ranks[0]] != a
     # fewer photos than a batch: one step, with something for every process
-    one = _RectBatches(canvas[:1], 4, seed=1, drop_last=False)
-    assert len(one) == 1 and [list(x) for x in one] == [[0]]
+    one = Batches(1, 4, seed=1, drop_last=False, shapes=canvas[:1].tolist())
+    assert len(one) == 1 and list(one) == [[(0, 0)]]
 
 
 def test_the_training_samples_are_the_squares_without_their_padding(data):

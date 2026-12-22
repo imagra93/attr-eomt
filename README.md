@@ -351,8 +351,10 @@ sixth of training is mask-free, and an EMA of the weights. `epochs=12` is the of
 Validation runs in the regime the model is trained in (masked attention at the epoch's annealing), so `best.pt` — the
 EMA weights, mask-free — is only chosen once the annealing is over. When the schedule is complete, `final.pt` holds the
 last epoch's EMA weights (mask-free, LoRA merged): the checkpoint to deploy when the rule is the last epoch, not the
-best validation. `last.pt` (the trainer state) is written before each validation, so a crash there costs only the
-validation; `EoMT("last.pt", ema=True)` (or `scripts/export.py --ema`) takes its EMA weights instead of the raw ones.
+best validation. `last.pt` (the trainer state) is written every `save_minutes` (30) within an epoch and before each
+validation: `resume` goes on from there as if the run had never stopped, with the photos and augmentations it would have
+seen, and a validation cut short is done first. `EoMT("last.pt", ema=True)` (or `scripts/export.py --ema`) takes its EMA
+weights instead of the raw ones.
 Every checkpoint records its epoch, metrics row and the resolved run, with the warm-start weights and the data files
 and their SHA-256, how its weights were chosen (`selection`: `best`, `last`, `epoch`), what they are (`weights`: `ema`
 or `raw`) and the EMA's memory then (`ema_memory`, in optimizer steps).

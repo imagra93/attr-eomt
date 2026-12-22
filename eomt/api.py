@@ -118,8 +118,6 @@ def _train_kwargs(data: str | Path, kw: dict, *, ckpt: str | None, resume: bool,
         raise ValueError(f"dataset {data!r} has no train split (train_images / train_json).")
     hp = dict(cfg["train"])
     yaml_init = hp.pop("init_weights", None)
-    if resume:  # re-seeding a resumed run would replay its first epoch's shuffle
-        hp.pop("seed", None)
     hp.update({k: v for k, v in kw.items() if k not in _SECTIONS})
     for key in _SECTIONS:
         yaml_v, code_v = cfg.get(key), kw.get(key)

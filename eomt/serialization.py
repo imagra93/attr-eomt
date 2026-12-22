@@ -8,6 +8,7 @@ metadata (size / task / nc / names / imgsz) to rebuild the model with
 from __future__ import annotations
 
 import functools
+import os
 import re
 import subprocess
 import warnings
@@ -155,11 +156,15 @@ def wrap_checkpoint(
 
 
 def save_checkpoint(checkpoint: dict[str, Any], path: str | Path) -> None:
-    """Atomically write a checkpoint to ``path``."""
+    """Atomically write a checkpoint to ``path``: whatever stops the process or the machine leaves the old file or the
+    new one, whole."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(checkpoint, tmp)
+    with tmp.open("wb") as f:
+        torch.save(checkpoint, f)
+        f.flush()
+        os.fsync(f.fileno())  # on the disk before it takes the old one's place
     tmp.replace(path)  # replace, not rename: rename fails on Windows when the target exists
 
 

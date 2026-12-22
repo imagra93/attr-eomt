@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 from eomt import build_model
 from eomt.aux_cls import gate_indices
 from eomt.data.transforms import AugConfig, TrainAugment
+from eomt.engine.batches import Batches
 from eomt.engine.train import MultiviewConfig
 from eomt.matcher import DEFAULT_MATCHER, SetMatcher, rotary_2d
 from eomt.serialization import migrate_checkpoint
@@ -194,19 +195,18 @@ def test_a_post_training_keeps_its_checkpoints_loss_weights_unless_the_run_gives
 
 
 def test_each_batch_has_one_size_and_every_photo_is_seen_once():
-    from torch.utils.data import BatchSampler
-
-    from eomt.engine.train import _SizedBatches
-
     n = 400
-    s = _SizedBatches(BatchSampler(range(n), 2, False), n, [0.7, 0.3], seed=0)
-    first = list(s)
+    s = Batches(n, 2, seed=0, drop_last=False, shares=[0.7, 0.3])
+    first = [[i for _, i in b] for b in s]
     assert len(first) == len(s) == n // 2 and sorted(i % n for b in first for i in b) == list(range(n))
     assert all(len({i // n for i in b}) == 1 for b in first)  # one view of the data, so one size
     assert 0.2 < sum(b[0] >= n for b in first) / len(first) < 0.4
-    assert list(s) == first  # the same draws on every process
+    assert [[i for _, i in b] for b in s] == first  # the same draws on every process
     s.epoch = 1
-    assert list(s) != first
+    assert [[i for _, i in b] for b in s] != first
+    whole = list(s)
+    s.start = 150
+    assert list(s) == whole[150:] and len(s) == 200 and {e for b in whole for e, _ in b} == {1}
 
 
 def test_training_at_two_sizes(tmp_path, monkeypatch):

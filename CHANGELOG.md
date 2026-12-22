@@ -78,6 +78,13 @@ it did):
   leave them out: neither instances nor background. A query whose mask lies mostly in such a region is not taught to be
   "no object", and no crop, close-up or copy-paste picks one. They were taught as background. Data without `iscrowd`
   trains as before. When the data has any, `CocoInstanceSeg` gives a fifth element, the photo's region map or `None`.
+- **A run cut short loses half an hour at most** (`train(save_minutes=30)`): `last.pt` is written within an epoch too, not
+  only at its end, and a resume goes on from there with the photos, the augmentations and the random numbers it would
+  have had: on the CPU, the same weights bit for bit as a run that never stopped. A validation that was cut short is
+  done first (the last one of a run was lost, and its `final.pt` with it), and a checkpoint is on the disk before it
+  takes the old one's place.
+- **A seed gives the same photos and augmentations with any number of `workers`**: a photo's random numbers come from the
+  seed, the epoch and the photo, not from the worker that reads it. The draws are others than 3.2.0's for the same seed.
 - **COCO evaluation on every core**: with 20,000 detections or more, the categories are shared over up to 16 processes
   (Linux). The same numbers in a quarter of the time: 35 -> 8 s for 340,000 detections (boxes and masks) of 27 classes.
 - **A validation takes one pass over the photos, not two**: the attribute metrics of the matched queries (`aux_acc/*`,
