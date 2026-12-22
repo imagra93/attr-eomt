@@ -387,7 +387,7 @@ def _record(cfg):
         return {k: _record(v) for k, v in cfg.items()}
     if isinstance(cfg, (list, tuple)):
         return [_record(v) for v in cfg]
-    return cfg
+    return str(cfg) if isinstance(cfg, Path) else cfg
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1316,7 +1316,7 @@ def train(
     # --- the run, as args.yaml and every checkpoint's run_config record it
     run_cfg = {
         "size": size, "family": family, "imgsz": imgsz, "imgsz_mix": imgsz_mix, "rect": rect, "nc": nc,
-        "train_images": train_images, "train_json": train_json, "val_images": val_images, "val_json": val_json,
+        **_record({"train_images": train_images, "train_json": train_json, "val_images": val_images, "val_json": val_json}),
         "epochs": epochs, "stop_after_epochs": stop_after_epochs, "save_epochs": sorted(keep_epochs) or None,
         "gpus": world, "batch": batch, "accum": accum_steps,
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
