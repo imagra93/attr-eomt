@@ -901,3 +901,38 @@ def test_a_training_leaves_the_crowds_out_of_the_no_object_loss(tmp_path, monkey
     given = [ig is not None for ig in seen]
     assert 0 < sum(given) < len(given)  # the photos with one in view, at each supervised prediction
     assert all(m.shape == (112, 112) and set(m.unique().tolist()) == {0.0, 1.0} for ig in seen if ig for m in ig)
+
+
+def test_an_instance_too_small_to_learn_from_is_left_out(tmp_path):
+    """``aug.ignore_px``: neither an instance nor background where it comes out under that size, an instance where a
+    larger view shows it, and what a photo has when nothing in it is larger."""
+    from eomt.engine.train import check_train
+
+    img_dir, jf = _mini_coco(tmp_path)
+    still = {"preset": "legacy", "flip_prob": 0.0, "color_jitter_prob": 0.0, "mask_resize": "area", "min_scale": 1.0, "max_scale": 1.0}
+
+    def first(**aug):
+        torch.manual_seed(0)  # the same place in the square
+        return CocoInstanceSeg(img_dir, jf, imgsz=112, aug={**still, **aug})[0]
+
+    plain = first()
+    assert len(plain) == 4 and plain[3]["kind"].tolist() == [0, 1]
+    image, masks, classes, attrs, region = first(ignore_px=20)
+    # at 112 px the blob is 56 x 35 and the line 84 x 4: the side of a square of its area is 19 px
+    assert attrs["kind"].tolist() == [0] and torch.equal(masks[0], plain[1][0]) and len(classes) == 1
+    assert (region[plain[1][1] > 0] == 1).all() and set(region.unique().tolist()) == {0.0, 1.0}
+    assert region.sum() <= (84 + 6) * (6 + 4) and (region * plain[1][0]).sum() == 0  # and 2 px around it
+    enlarged = {**still, "min_scale": 2.0, "max_scale": 2.0, "instance_crop_prob": 1.0, "ignore_px": 20}
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug=enlarged)
+    assert any(1 in ds[0][3]["kind"].tolist() for _ in range(20))
+    coco = json.loads(jf.read_text())
+    coco["annotations"] = [a for a in coco["annotations"] if a["attributes"]["kind"] == 1]
+    jf.write_text(json.dumps(coco))
+    alone = first(ignore_px=20)
+    assert alone[3]["kind"].tolist() == [1] and alone[4] is None
+    kw = dict(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, pretrained=False)
+    assert check_train(**kw, aug={"ignore_px": 6})["aug"]["ignore_px"] == 6
+    with pytest.raises(ValueError, match="ignore_px"):
+        check_train(**kw, aug={"ignore_px": 6}, family="detect")
+    with pytest.raises(ValueError, match="ignore_px"):
+        AugConfig(ignore_px=-1)

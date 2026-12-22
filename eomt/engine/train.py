@@ -114,8 +114,9 @@ class ModelConfig:
     predicts each mask's IoU (Mask Scoring R-CNN). ``mal_gamma`` > 0 (with ``iou_aware_cls``) makes the class loss
     DEIM's MAL on the softmax: target ``IoU ** mal_gamma`` for a matched query, and the "no object" term of an unmatched
     one weighted by its objectness ``** mal_gamma``; 0 keeps ``(1 + IoU) / 2``. Inference is the same either way, but the
-    scores come out lower: a threshold tuned on a model without it does not carry over. ``l1_weight`` /
-    ``giou_weight`` are the detect family's box terms.
+    scores come out lower: a threshold tuned on a model without it does not carry over. ``near_points`` (0 to 1) is the
+    share of the mask BCE's points drawn around each object instead of over the whole photo, where a small object gets
+    a handful of the 12,544. ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
     """
@@ -129,6 +130,7 @@ class ModelConfig:
     iou_aware_cls: bool = True
     quality_weight: float = 2.0
     mal_gamma: float = 0.0
+    near_points: float = 0.0
     l1_weight: float = 5.0
     giou_weight: float = 2.0
     aux_head_layers: int = 2
@@ -141,6 +143,8 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
+        if not 0 <= self.near_points <= 1:
+            raise ValueError(f"model.near_points={self.near_points}: a share of the points, 0 to 1")
 
     def detail_branch(self, fpn_scales: tuple[float, ...] | None = None,
                       num_upscale_blocks: int | None = None) -> dict | None:
@@ -155,7 +159,7 @@ class ModelConfig:
     def loss_weights(self, family: str) -> dict:
         keys = ("no_object_weight", "class_weight") + (
             ("l1_weight", "giou_weight") if family == "detect"
-            else ("mask_weight", "dice_weight", "iou_aware_cls", "quality_weight", "mal_gamma"))
+            else ("mask_weight", "dice_weight", "iou_aware_cls", "quality_weight", "mal_gamma", "near_points"))
         return normalize_loss_weights({k: getattr(self, k) for k in keys}, family=family)
 
     def aux_head_arch(self) -> dict:
@@ -891,6 +895,8 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
     if rect and (family == "detect" or train_transform is not None or mv is not None):
         raise ValueError("rect: the instance family photo by photo, with the built-in augmentation, only (the photos of a "
                          "multi-view set, the detect family and a train_transform of your own take square inputs)")
+    if aug_cfg.ignore_px and (family == "detect" or train_transform is not None or mv is not None):
+        raise ValueError("aug.ignore_px: the instance family photo by photo, with the built-in augmentation, only")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")

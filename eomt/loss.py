@@ -51,15 +51,25 @@ def sample_point(features: Tensor, coords: Tensor) -> Tensor:
 
 
 @torch.no_grad()
-def uncertain_points(logits: Tensor, num_points: int = 12544, oversample: float = 3.0, importance: float = 0.75) -> Tensor:
+def uncertain_points(logits: Tensor, num_points: int = 12544, oversample: float = 3.0, importance: float = 0.75,
+                     boxes: Tensor | None = None, near: float = 0.0) -> Tensor:
     """PointRend importance sampling: ``importance`` of the points where ``|logit|`` is smallest among ``oversample`` x
-    as many random candidates, the rest uniform. ``logits`` ``(N, 1, h, w)`` -> coords ``(N, num_points, 2)``."""
+    as many random candidates, the rest uniform. ``logits`` ``(N, 1, h, w)`` -> coords ``(N, num_points, 2)``. With
+    ``boxes`` ``(N, 4)`` (xyxy in [0, 1]), the share ``near`` of the candidates and of the rest is drawn in each one's."""
     n = logits.shape[0]
-    cand = torch.rand(n, int(num_points * oversample), 2, device=logits.device)
     k = int(importance * num_points)
+
+    def draw(m: int) -> Tensor:
+        points = torch.rand(n, m, 2, device=logits.device)
+        if boxes is not None and near > 0:
+            first = points[:, :int(near * m)]
+            first.mul_(boxes[:, None, 2:] - boxes[:, None, :2]).add_(boxes[:, None, :2])
+        return points
+
+    cand = draw(int(num_points * oversample))
     idx = (-sample_point(logits, cand)[:, 0].abs()).topk(k, dim=1).indices
     picked = torch.gather(cand, 1, idx[..., None].expand(-1, -1, 2))
-    return torch.cat([picked, torch.rand(n, num_points - k, 2, device=logits.device)], dim=1)
+    return torch.cat([picked, draw(num_points - k)], dim=1)
 
 
 def grid_targets(masks: Tensor, size) -> Tensor:
@@ -97,6 +107,20 @@ class GtMasks:
     def area(self) -> Tensor:
         """The pixels of each binary mask."""
         return self.binary.sum(1)
+
+    @cached_property
+    def around(self) -> Tensor:
+        """``(N, 4)`` xyxy in [0, 1]: the box of each mask at twice its size, and 4 px or more past it."""
+        h, w = self.masks.shape[-2:]
+        sides = []
+        for axis, size in ((1, w), (2, h)):
+            at, here = torch.arange(size, device=self.masks.device), (self.masks > 0).any(axis)
+            lo = torch.where(here, at, size).amin(1)
+            hi = torch.where(here, at + 1, 0).amax(1)
+            margin = ((hi - lo) / 2).clamp(min=4)
+            sides.append(((lo - margin).clamp(min=0) / size, (hi + margin).clamp(max=size) / size))
+        (x0, x1), (y0, y1) = sides
+        return torch.stack([x0, y0, x1, y1], 1)
 
     @torch.no_grad()
     def iou(self, pred: Tensor) -> Tensor:
@@ -258,6 +282,7 @@ class EoMTLoss(nn.Module):
         # MAL (DEIM) on the softmax: with gamma > 0 the matched target is IoU**gamma and each unmatched query's
         # "no object" term is weighted by its objectness**gamma (:meth:`loss_labels`)
         self.mal_gamma = float(getattr(config, "mal_gamma", 0.0)) if self.iou_aware_cls else 0.0
+        self.near_points = float(getattr(config, "near_points", 0.0))  # the share of the BCE's points around each object
 
     def loss_labels(self, class_queries_logits, class_labels, indices, quality: Tensor | None = None,
                     negatives: Tensor | None = None) -> dict[str, Tensor]:
@@ -355,7 +380,7 @@ class EoMTLoss(nn.Module):
         if not len(gt):  # no matched query this batch: keep the graph alive
             zero = masks_queries_logits.sum() * 0.0
             return {"loss_mask": zero, "loss_dice": zero}
-        coords = uncertain_points(logits[:, None])
+        coords = uncertain_points(logits[:, None], boxes=gt.around if self.near_points > 0 else None, near=self.near_points)
         point_labels = sample_point(gt.masks[:, None], coords)[:, 0]
         point_logits = sample_point(logits[:, None], coords)[:, 0]
         return {

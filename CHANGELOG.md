@@ -52,6 +52,12 @@ it did):
   LVIS does. A class that fewer than that share of the photos hold brings its photos `sqrt(balance / share)` times as
   often as the others, each time with another augmentation; an epoch has as many photos as before. The log says each
   class's factor. Photo by photo (masks or boxes), not for the sets of a multi-view post-training.
+- **Instances too small to learn from left out, as an option** (`aug.ignore_px`, default 0: off): an instance that comes
+  out of a crop smaller than this (the side of a square of its area, in input pixels) is neither an instance nor
+  background there; the samples that show it larger still teach it (SNIP). Instance family, photo by photo.
+- **More of the mask loss for small objects, as an option** (`model.near_points`, default 0: off): that share of the
+  12,544 points of the mask BCE is drawn around each object (its box at twice its size) instead of over the whole
+  photo, where a 16 px object gets about a dozen. The same cost.
 - **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
   recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
   of 4 photos at 770 px, about 10 % slower.

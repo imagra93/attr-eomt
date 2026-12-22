@@ -417,8 +417,8 @@ m.compile("torch")                       # the blocks through torch.compile; one
 ```
 
 About 15 % less time per photo for EoMT-L and 25 % for EoMT-S (batches of 8 at 644 px, bf16, RTX 3090), in the precision
-of before and with nothing to install. The compilation takes from half a minute to a minute, at the call and again in
-each process, so it is for a service or a large folder. TensorRT, next, gains more.
+of before and with nothing to install. The compilation takes from 10 seconds to a minute, at the call and again in each
+process, so it is for a service or a large folder. TensorRT, next, gains more.
 
 ### TensorRT
 

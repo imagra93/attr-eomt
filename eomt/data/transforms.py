@@ -136,6 +136,10 @@ class AugConfig:
 
     * ``mask_resize`` — ``"area"`` (soft, mass-preserving, default) or ``"nearest"`` (legacy hard masks);
       ``min_mask_mass`` — an instance whose remaining (soft) mask has fewer pixels than this is dropped.
+    * ``ignore_px`` (``0`` = off) — an instance that comes out smaller than this (the side of a square of its area, in
+      input pixels) is left out of the loss, neither an instance nor background: at that scale there is nothing to learn
+      it from, and the samples that show it larger still teach it (SNIP). A photo with nothing larger, in any of 3 crops,
+      keeps what it has. Instance family, photo by photo.
     """
 
     # geometry
@@ -191,6 +195,7 @@ class AugConfig:
     # masks
     mask_resize: str = "area"
     min_mask_mass: float = 1.0
+    ignore_px: float = 0.0
 
     def __post_init__(self) -> None:
         for name in _RANGE_FIELDS:
@@ -209,8 +214,9 @@ class AugConfig:
             raise ValueError(f"need 0 < min_scale <= max_scale, got {self.min_scale}, {self.max_scale}")
         if self.zoom_scale[0] <= 0:
             raise ValueError(f"AugConfig.zoom_scale must be positive, got {self.zoom_scale}")
-        if self.zoom_small_px < 0:
-            raise ValueError(f"AugConfig.zoom_small_px must be >= 0, got {self.zoom_small_px}")
+        for name in ("zoom_small_px", "ignore_px"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"AugConfig.{name} must be >= 0, got {getattr(self, name)}")
         if self.mask_resize not in ("area", "nearest"):
             raise ValueError(f"AugConfig.mask_resize must be 'area' or 'nearest', got {self.mask_resize!r}")
         if self.gamma_range[0] <= 0:

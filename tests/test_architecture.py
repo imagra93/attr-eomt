@@ -587,3 +587,37 @@ def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
     path = _run_yaml(tmp_path / "b", train={"epochs": 2, "init_weights": str(ck)})
     out = check_train(path)
     assert out["init_weights"] == str(ck) and out["imgsz"] is None  # a warm start without one: the checkpoint's
+
+
+def test_the_points_of_the_mask_loss_around_each_object():
+    """``near_points``: that share of the BCE's points falls in each object's box at twice its size; at 0 the draws are
+    those of before."""
+    from eomt.loss import GtMasks, uncertain_points
+
+    masks = torch.zeros(3, 100, 200)
+    masks[0, 40:50, 100:104] = 1  # 4 x 10 px: 4 px or more around it
+    masks[1, :80, 20:180] = 0.3  # past the borders: cut there
+    boxes = GtMasks(masks).around
+    want = torch.tensor([[96 / 200, 35 / 100, 108 / 200, 55 / 100], [0, 0, 1, 1]])
+    torch.testing.assert_close(boxes[:2], want)
+    assert (boxes[2] >= 0).all() and (boxes[2] <= 1).all()  # an empty mask
+    logits = torch.randn(3, 1, 25, 50)
+    draw = lambda **kw: (torch.manual_seed(0), uncertain_points(logits, 4000, **kw))[1]  # noqa: E731
+    inside = lambda p: ((p[0] >= want[0, :2]) & (p[0] <= want[0, 2:])).all(-1).float().mean()  # noqa: E731
+    plain, near = draw(), draw(boxes=boxes, near=0.25)
+    assert torch.equal(plain, draw(boxes=boxes)) and plain.shape == near.shape == (3, 4000, 2)
+    assert inside(plain) < 0.03 and 0.2 < inside(near) < 0.35  # the box is 1.2 % of the photo
+    assert near.min() >= 0 and near.max() <= 1
+
+    def bce(near_points):
+        crit = _model(loss_weights={"near_points": near_points}).eomt.criterion
+        torch.manual_seed(0)
+        pred = torch.full((1, 5, 56, 56), -8.0)
+        pred[0, 2, 20:23, 20:23] = 8.0
+        gt = torch.zeros(1, 224, 224)
+        gt[0, 80:92, 84:96] = 1  # a small object, its mask one cell off
+        at = [(torch.tensor([2]), torch.tensor([0]))]
+        return crit.loss_masks(pred, [gt], at, 1)
+
+    off, on = bce(0.0), bce(0.25)
+    assert on["loss_mask"] > 5 * off["loss_mask"] > 0 and torch.equal(on["loss_dice"], off["loss_dice"])

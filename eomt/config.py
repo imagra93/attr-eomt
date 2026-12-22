@@ -221,6 +221,9 @@ DEFAULT_LOSS_WEIGHTS: dict = {
     # fine-tuning tests it lost a lot, with and without mosaic and copy-paste. An adaptation of DEIM's loss, not a copy
     # (EoMTLoss.loss_labels).
     "mal_gamma": 0.0,
+    # The share of the mask BCE's 12,544 points drawn around each object (its box at twice its size) instead of over the
+    # whole photo, where a small object gets a handful. 0 = off.
+    "near_points": 0.0,
 }
 
 #: Detection (box-head) criterion weights. The shared ``no_object_weight`` /

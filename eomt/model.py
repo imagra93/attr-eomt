@@ -1252,6 +1252,7 @@ class EoMTModel(nn.Module):
             config.iou_aware_cls = bool(self.loss_weights["iou_aware_cls"])
             config.quality_weight = float(self.loss_weights["quality_weight"])
             config.mal_gamma = float(self.loss_weights["mal_gamma"])
+            config.near_points = float(self.loss_weights["near_points"])
         self.fpn_scales = tuple(float(s) for s in fpn_scales) if fpn_scales else None
         if self.fpn_scales:
             config.fpn_scales = self.fpn_scales

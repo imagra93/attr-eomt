@@ -535,9 +535,9 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
     pipeline altogether.
 
     ``iscrowd`` annotations are regions to leave out, as COCO's evaluation leaves them out: neither instances nor
-    background. When the data has any, every item has a fifth element, the photo's region map ``(imgsz, imgsz)`` (1 =
-    left out) or ``None``, and a query predicted there is not taught to be "no object" (``ignore_masks`` of
-    :mod:`eomt.loss`).
+    background. When the data has any, or ``aug.ignore_px`` leaves the tiny instances out alike, every item has a fifth
+    element, the photo's region map ``(imgsz, imgsz)`` (1 = left out) or ``None``, and a query predicted there is not
+    taught to be "no object" (``ignore_masks`` of :mod:`eomt.loss`).
 
     ``keep_empty=True`` keeps the images with no annotations as **negatives**: they yield zero targets (``masks``
     ``(0, imgsz, imgsz)``, empty ``class_t`` / attribute tensors), so every query is trained as "no object". The default
@@ -675,16 +675,24 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
             h, w = out_hw
             image_t, masks_t = image_t[..., :h, :w], masks_t[..., :h, :w]
             crowd = None if crowd is None else crowd[:h, :w]
-        return (image_t, masks_t, class_t, attr_t, crowd) if self._crowds else (image_t, masks_t, class_t, attr_t)
+        with_regions = self._crowds or self.aug.ignore_px > 0
+        return (image_t, masks_t, class_t, attr_t, crowd) if with_regions else (image_t, masks_t, class_t, attr_t)
 
     @staticmethod
-    def _crowd_map(masks: torch.Tensor, classes: torch.Tensor) -> torch.Tensor | None:
-        """The regions to leave out (the masks of class -1) of an augmented photo, as one map; None without any."""
-        crowd = classes < 0
-        if not bool(crowd.any()):
-            return None
-        region = (torch.as_tensor(masks)[crowd].amax(0) > 0.5).float()
-        return region if bool(region.any()) else None
+    def _targets(masks: torch.Tensor, classes: torch.Tensor, least: float | None = None, ignore_px: float = 0.0):
+        """What an augmented photo teaches, ``(keep, region map or None)``: which of its ``masks`` are instances (those
+        with ``least`` pixels or more left; None: any), and the regions to leave out of the loss: the crowds (class -1)
+        and, with 2 px around them, the instances under ``ignore_px`` (:class:`~eomt.data.transforms.AugConfig`)."""
+        masks = torch.as_tensor(masks)
+        mass, crowd = masks.flatten(1).sum(1), classes < 0
+        small = ~crowd & (mass > 0) & (mass < ignore_px ** 2)
+        region = masks.new_zeros(masks.shape[-2:], dtype=torch.float32)
+        if bool(small.any()):
+            region = F.max_pool2d((masks[small].amax(0) > 0).float()[None], 5, stride=1, padding=2)[0]
+        if bool(crowd.any()):
+            region = region.maximum((masks[crowd].amax(0) > 0.5).float())
+        left = mass > 0 if least is None else mass >= least
+        return left & ~crowd & ~small, region if bool(region.any()) else None
 
     def _augmented(self, idx: int, out_hw: tuple[int, int] | None):
         """One augmented photo: ``(image, masks, class ids, attributes, region map or None)``."""
@@ -698,11 +706,10 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
                     image_tv, masks_tv, class_t, attr_t, sampler=self._sample_other if multi else None, out_hw=out_hw
                 )
                 attr_t = _follow_aug(self.aux_specs, attr_t, self.transform.last_info)  # instances pasted in
-                keep = masks_t.flatten(1).sum(1) >= c.min_mask_mass  # a pasted instance cropped away is no target
+                keep, crowd = self._targets(masks_t, class_t, c.min_mask_mass, c.ignore_px)  # nor one cropped away
             else:
                 image_t, masks_t = self.transform(image_tv, masks_tv)
-                keep = torch.ones(len(class_t), dtype=torch.bool)
-            crowd, keep = self._crowd_map(masks_t, class_t), keep & (class_t >= 0)
+                keep, crowd = self._targets(masks_t, class_t)
             return image_t, masks_t[keep].float(), class_t[keep], {k: v[keep] for k, v in attr_t.items()}, crowd
 
         # Apply augmentation; if a random crop removes every instance, retry a few
@@ -720,14 +727,14 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
                     image_tv, masks_tv, class_t, attr_t, weights=weights, sampler=self._sample_other if multi else None,
                     out_hw=out_hw,
                 )
-                keep = (masks_t.flatten(1).sum(1) >= c.min_mask_mass) & (class_o >= 0)
+                keep, crowd = self._targets(masks_t, class_o, c.min_mask_mass, c.ignore_px)
                 if keep.any():
                     attr_o = _follow_aug(self.aux_specs, attr_o, tf.last_info)
                     break
             else:
                 image_t, masks_t = self._fallback_transform(image_tv, masks_tv)
                 class_o, attr_o = class_t, attr_t
-                keep = (masks_t.flatten(1).sum(1) > 0) & (class_o >= 0)
+                keep, crowd = self._targets(masks_t, class_o)
             class_t, attr_t = class_o, attr_o
         else:  # a user-supplied ``(image, masks) -> (image, masks)`` transform
             from torchvision import tv_tensors
@@ -735,14 +742,13 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
             masks_tv = tv_tensors.Mask(masks_tv.contiguous())  # any code may view it: the usual row-major masks
             for _ in range(3):
                 image_t, masks_t = self.transform(image_tv, masks_tv)
-                keep = (masks_t.flatten(1).sum(1) > 0) & (class_t >= 0)
+                keep, crowd = self._targets(masks_t, class_t)
                 if keep.any():
                     break
             else:
                 image_t, masks_t = self._fallback_transform(image_tv, masks_tv)
-                keep = (masks_t.flatten(1).sum(1) > 0) & (class_t >= 0)
+                keep, crowd = self._targets(masks_t, class_t)
 
-        crowd = self._crowd_map(masks_t, class_t)
         masks_t, class_t = masks_t[keep], class_t[keep]
         attr_t = {k: v[keep] for k, v in attr_t.items()}
         if masks_t.shape[0] == 0:  # every instance too small to survive: no target (not an invented class-0 one)
