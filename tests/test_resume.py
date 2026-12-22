@@ -43,6 +43,15 @@ def data(tmp_path):
 
 
 @pytest.fixture
+def one_thread():
+    """Bit for bit takes one thread: the sums that the CPU shares over several round differently from run to run."""
+    n = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(n)
+
+
+@pytest.fixture
 def kw(data, tmp_path):
     img, js = (str(p) for p in data)
     return dict(train_images=img, train_json=js, val_images=img, val_json=js, size="s", imgsz=112, batch=1,
@@ -57,7 +66,7 @@ def _rows(run):
 
 @pytest.mark.parametrize("how", [{"workers": 2, "seed": 3, "model": {"denoising_queries": 3}},
                                  {"workers": 0, "seed": 0, "rect": True}])
-def test_a_run_cut_in_the_middle_of_an_epoch_ends_as_one_that_was_not(kw, tmp_path, monkeypatch, how):
+def test_a_run_cut_in_the_middle_of_an_epoch_ends_as_one_that_was_not(kw, tmp_path, monkeypatch, one_thread, how):
     whole = T.train(**{**kw, "save_minutes": None}, **how, name="whole")
     save = T.save_checkpoint
 
