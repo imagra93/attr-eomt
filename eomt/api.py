@@ -377,12 +377,13 @@ class EoMT:
                                 fixed=CocoSubjectSets.read_sets(fixed) if fixed else None,
                                 rect=model.rect, patch_size=model.patch_size)
         aux = rc.get("aux") or {}
-        link_conf = (rc.get("inference") or {}).get("conf_thres", _inference_kw(model)["conf_thres"])
+        link = {**_inference_kw(model), **{k: v for k, v in (rc.get("inference") or {}).items() if v is not None}}
         metrics, _ = validate_parts(
             model, parts, device=next(model.parameters()).device, batch=batch, workers=workers, conf_thres=conf_thres,
             max_det=max_det, amp=True, aux_iou_gate=float(aux.get("iou_gate", 0.5)),
             aux_class_gate=bool(aux.get("class_gate", True)),
-            link_group_by=list(validate_group_by(mv.gate, model.aux_specs)) or None, link_conf=float(link_conf),
+            link_group_by=list(validate_group_by(mv.gate, model.aux_specs)) or None,
+            link_conf=float(link["conf_thres"]), link_score=link["score"],
             thres=model.match_thres, group_by=group_by if group_by is not None else (rc.get("val") or {}).get("group_by"),
         )
         return metrics

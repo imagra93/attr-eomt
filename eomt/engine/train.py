@@ -62,7 +62,7 @@ from ..ema import ModelEMA
 from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, DenoisingQueries, _interp_pos_grid, _resize_patch_projection,
                      build_model, check_detail_branch, check_pretrained, load_pretrained)
 from ..plotting import plot_aux_per_class, plot_metrics_csv
-from ..postprocess import query_scores
+from ..postprocess import is_iou_aware, query_scores
 from ..progress import progress
 from ..serialization import (
     is_hf_ref,
@@ -77,6 +77,7 @@ from ..serialization import (
 from .batches import Batches, Seeded
 from .distributed import broadcast, is_main, launch, rank, sum_over_processes, world_size
 from .validate import (
+    _PHOTO_KEYS,
     _SEGM_KEYS,
     LOADER_TIMEOUT,
     MatchedAttributes,
@@ -638,16 +639,16 @@ def _adopt_checkpoint_aux(ds, ckpt: dict) -> None:
 
 
 @torch.no_grad()
-def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float) -> torch.Tensor:
-    """``(B, Q)`` bool: the queries no target matched that score at least ``conf`` (as postprocess scores them), in a
-    fully annotated photo and outside its ignore regions: the false detections and duplicates that make false links at
+def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float, score: str = "quality") -> torch.Tensor:
+    """``(B, Q)`` bool: the queries no target matched that score at least ``conf`` (by ``score``, as inference scores
+    them), in a fully annotated photo and outside its ignore regions: the false detections and duplicates that make false links at
     inference, negatives of the matching loss."""
     cls, masks, quality = out["class_queries_logits"], out["masks_queries_logits"], out.get("quality_logits")
     unmatched = torch.ones(cls.shape[:2], dtype=torch.bool, device=cls.device)
     for b, (src, _) in enumerate(indices):
         unmatched[b, src.to(cls.device)] = False
-    scores = torch.stack([query_scores(cls[b], masks[b], None if quality is None else quality[b])[0]
-                          for b in range(cls.shape[0])])
+    scores = torch.stack([query_scores(cls[b], masks[b], None if quality is None else quality[b], score=score,
+                                       iou_aware=is_iou_aware(model))[0] for b in range(cls.shape[0])])
     if extras is not None:
         unmatched &= model.eomt.criterion.negative_weights(masks, extras["ignore"], extras["neg_weight"]) >= 1.0
     return unmatched & (scores >= conf)
@@ -685,6 +686,7 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
         ds = parts["photos"]
         keys += [] if is_detect else [f"segm/{k}" for k in _SEGM_KEYS]
         keys += [f"bbox/{k}" for k in _SEGM_KEYS]
+        keys += [] if is_detect else [f"photo/{k}" for k in _PHOTO_KEYS]
         if ds.targets:
             keys += [n for s in specs for n in attr_metric_names(s)]
         for f, values in group_values(ds.coco, ds.ids, group_by).items():
@@ -701,11 +703,13 @@ def _fmt(x, nd: int = 3) -> str:
 def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int = 4, conf_thres: float = 0.0,
                    max_det: int = 100, amp: bool = True, verbose: bool = True, is_detect: bool = False,
                    aux_iou_gate: float = 0.5, aux_class_gate: bool = True, link_group_by=None, link_conf: float = 0.3,
-                   thres: float | None = None, group_by=None, tag: str = "[val]") -> tuple[dict, dict | None]:
+                   link_score: str = "quality", thres: float | None = None, group_by=None,
+                   tag: str = "[val]") -> tuple[dict, dict | None]:
     """Validate ``model`` on the ``parts`` of :func:`build_val_parts` as the trainer does at the end of an epoch:
     ``(metrics, per-class attribute counts)``, the metrics keyed as in ``metrics.csv`` without ``val/``
     (:func:`val_metric_keys`). The model is run as given (the trainer sets its masked-attention regime). ``thres`` is
-    the stored link threshold the links are also scored at; ``link_group_by``, ``link_conf`` and ``group_by`` as in
+    the stored link threshold the links are also scored at; ``link_group_by``, ``link_conf``, ``link_score`` and
+    ``group_by`` as in
     :func:`~eomt.engine.validate.evaluate_sets`. On several GPUs every process runs its share and the main process gets
     the metrics."""
     main = is_main()
@@ -721,7 +725,8 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
         if main:
             t = "bbox" if is_detect else "segm"
             LOG.info(f"{tag} {t} mAP {metrics.get(f'{t}/mAP', 0):.4f} mAP50 {metrics.get(f'{t}/mAP50', 0):.4f}"
-                  + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}"))
+                  + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}; what each photo has: F1 "
+                     f"{metrics.get('photo/f1', 0):.4f} at presence {_fmt(metrics.get('photo/conf'), 2)}"))
         if matched is not None:  # held-out matched-query accuracy per head
             val_aux, aux_pc = matched.result()
             metrics.update(val_aux)
@@ -732,12 +737,13 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
     if "sets" in parts:
         metrics.update(evaluate_sets(model, parts["sets"], device=device, num_workers=workers, amp=amp,
                                      verbose=verbose and main, link_group_by=link_group_by, link_conf=link_conf,
-                                     thres=thres, group_by=group_by))
+                                     link_score=link_score, thres=thres, group_by=group_by))
         if main:
             g = "_gated" if link_group_by else ""
             m = lambda k: metrics.get(f"sets/{k}", float("nan"))  # noqa: E731
             LOG.info(f"{tag} val sets: segm mAP {_fmt(m('segm/mAP_alone'), 4)} alone -> {_fmt(m('segm/mAP_set'), 4)} with "
                   f"the set (linked instances {_fmt(m('segm/mAP_linked_alone'), 4)} -> {_fmt(m('segm/mAP_linked_set'), 4)});"
+                  f" what each set has: F1 {_fmt(m('subject/f1_alone'), 4)} -> {_fmt(m('subject/f1_set'), 4)};"
                   f" links F1 {_fmt(m(f'match{g}/f1'))} at {_fmt(m(f'match{g}/thres'), 2)} (re-ID of the photos alone "
                   f"{_fmt(m(f'reid{g}/f1'))}), at the stored threshold {_fmt(m('match/f1_stored'))}; identities per "
                   f"subject (B-cubed F1) {_fmt(m('match/cluster_f1'))}")
@@ -1204,6 +1210,7 @@ def train(
             inference = src.get("inference")
     # the detections whose links are trained against and scored: those inference keeps
     link_conf = float((inference or {}).get("conf_thres", INFERENCE_DEFAULTS["conf_thres"]))
+    link_score = check_score((inference or {}).get("score") or INFERENCE_DEFAULTS["score"])
 
     # --- data
     if train_transform is not None:
@@ -1435,7 +1442,7 @@ def train(
             gated = gate_indices(out, out["indices"], geom_labels, class_labels, iou_thr=acfg.iou_gate,
                                  require_class=acfg.class_gate)
         if matching:
-            negatives = _extra_negatives(m, out, out["indices"], extras, link_conf)
+            negatives = _extra_negatives(m, out, out["indices"], extras, link_conf, link_score)
             mstats: dict = {}
             m_loss = set_match_loss(m, out, gated, inst_ids, set_ids, negatives=negatives, stats=mstats,
                                     every_layer=mv.match_deep)
@@ -1730,7 +1737,7 @@ def train(
                     eval_model, val_parts, device=dev, batch=batch, workers=workers, conf_thres=vcfg.conf_thres,
                     max_det=vcfg.max_det, amp=amp, verbose=main, is_detect=is_detect, aux_iou_gate=acfg.iou_gate,
                     aux_class_gate=acfg.class_gate, link_group_by=link["link_group_by"], link_conf=link_conf,
-                    thres=link["match_thres"], group_by=vcfg.group_by, tag=f"[epoch {epoch}]")
+                    link_score=link_score, thres=link["match_thres"], group_by=vcfg.group_by, tag=f"[epoch {epoch}]")
             eval_model.eomt.set_attn_mask_probs([0.0] * net.config.num_blocks)
             gs = "_gated" if link["link_group_by"] else ""
             if main and math.isfinite(metrics.get(f"sets/match{gs}/thres", float("nan"))):

@@ -380,13 +380,26 @@ def _init_checkpoint(tmp_path, img_dir, jf, **meta):
     return start, init
 
 
-def _post_train(tmp_path, img_dir, jf, init, name, **multiview):
+def _post_train(tmp_path, img_dir, jf, init, name, inference=None, **multiview):
     from eomt.engine.train import train
 
     return train(train_images=str(img_dir), train_json=str(jf), val_images=str(img_dir), val_json=str(jf), size="s",
                  imgsz=112, epochs=1, batch=2, nominal_batch=2, workers=0, device="cpu", amp=False, seed=0,
-                 project=str(tmp_path / "runs"), name=name, init_weights=str(init), optim={"ema": False},
+                 project=str(tmp_path / "runs"), name=name, init_weights=str(init), optim={"ema": False}, inference=inference,
                  multiview={"sets": {"max_views": 3, "sizes": {2: 1.0, 3: 1.0}}, **multiview})
+
+
+def test_the_links_are_made_of_the_detections_inference_keeps(tmp_path, monkeypatch):
+    trainer = importlib.import_module("eomt.engine.train")
+    img_dir, jf = _subject_coco(tmp_path)
+    _, init = _init_checkpoint(tmp_path, img_dir, jf)
+    trained, scored = [], []
+    negatives, sets = trainer._extra_negatives, trainer.evaluate_sets
+    monkeypatch.setattr(trainer, "_extra_negatives", lambda *a: trained.append(a[4:]) or negatives(*a))
+    monkeypatch.setattr(trainer, "evaluate_sets", lambda *a, **kw: scored.append((kw["link_conf"], kw["link_score"])) or sets(*a, **kw))
+    res = _post_train(tmp_path, img_dir, jf, init, "kept", inference={"conf_thres": 0.01, "score": "presence"})
+    EoMT(res["best"], device="cpu").val(multiview=True, workers=0)
+    assert trained and set(trained) == {(0.01, "presence")} and scored == [(0.01, "presence")] * 2
 
 
 @pytest.mark.parametrize("rect", [False, True])
@@ -407,7 +420,8 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
     row = next(csv.DictReader(open(tmp_path / "runs" / "xv" / "metrics.csv")))
     thres = float(row["val/sets/match_gated/thres"])  # the links are calibrated as they are made: within the gate
     assert post.match_thres == pytest.approx(thres) if math.isfinite(thres) else post.match_thres is None
-    for key in ("val/segm/mAP", "val/sets/segm/mAP_set", "val/sets/match/f1", "val/sets/match_gated/f1",
+    for key in ("val/segm/mAP", "val/photo/f1", "val/sets/photo/f1_alone", "val/sets/subject/f1_set",
+                "val/sets/segm/mAP_set", "val/sets/match/f1", "val/sets/match_gated/f1",
                 "val/sets/reid/f1", "val/sets/match/cluster_f1", "val/sets/match_oracle/f1", "val/sets/reid_oracle/f1",
                 "train/match_loss", "train/match/pos_p"):
         assert key in row
@@ -415,8 +429,8 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
     model = EoMT(res["best"], device="cpu")
     for kw in ({}, {"sets_file": str(tmp_path / "runs" / "xv" / "val_sets.json")}):
         got = model.val(multiview=True, workers=0, **kw)
-        for key in ("segm/mAP", "sets/segm/mAP_alone", "sets/segm/mAP_set", "sets/match/f1", "sets/reid/f1",
-                    "sets/match_oracle/f1"):
+        for key in ("segm/mAP", "photo/f1", "photo/conf", "sets/photo/f1_alone", "sets/subject/f1_set", "sets/segm/mAP_alone",
+                    "sets/segm/mAP_set", "sets/match/f1", "sets/reid/f1", "sets/match_oracle/f1"):
             assert got[key] == pytest.approx(float(row[f"val/{key}"]), abs=1e-6), (kw, key)
 
     # a subject of more photos than a set holds: predicted max_views at a time, linked across the groups

@@ -186,6 +186,47 @@ def test_val_ranks_by_the_score_asked_for(tmp_path):
         m.val(str(data), score="class", multiview=True)
 
 
+def test_what_a_photo_has_is_counted_by_its_labels():
+    from eomt.config import AuxHeadSpec
+    from eomt.engine.validate import _found_labels, _instance_labels, _label_hits, _photo_metrics
+
+    side, wear = AuxHeadSpec("side", 3), AuxHeadSpec("wear", 5, applies_to={1})
+    labels = _instance_labels([0, 1, 1], {"side": [2, 0, -100], "wear": [4, 3, -100]}, [side, wear])
+    assert labels == [(0, 2, -1), (1, 0, 3), (1, -100, -100)]  # a head outside its classes says nothing of them
+    assert _found_labels([(0, 1), (0, 2), (0, 1)], [0.2, 0.5, 0.9]) == {(0, 1): 0.9, (0, 2): 0.5}
+    # two instances of one label are one thing to find
+    assert _label_hits({(0, 1): 0.9, (0, 2): 0.8, (1, 1): 0.3}, [(0, 1), (0, 1), (1, 1)]) == ([(0.9, True), (0.8, False), (0.3, True)], 2)
+    # an attribute nobody annotated: any value is right, once; another one is neither right nor wrong
+    assert _label_hits({(0, 1): 0.9, (0, 2): 0.8, (1, 1): 0.3}, [(0, -100)]) == ([(0.9, True), (0.3, False)], 1)
+    # it may be what another instance of the photo already is: nothing more to find
+    assert _label_hits({(0, 1): 0.9, (0, 2): 0.8}, [(0, -100), (0, 1)]) == ([(0.9, True)], 1)
+    assert _label_hits({(0, 2): 0.8}, [(0, -100), (0, 1)]) == ([], 1)
+    # what a crowd region explains takes no part
+    assert _label_hits({(0, 1): 0.9, (1, 1): 0.4}, [], [(0, 1)]) == ([(0.4, False)], 0)
+    # over the photos, at the score of the best F1
+    m = _photo_metrics([([(0.9, True), (0.2, False)], 1), ([(0.7, True), (0.6, False), (0.5, True)], 3)])
+    assert m == {"f1": pytest.approx(0.75), "precision": 0.75, "recall": 0.75, "conf": pytest.approx(0.35)}
+    assert _photo_metrics([([], 0)])["f1"] == 0.0
+
+
+def test_the_training_of_the_links_takes_the_detections_inference_keeps():
+    import importlib
+
+    trainer = importlib.import_module("eomt.engine.train")  # eomt.engine.train is also the function's name
+    torch.manual_seed(0)
+    m = EoMT("s", device="cpu", pretrained=False, nc=NC, imgsz=IMGSZ).model
+    cl, ml, ql = _logits()
+    out = {"class_queries_logits": cl[None], "masks_queries_logits": ml[None], "quality_logits": ql[None]}
+    matched = [(torch.tensor([2]), torch.tensor([0]))]
+    quality, presence = (query_scores(cl, ml, ql, score=s, iou_aware=True)[0] for s in ("quality", "presence"))
+    conf = float((quality.max() + presence.max()) / 2)  # no detection reaches it by one score, some do by the other
+    assert not trainer._extra_negatives(m, out, matched, None, conf).any()
+    kept = trainer._extra_negatives(m, out, matched, None, conf, "presence")[0]
+    expected = presence >= conf
+    expected[2] = False
+    assert kept.any() and torch.equal(kept, expected)
+
+
 def test_a_run_config_checks_the_score(tmp_path):
     from eomt.engine.train import train
 

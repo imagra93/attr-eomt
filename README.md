@@ -198,7 +198,7 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default) |
-| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` |
+| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `photo/f1`, ...) |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, below) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
 
@@ -284,7 +284,8 @@ Validation then scores the groups.
 
 **Validation** scores fixed sets of the validation photos of each subject, unaugmented and placed exactly as inference
 places them: `sets/segm/mAP_{alone,set}` (each photo predicted alone and with its set; `_linked_` restricted to the
-instances another photo shows, where the others can help), the attributes alone and with the set, and the links:
+instances another photo shows, where the others can help), the attributes alone and with the set, what each photo and
+each whole set has (`sets/{photo,subject}/{f1,precision,recall,conf}_{alone,set}`: `photo/f1`, below), and the links:
 `sets/match/{f1,precision,recall,thres}` (what inference links with: the set matcher, else the embedding),
 `sets/reid/*` (the baseline: re-identification of the photos predicted alone), `_gated` within the gate,
 `*_oracle/*` (the same links between the annotated instances themselves: linking with perfect detection),
@@ -414,8 +415,12 @@ m.predict("photo.jpg", score="presence", conf_thres=0.5)   # is the object there
 
 `presence` suits a yes / no decision (does the photo show one at all?), where a true object with a rough mask should
 not lose to a false one with a neat mask. A threshold tuned for one score does not carry over to another. A run config
-saves it with the model (`inference: {score: presence, conf_thres: 0.5}`); validation and the training of the links
-score with `quality` (`val(score=...)` scores the photos with another).
+saves it with the model (`inference: {score: presence, conf_thres: 0.5}`), and a multi-view post-training trains and
+calibrates its links on the detections those settings keep. The mAP ranks by `quality` (`val(score=...)`: by another).
+
+Every validation counts that decision too: `photo/{f1,precision,recall}` is how well the different labels of each photo
+(the class and the categorical attributes of its instances) are found, whatever their masks, at the `presence` threshold
+of the best F1, `photo/conf`: where to start for `conf_thres`. `val: {best_key: photo/f1}` keeps the best epoch by it.
 
 ### `torch.compile`
 

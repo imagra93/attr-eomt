@@ -217,6 +217,7 @@ def test_evaluate_with_tta_and_tiles_scores_the_ground_truth(tmp_path):
         m = evaluate(_Blobs(), ds, device="cpu", batch_size=2, num_workers=0, verbose=False, augment=augment,
                      tiles=tiles)
         assert m["segm/mAP50"] > 0.99, (augment, tiles, m)
+        assert m["photo/f1"] == m["photo/precision"] == m["photo/recall"] == 1.0  # each photo has a blob, and it is found
 
 
 class _Sided(_Blobs):
@@ -286,6 +287,7 @@ def test_evaluate_scores_the_attribute_heads_plain_and_under_tta(tmp_path):
                      augment=augment, attributes=True)
         assert m["aux_acc/side"] == pytest.approx(0.5) and m["aux_mae/size"] == pytest.approx(25.0), (augment, m)
         assert m["segm/mAP50"] > 0.99
+        assert m["photo/recall"] == 0.5  # a blob on the left and one on the right to find: "left" for both is one right
     old = Attr(None)  # a checkpoint saved before the mapping was stored: mirrored views take the val JSON's
     with pytest.warns(UserWarning, match="stores no flip_aware"):
         evaluate(old, ds, device="cpu", batch_size=2, num_workers=0, verbose=False, augment={"flip": True}, attributes=True)

@@ -88,7 +88,14 @@ it did):
   probability alone and `presence` how likely the object is there however good its mask (`2p / (1 + q)` for a model
   trained with the mask IoU in its class target, the class probability for any other). It is what `conf_thres` cuts
   and the detections are ranked by, also across the views of `augment` / `tiles`; saved in the checkpoint with the
-  other inference settings. A training run validates, and trains and calibrates its links, with `quality`.
+  other inference settings. A multi-view post-training trains and calibrates its links on the detections they keep; the
+  mAP of a training run is that of `quality`.
+- **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and `metrics.csv`;
+  instance family): the different labels of a photo's instances (the class and every categorical attribute) found
+  whatever their masks, at the `presence` threshold of the best F1 (`photo/conf`). It is what an application that lists
+  the objects of a photo reports, and the mAP of a model can go one way and this the other. `val.best_key: photo/f1`
+  keeps the best epoch by it. A validation of sets adds `sets/photo/*` and `sets/subject/*` (what a whole set has), of
+  the photos alone and with their set. A label with an attribute nobody annotated is right with any value of it.
 - **Fix**: the attribute gate's class check (`aux.class_gate`) reads the most likely real class, not "no object".
 - **Fix**: close-ups of small instances (`aug.zoom_small_px`) never happened. The instances' size was measured on masks
   taken as 0 / 255, and the datasets decode them to 0 / 1: every instance measured 0 px, so none was small. A run of

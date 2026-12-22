@@ -186,7 +186,8 @@ def test_a_training_keeps_its_shape_in_the_checkpoint_and_the_evaluation(data, t
     shapes = set()
     m.register_forward_pre_hook(lambda _, args: shapes.add(tuple(args[0].shape[-2:])))
     a, b = (evaluate(m, ds, device="cpu", batch_size=n, num_workers=0, verbose=False) for n in (1, 5))
-    assert shapes == {(84, 112), (112, 84), (112, 112)} and str(a) == str(b)
+    assert shapes == {(84, 112), (112, 84), (112, 112)}
+    assert a.pop("photo/conf") == pytest.approx(b.pop("photo/conf"), abs=1e-5) and str(a) == str(b)  # a score, not a count
 
 
 def test_a_batch_of_several_shapes_gives_what_each_photo_gives_alone(model):
