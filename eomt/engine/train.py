@@ -55,7 +55,7 @@ from ..data import (CocoDetection, CocoInstanceSeg, CocoSubjectSets, CocoValImag
                     init_worker)
 from ..data.coco import _attr_label
 from ..data.subjects import SubjectSetConfig
-from ..data.transforms import AugConfig, build_val_transform
+from ..data.transforms import AugConfig
 from ..device import gpu_ids, resolve_device
 from ..ema import ModelEMA
 from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, check_detail_branch,
@@ -76,8 +76,8 @@ from .distributed import is_main, launch, rank, sum_over_processes, world_size
 from .validate import (
     _SEGM_KEYS,
     LOADER_TIMEOUT,
+    MatchedAttributes,
     attr_metric_names,
-    aux_evaluate,
     evaluate,
     evaluate_detection,
     evaluate_sets,
@@ -639,20 +639,16 @@ def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float
 
 
 def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect: bool = False,
-                    sets: SubjectSetConfig | None = None, fixed=None, rect: bool = False) -> dict:
-    """The validation data of a run: ``photos`` (the val images one by one, COCO mAP) with ``photos_aux`` (a
-    deterministic view of them for the matched-query attribute metrics, when there are heads) and, for a multi-view
-    post-training (``sets``), ``sets``: fixed sets of the val photos of each subject, unaugmented (``fixed`` file names,
-    else drawn with seed 0). ``aux`` is the ``(specs, id maps)`` the attribute labels are read with; ``rect``: the model
-    takes rectangular inputs."""
+                    sets: SubjectSetConfig | None = None, fixed=None) -> dict:
+    """The validation data of a run: ``photos`` (the val images one by one, COCO mAP), with their annotations for the
+    matched-query attribute metrics when there are heads, and, for a multi-view post-training (``sets``), ``sets``: fixed
+    sets of the val photos of each subject, unaugmented (``fixed`` file names, else drawn with seed 0). ``aux`` is the
+    ``(specs, id maps)`` the attribute labels are read with."""
     parts: dict = {}
     if not (val_images and val_json):
         return parts
-    parts["photos"] = CocoValImages(val_images, val_json, imgsz=imgsz)
-    if aux[0]:
-        parts["photos_aux"] = (CocoDetection if is_detect else CocoInstanceSeg)(
-            val_images, val_json, imgsz=imgsz, transform=build_val_transform(imgsz), shared_aux=aux,
-            **({"rect": True} if rect else {}))
+    parts["photos"] = CocoValImages(val_images, val_json, imgsz=imgsz, shared_aux=aux,
+                                    targets=("boxes" if is_detect else "masks") if aux[0] else None)
     if sets is not None:
         parts["sets"] = CocoSubjectSets(val_images, val_json, imgsz=imgsz, aug=aug_cfg, seed=0, augment=False,
                                         sets={**dataclasses.asdict(sets), "p_single": 0.0, "p_hard": 0.0, "p_random": 0.0},
@@ -667,7 +663,7 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
         ds = parts["photos"]
         keys += [] if is_detect else [f"segm/{k}" for k in _SEGM_KEYS]
         keys += [f"bbox/{k}" for k in _SEGM_KEYS]
-        if "photos_aux" in parts:
+        if ds.targets:
             keys += [n for s in specs for n in attr_metric_names(s)]
         for f, values in group_values(ds.coco, ds.ids, group_by).items():
             keys += [f"{f}={v}/{t}/mAP" for v in values for t in (("bbox",) if is_detect else ("segm", "bbox"))]
@@ -695,16 +691,17 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
     aux_pc = None
     if "photos" in parts:
         fn = evaluate_detection if is_detect else evaluate
-        metrics.update(fn(model, parts["photos"], device=device, batch_size=batch, num_workers=workers,
-                          conf_thres=conf_thres, max_det=max_det, amp=amp, verbose=verbose and main, group_by=group_by))
+        photos = parts["photos"]
+        matched = MatchedAttributes(model, photos.aux_specs, iou_gate=aux_iou_gate,
+                                    class_gate=aux_class_gate) if photos.targets else None
+        metrics.update(fn(model, photos, device=device, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
+                          max_det=max_det, amp=amp, verbose=verbose and main, group_by=group_by, matched=matched))
         if main:
             t = "bbox" if is_detect else "segm"
             LOG.info(f"{tag} {t} mAP {metrics.get(f'{t}/mAP', 0):.4f} mAP50 {metrics.get(f'{t}/mAP50', 0):.4f}"
                   + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}"))
-        if "photos_aux" in parts:  # held-out matched-query accuracy per head
-            val_aux, aux_pc = aux_evaluate(model, parts["photos_aux"], device=device, batch_size=batch,
-                                           num_workers=workers, amp=amp, verbose=verbose and main,
-                                           iou_gate=aux_iou_gate, class_gate=aux_class_gate)
+        if matched is not None:  # held-out matched-query accuracy per head
+            val_aux, aux_pc = matched.result()
             metrics.update(val_aux)
             if main:
                 LOG.info(f"{tag} val aux: " + "  ".join(
@@ -1235,7 +1232,7 @@ def train(
     fixed = CocoSubjectSets.read_sets(mv.val_sets) if mv is not None and mv.val_sets else None
     val_parts = build_val_parts(val_images=val_images, val_json=val_json, imgsz=val_size, aug_cfg=aug_cfg,
                                 aux=(aux_specs, train_ds._attr_id_maps), is_detect=is_detect,
-                                sets=mv.sets if mv is not None else None, fixed=fixed, rect=rect)
+                                sets=mv.sets if mv is not None else None, fixed=fixed)
     if "photos" in val_parts:
         LOG.info(f"[data] val: {len(val_parts['photos'])} images" + (f" at {val_size} px" if val_size != imgsz else ""))
     if "sets" in val_parts:

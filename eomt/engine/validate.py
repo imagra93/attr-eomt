@@ -56,12 +56,15 @@ def _by_canvas(val_ds, model):
     return Subset(val_ds, sorted(range(len(canvas)), key=canvas.__getitem__))
 
 
-def _forwards(model, loader, device, amp: bool):
-    """``(out, image_ids, sizes, metas)`` of each forward over ``loader``'s batches (one per input shape in the batch)."""
-    for x, image_ids, sizes, metas in loader:
+def _forwards(model, loader, device, amp: bool, matched: MatchedAttributes | None = None):
+    """``(out, image_ids, sizes, metas)`` of each forward over ``loader``'s batches (one per input shape in the batch).
+    ``matched`` is given each forward's output with its photos' targets."""
+    for x, image_ids, sizes, metas, *targets in loader:
         for idx, part, part_metas in rect_inputs(x.to(device, non_blocking=True), metas, model):
             with _autocast(device, amp):
                 out = model(part)
+            if matched is not None:
+                matched.add(out, [targets[0][i] for i in idx], part.shape[-2:])
             yield out, [image_ids[i] for i in idx], [sizes[i] for i in idx], part_metas
 
 
@@ -385,6 +388,7 @@ def evaluate(
     attr_iou: float = 0.5,
     group_by: str | list[str] | None = None,
     score: str = "quality",
+    matched: MatchedAttributes | None = None,
 ) -> dict[str, float]:
     """Evaluate ``model`` on ``val_ds`` and return a COCO metrics dict.
 
@@ -399,7 +403,8 @@ def evaluate(
     population is the deployed one (kept detections), not the trainer's matched queries, so the numbers are close to the
     ``val/aux_*`` columns of ``metrics.csv`` but not equal. ``val_ds`` needs the attribute definitions (it builds them
     from its JSON) and the model the same heads and categories. ``group_by`` adds ``<field>=<value>/segm/mAP`` and
-    ``.../bbox/mAP`` per value of an image field.
+    ``.../bbox/mAP`` per value of an image field. ``matched`` collects the trainer's attribute metrics on the way, from
+    the same forwards (``val_ds`` with ``targets="masks"``).
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
@@ -407,6 +412,8 @@ def evaluate(
     contig2cat = val_ds.contig2cat
     aware = is_iou_aware(model)
     cfg = TTAConfig.resolve(augment, tiles)
+    if matched is not None and (cfg is not None or getattr(val_ds, "targets", None) != "masks"):
+        raise ValueError("matched needs val_ds with targets='masks', and no augment / tiles")
     if cfg is not None and not getattr(val_ds, "raw", False):  # the views are cut from the original image
         val_ds = copy.copy(val_ds)
         val_ds.raw = True
@@ -440,7 +447,7 @@ def evaluate(
                 mask_thresh=mask_thresh, min_mask_area=min_mask_area, preprocess_meta=meta, score=score, iou_aware=aware,
             )
             for b, (size, meta) in enumerate(zip(sizes, metas))
-        ]) for out, image_ids, sizes, metas in _forwards(model, bar, device, amp))
+        ]) for out, image_ids, sizes, metas in _forwards(model, bar, device, amp, matched))
 
     for image_ids, results in predicted:
         for img_id, res in zip(image_ids, results):
@@ -486,16 +493,19 @@ def evaluate_detection(
     augment: bool | dict = False,
     tiles: bool | int | dict = False,
     group_by: str | list[str] | None = None,
+    matched: MatchedAttributes | None = None,
 ) -> dict[str, float]:
     """Evaluate a ``family="detect"`` model on ``val_ds`` -> COCO **bbox** metrics.
 
     Mirrors :func:`evaluate` but reads the box head (``pred_boxes``) via
     :func:`~eomt.postprocess.postprocess_detection` and scores only ``bbox`` mAP
     (there are no masks). Returns a metrics dict keyed ``bbox/<metric>`` (and ``<field>=<value>/bbox/mAP`` per value of
-    a ``group_by`` image field).
+    a ``group_by`` image field). ``matched`` as in :func:`evaluate` (``val_ds`` with ``targets="boxes"``).
     """
     if TTAConfig.resolve(augment, tiles) is not None:
         raise NotImplementedError("augment / tiles support the instance family only.")
+    if matched is not None and getattr(val_ds, "targets", None) != "boxes":
+        raise ValueError("matched needs val_ds with targets='boxes'")
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
     _check_class_vocab(model, val_ds)
@@ -503,12 +513,8 @@ def evaluate_detection(
     loader = _loader(shard(val_ds), batch_size, num_workers, collate_val)
 
     bbox_results: list[dict] = []
-    for pixel_values, image_ids, sizes, metas in progress(
-        loader, desc="val", unit="batch", leave=False, disable=not verbose
-    ):
-        pixel_values = pixel_values.to(device, non_blocking=True)
-        with _autocast(device, amp):
-            out = model(pixel_values)
+    bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
+    for out, image_ids, sizes, metas in _forwards(model, bar, device, amp, matched):
         pb = out["pred_boxes"]
         cql = out["class_queries_logits"]
 
@@ -598,95 +604,66 @@ def sweep(
     return rows
 
 
-@torch.no_grad()
-def aux_evaluate(
-    model,
-    val_seg_ds,
-    *,
-    device,
-    batch_size: int = 4,
-    num_workers: int = 4,
-    amp: bool = False,
-    verbose: bool = True,
-    iou_gate: float = 0.5,
-    class_gate: bool = True,
-) -> tuple[dict[str, float], dict[str, dict[int, tuple[int, int]]]]:
-    """Held-out matched-query accuracy per secondary head, plus a per-primary breakdown.
+class MatchedAttributes:
+    """The attribute metrics of the matched queries: per secondary head, its accuracy on the queries that EoMT's matcher
+    gives to the GT instances, over the forwards of a validation (``matched`` of :func:`evaluate` and
+    :func:`evaluate_detection`, over a :class:`~eomt.data.coco.CocoValImages` with ``targets``).
 
-    ``val_seg_ds`` is a :class:`~eomt.data.coco.CocoInstanceSeg` over the val split
-    (deterministic val transform, sharing train's attribute id map). Runs the model
-    as given (the trainer sets its masked-attention regime), matches predictions to GT with EoMT's matcher, and reports top-1
-    accuracy on matched queries (ignoring ``-100`` labels); for a regression head the mean absolute error in real
-    units instead (ignoring NaN) and the other :func:`attr_metric_names`, and the per-primary pairs hold its summed
-    absolute error in place of ``correct``.
-
-    The scalar accuracy uses the same gate as training (``iou_gate`` + ``class_gate``)
-    so it reflects the trained population. The per-primary diagnostic uses an
-    IoU-only gate (no class gate) so primary classes the model often *misclassifies*
-    still show up. Returns ``({metric: value}, {name: {primary_cls: (correct, total)}})``, the metrics keyed as
-    :func:`attr_metric_names` names them (``aux_acc/<head>``, ``aux_mae/<head>``, ...).
+    The scalar metrics use the same gate as training (``iou_gate`` + ``class_gate``), so they reflect the trained
+    population. The per-primary diagnostic uses an IoU-only gate (no class gate), so primary classes the model often
+    *misclassifies* still show up. Ignored labels (``-100``, NaN) do not count.
     """
-    from ..aux_cls import aux_accuracy, aux_accuracy_by_primary, aux_regression_pairs, gate_indices, match_queries
-    from ..data import collate_train
 
-    device = torch.device(device) if not isinstance(device, torch.device) else device
-    model.eval()
-    _check_class_vocab(model, val_seg_ds)  # the class gate compares the model's classes with the val labels
-    loader = _loader(shard(val_seg_ds), batch_size, num_workers, collate_train)
-    hits = {s.name: 0 for s in val_seg_ds.aux_specs}
-    tot = {s.name: 0 for s in val_seg_ds.aux_specs}
-    per_class: dict[str, dict[int, list[int]]] = {s.name: {} for s in val_seg_ds.aux_specs}
-    reg: dict[str, tuple[list, list]] = {s.name: ([], []) for s in val_seg_ds.aux_specs if s.regression}
+    def __init__(self, model, specs, *, iou_gate: float = 0.5, class_gate: bool = True):
+        self.model, self.specs, self.iou_gate, self.class_gate = model, specs, iou_gate, class_gate
+        self.hits = {s.name: 0 for s in specs}
+        self.tot = {s.name: 0 for s in specs}
+        self.per_class: dict[str, dict[int, list]] = {s.name: {} for s in specs}
+        self.reg: dict[str, tuple[list, list]] = {s.name: ([], []) for s in specs if s.regression}
 
-    for pixel_values, mask_labels, class_labels, aux_labels in progress(
-        loader, desc="val-aux", unit="batch", leave=False, disable=not verbose
-    ):
-        pixel_values = pixel_values.to(device, non_blocking=True)
-        mask_labels = [m.to(device) for m in mask_labels]
-        class_labels = [c.to(device) for c in class_labels]
-        aux_labels = {k: [t.to(device) for t in v] for k, v in aux_labels.items()}
-        with _autocast(device, amp):
-            out = model(pixel_values)
-        indices = match_queries(model, out, mask_labels, class_labels)
-        gated = gate_indices(
-            out, indices, mask_labels, class_labels,
-            iou_thr=iou_gate, require_class=class_gate,
-        )
-        for name, (hit, t) in aux_accuracy(
-            model, out, mask_labels, class_labels, aux_labels, indices=gated
-        ).items():
-            hits[name] += hit
-            tot[name] += t
-        for name, (pred, gt) in aux_regression_pairs(model, out, aux_labels, gated).items():
-            reg[name][0].extend(pred.tolist())
-            reg[name][1].extend(gt.tolist())
-        # per-primary diagnostic: IoU-gated only (keep misclassified primaries)
-        iou_only = gate_indices(
-            out, indices, mask_labels, class_labels,
-            iou_thr=iou_gate, require_class=False,
-        )
-        for name, buckets in aux_accuracy_by_primary(
-            model, out, mask_labels, class_labels, aux_labels, indices=iou_only
-        ).items():
-            for cls_id, (c, t) in buckets.items():
-                acc = per_class[name].setdefault(cls_id, [0, 0])
-                acc[0] += c
-                acc[1] += t
+    @torch.no_grad()
+    def add(self, out: dict, targets: list[tuple], hw: tuple[int, int]) -> None:
+        """One forward's output and its photos' ``targets`` (of the square input: the masks are cut to ``hw``)."""
+        from ..aux_cls import aux_accuracy, aux_accuracy_by_primary, aux_regression_pairs, gate_indices, match_queries
 
-    counts = sum_over_processes((hits, tot, per_class))
-    regs = gather(reg)
-    if counts is None:  # several GPUs: the main process reports the counts of all
-        return {}, {}
-    hits, tot, per_class = counts
-    scalar = {}
-    for s in val_seg_ds.aux_specs:
-        if s.regression:
-            scalar.update(regression_metrics(s, [x for r in regs for x in r[s.name][0]],
-                                             [x for r in regs for x in r[s.name][1]]))
-        else:
-            scalar[f"aux_acc/{s.name}"] = hits[s.name] / tot[s.name] if tot[s.name] else float("nan")
-    pc = {n: {c: (v[0], v[1]) for c, v in buckets.items()} for n, buckets in per_class.items()}
-    return scalar, pc
+        dev = out["class_queries_logits"].device
+        on_gpu = [g.to(dev, non_blocking=True) for g, _, _ in targets]
+        geometry = [g if g.dim() == 2 else g[:, :hw[0], :hw[1]].float() for g in on_gpu]
+        classes = [c.to(dev, non_blocking=True) for _, c, _ in targets]
+        labels = {s.name: [t[s.name].to(dev, non_blocking=True) for _, _, t in targets] for s in self.specs}
+        indices = match_queries(self.model, out, geometry, classes)
+        by_iou = gate_indices(out, indices, geometry, classes, iou_thr=self.iou_gate)
+        gated = gate_indices(out, by_iou, geometry, classes, iou_thr=0.0, require_class=True) if self.class_gate else by_iou
+        for name, (hit, n) in aux_accuracy(self.model, out, geometry, classes, labels, indices=gated).items():
+            self.hits[name] += hit
+            self.tot[name] += n
+        for name, (pred, gt) in aux_regression_pairs(self.model, out, labels, gated).items():
+            self.reg[name][0].extend(pred.tolist())
+            self.reg[name][1].extend(gt.tolist())
+        for name, buckets in aux_accuracy_by_primary(self.model, out, geometry, classes, labels, indices=by_iou).items():
+            for c, (hit, n) in buckets.items():
+                acc = self.per_class[name].setdefault(c, [0, 0])
+                acc[0] += hit
+                acc[1] += n
+
+    def result(self) -> tuple[dict[str, float], dict[str, dict[int, tuple]]]:
+        """``({metric: value}, {head: {primary class: (correct, total)}})``, the metrics keyed as
+        :func:`attr_metric_names` names them (``aux_acc/<head>``, ``aux_mae/<head>``, ...); for a regression head the
+        per-primary pairs hold the summed absolute error in place of ``correct``. On several GPUs, the counts of all,
+        in the main process (the others: empty)."""
+        counts = sum_over_processes((self.hits, self.tot, self.per_class))
+        regs = gather(self.reg)
+        if counts is None:
+            return {}, {}
+        hits, tot, per_class = counts
+        scalar = {}
+        for s in self.specs:
+            if s.regression:
+                scalar.update(regression_metrics(s, [x for r in regs for x in r[s.name][0]],
+                                                 [x for r in regs for x in r[s.name][1]]))
+            else:
+                scalar[f"aux_acc/{s.name}"] = hits[s.name] / tot[s.name] if tot[s.name] else float("nan")
+        return scalar, {n: {c: tuple(v) for c, v in buckets.items()} for n, buckets in per_class.items()}
 
 
 class _Indexed(torch.utils.data.Dataset):

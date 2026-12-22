@@ -16,8 +16,8 @@ from PIL import Image
 from eomt import build_model
 from eomt.aux_cls import aux_loss
 from eomt.config import AuxHeadSpec
-from eomt.data import CocoInstanceSeg, TrainAugment
-from eomt.data.transforms import _homography
+from eomt.data import CocoDetection, CocoInstanceSeg, CocoValImages, TrainAugment
+from eomt.data.transforms import _homography, build_val_transform
 
 from test_augment import _mini_coco, _rects  # noqa: E402  (tests/ is on sys.path)
 
@@ -92,6 +92,85 @@ def test_train_with_a_regression_head_then_predict_real_values(tmp_path):
     assert set(pred["aux"]) == {"kind"}
     with pytest.raises(ValueError, match="regression"):
         validate_group_by(("class", "cost"), model.aux_specs)
+
+
+@pytest.mark.parametrize("targets", ["masks", "boxes"])
+def test_the_validation_photos_bring_the_targets_of_training(tmp_path, targets):
+    """Those of the training datasets without augmentation, photo by photo, with none for a photo without annotations."""
+    img_dir, jf = _with_cost(tmp_path)
+    coco = json.loads(jf.read_text())
+    Image.new("RGB", (160, 120)).save(img_dir / "empty.png")
+    coco["images"].append({"id": 99, "file_name": "empty.png", "width": 160, "height": 120})
+    coco["annotations"].append({**coco["annotations"][0], "id": 999, "iscrowd": 1})
+    jf.write_text(json.dumps(coco))
+    train = (CocoInstanceSeg if targets == "masks" else CocoDetection)(img_dir, jf, 112, transform=build_val_transform(112))
+    val = CocoValImages(img_dir, jf, 112, shared_aux=(train.aux_specs, train._attr_id_maps), targets=targets)
+    plain = CocoValImages(img_dir, jf, 112)
+    assert len(train) == 4 and len(val) == 5 and len(plain[0]) == 5
+    for i, img_id in enumerate(val.ids):
+        geometry, classes, attrs = val[i][5]
+        assert torch.equal(val[i][0], plain[i][0])
+        if img_id == 99:
+            assert len(geometry) == len(classes) == len(attrs["kind"]) == len(attrs["cost"]) == 0
+            continue
+        _, g, c, a = train[train.ids.index(img_id)]
+        assert torch.equal(geometry.float(), g) and torch.equal(classes, c) and attrs.keys() == a.keys()
+        assert all(torch.equal(attrs[k].nan_to_num(-1), a[k].nan_to_num(-1)) for k in a)
+    with pytest.raises(ValueError, match="targets"):
+        CocoValImages(img_dir, jf, 112, targets="points")
+
+
+@pytest.mark.parametrize("family, rect", [("instance", False), ("instance", True), ("detect", False)])
+def test_one_validation_pass_gives_the_map_and_the_matched_attributes(tmp_path, family, rect):
+    from eomt.aux_cls import aux_accuracy, aux_accuracy_by_primary, match_queries
+    from eomt.engine.train import build_val_parts, val_metric_keys, validate_parts
+    from eomt.preprocess import rect_canvas
+
+    img_dir, jf = _with_cost(tmp_path)
+    detect = family == "detect"
+    specs, maps = (lambda d: (d.aux_specs, d._attr_id_maps))(CocoInstanceSeg(img_dir, jf, imgsz=112))
+    parts = build_val_parts(val_images=img_dir, val_json=jf, imgsz=112, aug_cfg=None, aux=(specs, maps), is_detect=detect)
+    torch.manual_seed(0)
+    model = build_model("s", nc=1, imgsz=112, aux_heads=specs, family=family).eval()
+    model.rect = rect
+    sizes = []
+    model.register_forward_pre_hook(lambda _, args: sizes.append(tuple(args[0].shape)))
+    kw = dict(device=torch.device("cpu"), workers=0, verbose=False, is_detect=detect)
+    got, per_class = validate_parts(model, parts, batch=3, aux_iou_gate=0.0, aux_class_gate=False, **kw)
+    assert [n for n, *_ in sizes] == [3, 1] and sizes[0][2:] == ((84, 112) if rect else (112, 112))  # 4 photos, once each
+    assert set(got) == set(val_metric_keys(parts, specs, is_detect=detect))
+    # by hand, photo by photo
+    hit = tot = 0
+    by_class = {}
+    for x, _, w, h, meta, (g, c, a) in (parts["photos"][i] for i in range(4)):
+        if rect:
+            ch, cw = rect_canvas(h, w, 112)
+            x, g = x[:, :ch, :cw], g[:, :ch, :cw]
+        out = model(x[None])
+        labels = {k: [v] for k, v in a.items()}
+        pairs = match_queries(model, out, [g.float()], [c])
+        k, n = aux_accuracy(model, out, [g.float()], [c], labels, indices=pairs)["kind"]
+        hit, tot = hit + k, tot + n
+        for cls, (k, n) in aux_accuracy_by_primary(model, out, [g.float()], [c], labels, indices=pairs)["kind"].items():
+            by_class[cls] = tuple(u + v for u, v in zip(by_class.get(cls, (0, 0)), (k, n)))
+    assert tot == 8 and got["aux_acc/kind"] == hit / tot and per_class["kind"] == by_class
+    assert math.isfinite(got["aux_mae/cost"]) and per_class["cost"][0][1] == 6  # one without a value, one out of range
+    # an untrained model finds nothing: the gate on the IoU leaves no query to score
+    none, _ = validate_parts(model, parts, batch=2, aux_iou_gate=1.0, **kw)
+    assert math.isnan(none["aux_acc/kind"]) and none["bbox/mAP"] == got["bbox/mAP"]
+
+
+def test_matched_attributes_need_the_targets(tmp_path):
+    from eomt.engine.validate import MatchedAttributes, evaluate, evaluate_detection
+
+    img_dir, jf = _with_cost(tmp_path)
+    ds, boxes = CocoValImages(img_dir, jf, 112), CocoValImages(img_dir, jf, 112, targets="boxes")
+    model = build_model("s", nc=1, imgsz=112, aux_heads=ds.aux_specs)
+    kw = dict(device="cpu", num_workers=0, matched=MatchedAttributes(model, ds.aux_specs))
+    for call in (lambda: evaluate(model, ds, **kw), lambda: evaluate(model, boxes, **kw),
+                 lambda: evaluate(model, ds, augment=True, **kw), lambda: evaluate_detection(model, ds, **kw)):
+        with pytest.raises(ValueError, match="targets"):
+            call()
 
 
 def test_augmentation_measures_the_fraction_of_each_instance_kept_in_view():

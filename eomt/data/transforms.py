@@ -1141,16 +1141,19 @@ def _eval_normalize():
     return v2.Compose([v2.ToDtype(torch.float32, scale=True), v2.Normalize(mean=_MEAN, std=_STD)])
 
 
+def letterbox_target(target, hw: tuple[int, int], imgsz: int):
+    """The masks ``(N, H, W)`` or boxes (tv_tensors) of an ``hw`` photo, in its letterboxed ``imgsz`` square."""
+    nh, nw = letterbox_size(*hw, imgsz)
+    return TF.pad(TF.resize(target, [nh, nw]), [0, 0, imgsz - nw, imgsz - nh], fill=0)  # nearest for masks
+
+
 def _eval_letterbox(img, masks, *, imgsz: int, norm):
     # img: uint8 Image (C, H, W); masks: uint8 Mask (N, H, W) — pad bottom/right.
     h, w = img.shape[-2], img.shape[-1]
     nh, nw = letterbox_size(h, w, imgsz)
     img = TF.resize(img, [nh, nw], antialias=True)
-    masks = TF.resize(masks, [nh, nw])  # nearest for masks
-    pad = [0, 0, imgsz - nw, imgsz - nh]  # left, top, right, bottom
-    img = TF.pad(img, pad, fill=_PAD_RGB)
-    masks = TF.pad(masks, pad, fill=0)
-    return norm(img, masks)
+    img = TF.pad(img, [0, 0, imgsz - nw, imgsz - nh], fill=_PAD_RGB)  # left, top, right, bottom
+    return norm(img, letterbox_target(masks, (h, w), imgsz))
 
 
 def _eval_stretch(img, masks, *, resize, norm):

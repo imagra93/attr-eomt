@@ -71,6 +71,11 @@ it did):
   `None` there).
 - **COCO evaluation on every core**: with 20,000 detections or more, the categories are shared over up to 16 processes
   (Linux). The same numbers in a quarter of the time: 35 -> 8 s for 340,000 detections (boxes and masks) of 27 classes.
+- **A validation takes one pass over the photos, not two**: the attribute metrics of the matched queries (`aux_acc/*`,
+  `aux_mae/*`) come from the same forwards as the mAP. 43 % less time (L, 644 px, 200 photos), and the annotation file
+  is read once. The mAP is the same; the attribute metrics may move in the fourth decimal, as they now read the photos
+  resized as in prediction. `eomt.engine.validate.MatchedAttributes` replaces `aux_evaluate` (`CocoValImages` gives a
+  photo's annotations with `targets="masks"` or `"boxes"`).
 - **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
 - **Fix**: with more than two input sizes (`imgsz_mix`), some of the compiled blocks' graphs went past PyTorch's limit and

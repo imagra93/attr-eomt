@@ -31,7 +31,7 @@ from torch.utils.data import Dataset
 
 from ..config import AuxHeadSpec
 from ..preprocess import open_image, preprocess_numpy, rect_canvas
-from .transforms import AugConfig, TrainAugment, build_val_transform
+from .transforms import AugConfig, TrainAugment, build_val_transform, letterbox_target
 
 
 def _build_category_maps(coco):
@@ -742,6 +742,16 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
         return image_t, masks_t.float(), class_t, attr_t
 
 
+def _norm_cxcywh(boxes_xyxy: torch.Tensor, imgsz: int) -> torch.Tensor:
+    """``xyxy`` pixel boxes of an ``imgsz`` square -> normalized ``cxcywh`` in ``[0, 1]``, clamped to it."""
+    b = boxes_xyxy.clamp(min=0, max=imgsz)
+    w = (b[:, 2] - b[:, 0]).clamp(min=0)
+    h = (b[:, 3] - b[:, 1]).clamp(min=0)
+    cx = b[:, 0] + 0.5 * w
+    cy = b[:, 1] + 0.5 * h
+    return torch.stack([cx, cy, w, h], dim=1) / imgsz
+
+
 class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
     """COCO object detection -> ``(pixel_values, boxes, class_labels, attrs)``.
 
@@ -798,15 +808,6 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
 
     def __len__(self) -> int:
         return len(self.ids)
-
-    def _norm_cxcywh(self, boxes_xyxy: torch.Tensor) -> torch.Tensor:
-        """``xyxy`` pixel boxes -> normalized ``cxcywh`` in ``[0, 1]``; clamp to canvas."""
-        b = boxes_xyxy.clamp(min=0, max=self.imgsz)
-        w = (b[:, 2] - b[:, 0]).clamp(min=0)
-        h = (b[:, 3] - b[:, 1]).clamp(min=0)
-        cx = b[:, 0] + 0.5 * w
-        cy = b[:, 1] + 0.5 * h
-        return torch.stack([cx, cy, w, h], dim=1) / self.imgsz
 
     def __getitem__(self, idx: int):
         from torchvision import tv_tensors
@@ -880,7 +881,7 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
             class_t = torch.zeros((0,), dtype=torch.long)
             attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
 
-        return image_t, self._norm_cxcywh(boxes_t), class_t, attr_t
+        return image_t, _norm_cxcywh(boxes_t, self.imgsz), class_t, attr_t
 
 
 class CocoValImages(_FromRecords, Dataset):
@@ -890,6 +891,10 @@ class CocoValImages(_FromRecords, Dataset):
     this dataset only needs to deliver preprocessed pixels and identity/size. With
     ``raw=True`` it delivers the decoded RGB image ``(H, W, 3)`` uint8 instead (and
     ``meta=None``), for test-time augmentation, which preprocesses each view itself.
+
+    ``targets`` (``"masks"`` or ``"boxes"``) adds a sixth element, the photo's annotations as training sees them at this
+    input: ``(masks (N, imgsz, imgsz) uint8 or normalized cxcywh boxes (N, 4), class ids, {attribute: labels})``, for
+    the metrics of the matched queries (:class:`eomt.engine.validate.MatchedAttributes`).
     """
 
     def __init__(
@@ -904,13 +909,20 @@ class CocoValImages(_FromRecords, Dataset):
         attributes: list[str] | dict | bool = True,
         shared_aux: tuple[list[AuxHeadSpec], dict] | None = None,
         raw: bool = False,
+        targets: str | None = None,
     ):
         from pycocotools.coco import COCO
+
+        if targets not in (None, "masks", "boxes"):
+            raise ValueError(f"targets={targets!r}: 'masks', 'boxes' or None")
+        if targets and not letterbox:
+            raise ValueError("targets are the letterboxed input's: letterbox must be True")
 
         self.img_dir = Path(img_dir)
         self.imgsz = imgsz
         self.letterbox = letterbox
         self.raw = raw
+        self.targets = targets
         self.mean = mean
         self.std = std
         self.coco = COCO(str(json_file))
@@ -929,13 +941,13 @@ class CocoValImages(_FromRecords, Dataset):
                 )
             )
         self.ids = sorted(self.coco.getImgIds())
-        self._pack(annotations=False)
+        self._pack(annotations=targets is not None)
 
     def __len__(self) -> int:
         return len(self.ids)
 
     def __getitem__(self, idx: int):
-        img_id, (info, _) = self.ids[idx], self._records[idx]
+        img_id, (info, anns) = self.ids[idx], self._records[idx]
         img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         orig_w, orig_h = img.size
         if self.raw:
@@ -943,7 +955,31 @@ class CocoValImages(_FromRecords, Dataset):
         chw, meta = preprocess_numpy(
             np.array(img), self.imgsz, letterbox=self.letterbox, mean=self.mean, std=self.std,
         )
-        return torch.from_numpy(chw), int(img_id), orig_w, orig_h, meta
+        item = (torch.from_numpy(chw), int(img_id), orig_w, orig_h, meta)
+        return item if self.targets is None else (*item, self._targets(anns, info, (orig_h, orig_w)))
+
+    def _targets(self, anns: list, info: dict, hw: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor, dict]:
+        """The annotations of one photo of ``hw`` px in its letterboxed input; one that leaves no pixel there (a box:
+        under 1 px) is no target, as in training."""
+        from torchvision import tv_tensors
+
+        anns = [a for a in anns if not a["iscrowd"]]
+        if self.targets == "masks":
+            anns, rles = _nonempty_rles([a for a in anns if a.get("segmentation")], info)
+            masks = _decode_into(rles, rles[0]["size"]) if rles else torch.zeros((0, *hw), dtype=torch.uint8)
+            geometry = torch.as_tensor(letterbox_target(tv_tensors.Mask(masks), masks.shape[-2:], self.imgsz))
+            keep = geometry.flatten(1).amax(1) > 0
+        else:
+            xyxy = [[x, y, x + w, y + h] for x, y, w, h in (a["bbox"] for a in anns)]
+            boxes = torch.tensor(xyxy, dtype=torch.float32).reshape(-1, 4)
+            fmt = tv_tensors.BoundingBoxFormat.XYXY
+            b = torch.as_tensor(letterbox_target(tv_tensors.BoundingBoxes(boxes, format=fmt, canvas_size=hw), hw, self.imgsz))
+            keep = ((b[:, 2] - b[:, 0]) > 1) & ((b[:, 3] - b[:, 1]) > 1)
+            geometry = _norm_cxcywh(b, self.imgsz)
+        classes = [self.cat2contig[a["category_id"]] for a in anns]
+        attrs = {s.name: _attr_tensor(s, [_attr_label(s, self._attr_id_maps, a.get("attributes") or {}, c)
+                                          for a, c in zip(anns, classes)])[keep] for s in self.aux_specs}
+        return geometry[keep], torch.tensor(classes, dtype=torch.long)[keep], attrs
 
 
 def collate_train(batch):
@@ -966,9 +1002,12 @@ def collate_train(batch):
 
 
 def collate_val(batch):
+    """``(pixel_values, image_ids, sizes, metas)`` of :class:`CocoValImages` items, and with ``targets`` the list of
+    them."""
     # raw images (``CocoValImages(raw=True)``) differ in size: kept as a list
     pixel_values = torch.stack([b[0] for b in batch]) if isinstance(batch[0][0], torch.Tensor) else [b[0] for b in batch]
     image_ids = [b[1] for b in batch]
     sizes = [(b[2], b[3]) for b in batch]
     metas = [b[4] for b in batch]
-    return pixel_values, image_ids, sizes, metas
+    targets = ([b[5] for b in batch],) if len(batch[0]) > 5 else ()
+    return pixel_values, image_ids, sizes, metas, *targets
