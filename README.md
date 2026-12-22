@@ -368,7 +368,8 @@ the annealing earlier, e.g. `[0.1667, 0.6667]`, or a lower `ema_decay` can short
 or 1 of it along the other, not in a padded square: 30 % fewer patches with 4:3 and 16:9 photos, 30 % less time per step,
 and the same mAP or slightly better in our runs. The checkpoint keeps it, so its model is validated and predicts so too. A
 checkpoint trained on squares (every one before 3.3) keeps them, and a training that starts from it as well, unless
-`rect: true`.
+`rect: true`. A multi-view post-training takes its checkpoint's shapes too: each photo of a set goes through the network
+in its own, and reads the others in the cross-view attention.
 
 A **short fine-tune** wants its own recipe: a lower `optim.lr0`, a shorter `optim.warmup_steps`, a lower
 `optim.ema_decay`, and `optim.mask_anneal: false` for a model deployed mask-free.

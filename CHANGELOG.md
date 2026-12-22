@@ -37,12 +37,17 @@ it did):
   slightly better (S trained both ways on one dataset, one seed: 17.9 against 17.5 %).
   - A batch takes photos of one shape, the same on every GPU; the few left over at the end of an epoch are padded. An
     epoch begins by its largest input, so a batch that does not fit in memory stops the run at its first step.
+  - A multi-view post-training takes them from its checkpoint. The photos of a set mix shapes: each goes through the
+    network in its own (`EoMTModel.forward(canvas=...)`), and they meet in the cross-view attention only, each photo
+    reading every token of the others. 14 % less time per step with 23 % fewer patches (L with LoRA, sets of 2 photos at
+    644 px, RTX 3090), without `torch.compile`, which these steps do not go through. Its effect on the mAP is not
+    measured yet. Validation, `predict_set` and `predict(subject=True)` do the same.
   - The checkpoint keeps it: its model is validated and predicts so too, and a photo's result does not depend on the
     photos beside it. A checkpoint trained on squares keeps them, and so does a training that starts from it unless
     `rect=True`: without their padding it loses mAP.
   - TensorRT: an engine for 4:3, 16:9, 3:4 and square inputs, instead of one (each holds its own weights); a photo of
     another shape goes in the smallest that holds it.
-  - Instance family, photo by photo, with the built-in augmentation; sets of photos keep square inputs.
+  - Instance family with the built-in augmentation; the detect family keeps square inputs.
 - **A new model can start from EoMT trained on COCO** (`pretrained: coco`, `EoMT("l", pretrained="coco")`; default: the
   DINOv2 backbone alone, as before): the authors' weights of each size on the Hugging Face Hub, or any EoMT in Hugging
   Face's format (a repository or a folder). The queries, the mask head and its upscaling start trained too; the classes

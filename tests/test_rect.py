@@ -8,6 +8,7 @@ import json
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F  # noqa: N812
 from PIL import Image
 
 from eomt import EoMT, build_model
@@ -18,6 +19,7 @@ from eomt.engine.batches import Batches
 from eomt.engine.predict import predict_batch, predict_set
 from eomt.engine.train import check_train, train
 from eomt.engine.validate import evaluate
+from eomt.model import NO_MASK, _Photos, _places
 from eomt.postprocess import masks_to_original
 from eomt.preprocess import preprocess_numpy, rect_canvas, rect_inputs
 from eomt.serialization import load_model, summarize_checkpoint
@@ -187,11 +189,81 @@ def test_a_training_keeps_its_shape_in_the_checkpoint_and_the_evaluation(data, t
     assert shapes == {(84, 112), (112, 84), (112, 112)} and str(a) == str(b)
 
 
+def test_a_batch_of_several_shapes_gives_what_each_photo_gives_alone(model):
+    canvas = [(84, 112), (112, 84), (112, 112), (84, 112)]
+    x = torch.randn(4, 3, IMGSZ, IMGSZ)  # past a photo's canvas there is noise: nothing may see it
+    with torch.no_grad():
+        out, trunk = model(x, canvas=canvas), model.eomt.encode_trunk(x, canvas)
+        again = model(x, canvas=canvas, trunk=trunk)
+        assert [len(t) for t in trunk] == [2, 1, 1] and torch.equal(again["masks_queries_logits"], out["masks_queries_logits"])
+        for b, (h, w) in enumerate(canvas):
+            alone, masks = model(x[b:b + 1, :, :h, :w]), out["masks_queries_logits"][b].clone()
+            mh, mw = alone["masks_queries_logits"].shape[-2:]
+            assert masks.shape[-2:] == (64, 64) and (mh, mw) == (h * 64 // 112, w * 64 // 112)
+            assert torch.allclose(masks[:, :mh, :mw], alone["masks_queries_logits"][0], atol=1e-4)
+            masks[:, :mh, :mw] = NO_MASK
+            assert (masks == NO_MASK).all()
+            for k in ("class_queries_logits", "query_embed", "photo_embed"):
+                assert torch.allclose(out[k][b], alone[k][0], atol=1e-4), k
+        # one shape, smaller than the batch
+        same = model(x[:2], canvas=[(84, 112)] * 2)["masks_queries_logits"]
+        assert torch.equal(same[:, :, :48], model(x[:2, :, :84])["masks_queries_logits"]) and (same[:, :, 48:] == NO_MASK).all()
+
+
+def test_the_photos_of_a_set_read_each_other_whatever_their_shapes():
+    """The cross-view sublayer on photos of two shapes against its definition, photo by photo: its queries and pooled
+    patches attend to every token of the others. And the whole model: what a photo of a set gives does not depend on the
+    padding or on its place in the batch."""
+    torch.manual_seed(0)
+    m = build_model("s", nc=2, imgsz=IMGSZ, fpn_scales=[2.0, 1.0, 0.5], xview={"max_views": 4, "trunk": [7]}, matcher={},
+                    detail_branch={"width": 16, "fine": True, "deform": True, "upscale": True}).eval()
+    m.init_xview()
+    for sub in (*m.eomt.xview, *m.eomt.xview_trunk.values()):
+        for gate in (sub.gate, sub.patch_gate):
+            if gate is not None:
+                torch.nn.init.normal_(gate.weight, std=0.02)
+                torch.nn.init.constant_(gate.bias, 0.3)
+    block, a = m.eomt.xview[0], m.eomt.xview[0].attention
+    nq, prefix, d = m.config.num_queries, m.eomt.embeddings.num_prefix_tokens, m.config.hidden_size
+    x, canvas = torch.randn(4, 3, IMGSZ, IMGSZ), [(84, 112), (112, 84), (84, 112), (112, 112)]
+    shapes = _Photos.of(x, canvas, 14)
+    grids = [p.grid for p in shapes]
+    assert [p.rows for p in shapes] == [[0, 2], [1], [3]] and grids == [(6, 8), (8, 6), (8, 8)]
+    hidden = [torch.randn(len(p.rows), nq + prefix + p.grid[0] * p.grid[1], d) for p in shapes]
+    of = {b: (s, r) for s, p in enumerate(shapes) for r, b in enumerate(p.rows)}
+    heads = lambda t: t.view(1, -1, a.num_heads, a.head_dim).transpose(1, 2)  # noqa: E731
+    with torch.no_grad():
+        out = block(hidden, grids, _places([[2, 0, 1]], shapes, "cpu"), nq, prefix)
+        for b in range(3):
+            (s, r), others = of[b], [of[j] for j in range(3) if j != b]
+            own, grid = block.norm(hidden[s][r]), grids[s]
+            pooled = F.avg_pool2d(own[nq + prefix:].T.view(1, d, *grid), 2)
+            rows = torch.cat((own[:nq], pooled.flatten(2)[0].T))
+            seen = torch.cat([block.norm(hidden[i][j]) for i, j in others])
+            read = F.scaled_dot_product_attention(heads(a.q_proj(rows)), heads(a.k_proj(seen)), heads(a.v_proj(seen)))
+            gate = torch.cat((block.gate(rows[:nq]), block.patch_gate(rows[nq:]))).tanh().T[None, :, :, None]
+            upd = a.out_proj((read * gate).transpose(1, 2).reshape(-1, d))
+            spread = F.interpolate(upd[nq:].T.view(1, d, *pooled.shape[-2:]), size=grid, mode="nearest")
+            want = hidden[s][r] + torch.cat((upd[:nq], torch.zeros(prefix, d), spread.flatten(2)[0].T))
+            assert torch.allclose(out[s][r], want, atol=1e-5)
+        assert torch.equal(out[2], hidden[2])  # a photo of no set
+        ids, order = torch.tensor([0, 0, 0, 1]), torch.tensor([3, 1, 2, 0])
+        got = m(x, set_ids=ids, canvas=canvas)
+        noise = x.clone()
+        for b, (h, w) in enumerate(canvas):
+            noise[b, :, h:], noise[b, :, :, w:] = 7.0, 7.0
+        moved = m(noise[order], set_ids=ids[order], canvas=[canvas[i] for i in order])
+        apart = m(x, set_ids=torch.arange(4), canvas=canvas)
+    for k in ("masks_queries_logits", "class_queries_logits", "photo_embed"):
+        assert torch.allclose(moved[k], got[k][order], atol=1e-3), k
+        assert torch.allclose(apart[k][3], got[k][3], atol=1e-4) and not torch.allclose(apart[k][0], got[k][0], atol=1e-2)
+
+
 def test_what_takes_square_inputs_says_so(data):
     kw = dict(train_images=str(data[0]), train_json=str(data[1]))
     assert check_train(**kw)["rect"] is True and check_train(**kw, rect=False)["rect"] is False
     for own in ({"family": "detect"}, {"train_transform": lambda *a: a}):
         assert check_train(**kw, **own)["rect"] is False  # square by itself
-    for bad in ({"family": "detect"}, {"train_transform": lambda *a: a}, {"multiview": {}, "init_weights": "x.pt"}):
+    for bad in ({"family": "detect"}, {"train_transform": lambda *a: a}):
         with pytest.raises(ValueError, match="rect"):
             check_train(**kw, **bad, rect=True)

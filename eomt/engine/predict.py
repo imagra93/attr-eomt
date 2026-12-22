@@ -29,7 +29,8 @@ from .._log import LOG
 from ..config import check_score
 from ..matcher import link_probabilities, mask_boxes
 from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
-from ..preprocess import decode_image, open_image, orient, preprocess_numpy, preprocess_torch, rect_inputs
+from ..preprocess import (decode_image, open_image, orient, photo_canvases, preprocess_numpy, preprocess_torch,
+                          rect_inputs)
 from ..serialization import load_model
 from ..tta import TTAConfig, predict_views
 from ..visualize import draw_instances
@@ -349,10 +350,13 @@ def predict_set(
         raise ValueError("predict_set: the detect family predicts photos one by one (predict_batch)")
     prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
     x, metas = _stack(prepared, device), [meta for _, meta in prepared]
-    together = getattr(model, "xview_cfg", None)  # one forward, on squares; without cross-view each photo in its shape
+    # cross-view: one forward, each photo on its own input within the squares; else the photos of each shape apart
+    together = getattr(model, "xview_cfg", None) and len(images) > 1
+    own = photo_canvases(metas, model) if together else None
+    kw = {} if own is None else {"canvas": own}
     results: list[dict] = [{}] * len(images)
     for idx, x, metas in [(range(len(images)), x, metas)] if together else rect_inputs(x, metas, model):
-        out = _forward(model, x, device, amp, set_ids=torch.zeros(len(idx), dtype=torch.long))
+        out = _forward(model, x, device, amp, set_ids=torch.zeros(len(idx), dtype=torch.long), **kw)
         for b, (i, meta) in enumerate(zip(idx, metas)):
             res = _postprocess(model, out, b, sizes[i], meta, conf_thres, max_det, mask_thresh, score)
             q = res["query_idx"].to(out["query_embed"].device)

@@ -374,7 +374,8 @@ class EoMT:
                                 imgsz=imgsz or (rc.get("val") or {}).get("imgsz") or int(model.image_size),
                                 aug_cfg=AugConfig.resolve(rc.get("aug") if isinstance(rc.get("aug"), dict) else None),
                                 aux=(model.aux_specs, probe._attr_id_maps), sets=mv.sets,
-                                fixed=CocoSubjectSets.read_sets(fixed) if fixed else None)
+                                fixed=CocoSubjectSets.read_sets(fixed) if fixed else None,
+                                rect=model.rect, patch_size=model.patch_size)
         aux = rc.get("aux") or {}
         link_conf = (rc.get("inference") or {}).get("conf_thres", _inference_kw(model)["conf_thres"])
         metrics, _ = validate_parts(

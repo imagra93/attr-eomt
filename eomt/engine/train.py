@@ -659,11 +659,13 @@ def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float
 
 
 def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect: bool = False,
-                    sets: SubjectSetConfig | None = None, fixed=None) -> dict:
+                    sets: SubjectSetConfig | None = None, fixed=None, rect: bool = False,
+                    patch_size: int = PATCH_SIZE) -> dict:
     """The validation data of a run: ``photos`` (the val images one by one, COCO mAP), with their annotations for the
     matched-query attribute metrics when there are heads, and, for a multi-view post-training (``sets``), ``sets``: fixed
-    sets of the val photos of each subject, unaugmented (``fixed`` file names, else drawn with seed 0). ``aux`` is the
-    ``(specs, id maps)`` the attribute labels are read with."""
+    sets of the val photos of each subject, unaugmented (``fixed`` file names, else drawn with seed 0; ``rect``: each
+    photo in its own shape, for a model of rectangular inputs). ``aux`` is the ``(specs, id maps)`` the attribute labels
+    are read with."""
     parts: dict = {}
     if not (val_images and val_json):
         return parts
@@ -672,7 +674,7 @@ def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect
     if sets is not None:
         parts["sets"] = CocoSubjectSets(val_images, val_json, imgsz=imgsz, aug=aug_cfg, seed=0, augment=False,
                                         sets={**dataclasses.asdict(sets), "p_single": 0.0, "p_hard": 0.0, "p_random": 0.0},
-                                        shared_aux=aux, fixed=fixed)
+                                        shared_aux=aux, fixed=fixed, rect=rect, patch_size=patch_size)
     return parts
 
 
@@ -901,13 +903,13 @@ def _check_sizes(patch: int, imgsz: int, val_imgsz: int | None, imgsz_mix: dict 
                              f"{f'{low} or ' if low else ''}{low + patch}")
 
 
-def _rect(rect: bool | None, family: str, train_transform, multiview, src: dict | None = None) -> bool:
+def _rect(rect: bool | None, family: str, train_transform, src: dict | None = None) -> bool:
     """``rect`` as the run uses it. Not given: as the checkpoint it starts from (``src``) was trained, or, a new model,
     on wherever a training can take each photo in its own shape."""
-    can = family != "detect" and train_transform is None and multiview is None
+    can = family != "detect" and train_transform is None
     if rect and not can:
-        raise ValueError("rect: the instance family photo by photo, with the built-in augmentation, only (the photos of a "
-                         "multi-view set, the detect family and a train_transform of your own take square inputs)")
+        raise ValueError("rect: the instance family with the built-in augmentation only (the detect family and a "
+                         "train_transform of your own take square inputs)")
     if rect is None:
         rect = True if src is None else src.get("rect")
     return bool(rect) and can
@@ -929,7 +931,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
                              "than 1 (the rest trains at imgsz)")
         if family == "detect" or train_transform is not None:
             raise ValueError("imgsz_mix: instance family and built-in augmentation only")
-    _rect(rect, family, train_transform, mv)
+    _rect(rect, family, train_transform)
     if aug_cfg.ignore_px and (family == "detect" or train_transform is not None or mv is not None):
         raise ValueError("aug.ignore_px: the instance family photo by photo, with the built-in augmentation, only")
     if mcfg.denoising_queries and (family == "detect" or mv is not None):
@@ -1000,7 +1002,7 @@ def check_train(**kw) -> dict:
     # warm start without one given)
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
              None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
-    rect = _rect(a["rect"], a["family"], a["train_transform"], mv)
+    rect = _rect(a["rect"], a["family"], a["train_transform"])
     if a["resume"] or (rect and start is not None and a["rect"] is None):
         rect = None
     return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"], "rect": rect,
@@ -1069,9 +1071,11 @@ def train(
     and the checkpoints keep ``imgsz``. Instance family, with the built-in augmentation.
     ``rect`` trains each photo in its own shape, ``imgsz`` along its long side and 9/16, 3/4 or 1 of it along the other
     (:func:`eomt.preprocess.rect_canvas`), not in a padded square: about 30 % fewer patches for 4:3 and 16:9 photos. The
-    batches take photos of one shape, and the checkpoint keeps it: its model is validated and predicts so too. Default: on
-    for a new model of the instance family with the built-in augmentation, and as its checkpoint for a warm start (one
-    trained on squares keeps them); a resume keeps its run's, and the sets of a multi-view post-training are square.
+    batches take photos of one shape, and the checkpoint keeps it: its model is validated and predicts so too. The sets of
+    a multi-view post-training mix shapes: there each photo goes through the network on its own, and reads the others'
+    tokens in the cross-view attention only. Default: on for a new model of the instance family with the built-in
+    augmentation, and as its checkpoint for a warm start or a post-training (one trained on squares keeps them); a resume
+    keeps its run's.
 
     ``epochs`` sets the schedule: the LR decay and the masked-attention annealing span it (12 is the official COCO
     instance recipe); ``stop_after_epochs`` ends the run earlier on the same schedule (truncated A/B runs). ``batch`` is
@@ -1152,7 +1156,7 @@ def train(
         patch_size = mcfg.patch_size
     _check_sizes(patch_size, imgsz, vcfg.imgsz, imgsz_mix)
     is_detect = family == "detect"
-    rect = bool(resume_ckpt.get("rect")) if resume_ckpt is not None else _rect(rect, family, train_transform, multiview, src)
+    rect = bool(resume_ckpt.get("rect")) if resume_ckpt is not None else _rect(rect, family, train_transform, src)
     if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
         run_dir = Path(resume_path).parent.parent  # a resume continues in the run's own folder
     else:
@@ -1211,7 +1215,8 @@ def train(
     if mv is not None:  # sets of photos of one subject, with the checkpoint's attribute heads
         ck_heads = [h["name"] for h in src.get("aux_heads") or []]
         train_ds = CocoSubjectSets(train_images, train_json, imgsz=imgsz, aug=aug_cfg, sets=mv.sets,
-                                   attributes={n: attributes.get(n) for n in ck_heads} if attributes else ck_heads)
+                                   attributes={n: attributes.get(n) for n in ck_heads} if attributes else ck_heads,
+                                   rect=rect, patch_size=patch_size)
         _adopt_checkpoint_aux(train_ds, src)
         from ..reid import validate_group_by
 
@@ -1235,9 +1240,9 @@ def train(
     if data_seed is None:
         data_seed = seed if seed is not None else broadcast(random.SystemRandom().randrange(2**31))
     if rect:
-        shapes = Counter(tuple(c) for c in train_ds.canvas.tolist())
-        patches = sum(n * h * w for (h, w), n in shapes.items()) / (len(train_ds) * imgsz * imgsz)
-        LOG.info("[data] rectangular inputs: " + ", ".join(f"{w} x {h} px {n / len(train_ds):.0%}" for (h, w), n in
+        shapes, photos = Counter(tuple(c) for c in train_ds.canvas.tolist()), len(train_ds.canvas)
+        patches = sum(n * h * w for (h, w), n in shapes.items()) / (photos * imgsz * imgsz)
+        LOG.info("[data] rectangular inputs: " + ", ".join(f"{w} x {h} px {n / photos:.0%}" for (h, w), n in
                                                          shapes.most_common()) + f"; {1 - patches:.0%} fewer patches")
     shares = (1 - sum(imgsz_mix.values()), *imgsz_mix.values()) if imgsz_mix else ()
     if imgsz_mix:  # one view of the data per size, and each batch from one of them
@@ -1248,7 +1253,9 @@ def train(
         LOG.info(f"[data] balance {balance:g}: the photos of {', '.join(f'{n} x{f:.1f}' for n, f in rare.items())}; the "
                  f"others {len(weights) / sum(weights):.2f} times an epoch")
     batches = Batches(len(train_ds), batch, seed=data_seed, drop_last=drop_last, shares=shares, weights=weights,
-                      sizes=(imgsz, *imgsz_mix) if imgsz_mix else (), shapes=train_ds.canvas.tolist() if rect else None)
+                      sizes=(imgsz, *imgsz_mix) if imgsz_mix else (),
+                      shapes=train_ds.canvas.tolist() if rect and mv is None else None,
+                      pixels=train_ds.pixels() if mv is not None else None)
     seen = train_ds if not imgsz_mix else ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)])
     train_loader = DataLoader(
         Seeded(seen, data_seed), batch_sampler=batches, num_workers=workers,
@@ -1261,7 +1268,7 @@ def train(
     fixed = CocoSubjectSets.read_sets(mv.val_sets) if mv is not None and mv.val_sets else None
     val_parts = build_val_parts(val_images=val_images, val_json=val_json, imgsz=val_size, aug_cfg=aug_cfg,
                                 aux=(aux_specs, train_ds._attr_id_maps), is_detect=is_detect,
-                                sets=mv.sets if mv is not None else None, fixed=fixed)
+                                sets=mv.sets if mv is not None else None, fixed=fixed, rect=rect, patch_size=patch_size)
     if "photos" in val_parts:
         LOG.info(f"[data] val: {len(val_parts['photos'])} images" + (f" at {val_size} px" if val_size != imgsz else ""))
     if "sets" in val_parts:
@@ -1416,7 +1423,8 @@ def train(
     def micro_step(m, pixel_values, geom_labels, class_labels, aux_labels, set_ids=None, inst_ids=None, extras=None):
         """One micro-batch: the model's loss (detection, in the forward) plus the matching and attribute losses on the
         final prediction's matching, gated. Returns ``(loss, stats)``, the stats as device tensors."""
-        partial = {} if extras is None else {"ignore_masks": extras["ignore"], "neg_weight": extras["neg_weight"]}
+        partial = {} if extras is None else {"ignore_masks": extras["ignore"], "neg_weight": extras["neg_weight"],
+                                             "canvas": extras.get("canvas")}
         attn_w = mv.attn_w if mv is not None and cross_view else 0.0
         out = m(pixel_values, class_labels=class_labels, set_ids=set_ids if cross_view else None,
                 keep_xview_attn=attn_w > 0, **{geom_key: geom_labels}, **partial)
@@ -1434,8 +1442,7 @@ def train(
             loss = loss + mv.match_w * m_loss
             stats["match"] = (m_loss.detach(), mstats)
         if attn_w > 0:
-            grid = (pixel_values.shape[-2] // m.patch_size, pixel_values.shape[-1] // m.patch_size)
-            x_loss = xview_attention_loss(m, out, gated, inst_ids, geom_labels, grid)
+            x_loss = xview_attention_loss(m, out, gated, inst_ids, geom_labels)
             loss = loss + attn_w * x_loss
             stats["attn"] = x_loss.detach()
         if aux_specs:
@@ -1471,7 +1478,9 @@ def train(
     net.eomt.recompute_masks = bool(recompute_masks)
     if compile and dev.type == "cuda":  # after the EMA's copy: the averaged model stays plain
         error = compile_error(dev)
-        if error is None:
+        if rect and mv is not None:  # up to max_views photos of each shape: too many kinds of input to compile
+            LOG.info("[compile] the photos of a set in shapes of their own: this training goes without torch.compile")
+        elif error is None:
             net.compile_blocks(dynamic=False if imgsz_mix or rect else None)
             LOG.info("[compile] the repeated blocks go through torch.compile: the first steps of each input shape are "
                      "slower")
@@ -1615,8 +1624,8 @@ def train(
             aux_labels = {k: [t.to(dev, non_blocking=True) for t in v] for k, v in aux_labels.items()}
             if extras is not None:
                 neg = extras["neg_weight"]
-                extras = {"ignore": [None if t is None else t.to(dev, non_blocking=True) for t in extras["ignore"]],
-                          "neg_weight": None if neg is None else neg.to(dev, non_blocking=True)}
+                extras = {**extras, "neg_weight": None if neg is None else neg.to(dev, non_blocking=True),
+                          "ignore": [None if t is None else t.to(dev, non_blocking=True) for t in extras["ignore"]]}
 
             # gradient accumulation: zero at the start of each window, step on its boundary (or the epoch's last batch);
             # on several GPUs the gradients are averaged over them on the boundary only

@@ -35,6 +35,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch.utils.checkpoint import checkpoint
 
 from ._log import LOG
+from .aux_cls import _index
 from .box_loss import DetectionLoss
 from .config import (
     DEFAULT_IMAGE_SIZE,
@@ -675,7 +676,7 @@ class QueryCrossAttention(nn.Module):
         return queries + self.layer_scale(self.out_proj(attn))
 
 
-def _set_groups(set_ids, device) -> list[torch.Tensor]:
+def _set_groups(set_ids) -> list[list[int]]:
     """Batch indices of every set of at least two photos (``set_ids`` ``[B]``: photos with equal ids form one set).
     A photo alone in its set is in no group: the cross-view modules leave it exactly as it is."""
     if set_ids is None:
@@ -683,8 +684,31 @@ def _set_groups(set_ids, device) -> list[torch.Tensor]:
     groups: dict[int, list[int]] = {}
     for b, s in enumerate(torch.as_tensor(set_ids).tolist()):
         groups.setdefault(int(s), []).append(b)
-    return [torch.tensor(g).pin_memory().to(device, non_blocking=True) if torch.device(device).type == "cuda"
-            else torch.tensor(g) for g in groups.values() if len(g) > 1]
+    return [g for g in groups.values() if len(g) > 1]
+
+
+class _Photos:
+    """The photos of a batch that share an input shape, on their way through :class:`EoMTEncoder`: their places in the
+    batch (``rows``), their pixels ``x``, their patch ``grid``, and what each block leaves for the next ones."""
+
+    def __init__(self, rows: list[int], x: torch.Tensor, patch: int):
+        self.rows, self.x = rows, x
+        self.grid = (x.shape[-2] // patch, x.shape[-1] // patch)
+        self.hidden = self.detail = self.bank = self.deform_values = None
+        self.geometry, self.classes = [], []  # its predictions, one per supervised block and the final one
+
+    @classmethod
+    def of(cls, pixel_values: torch.Tensor, canvas, patch: int) -> list["_Photos"]:
+        """The batch by input shape, in the order they appear. ``canvas``: each photo's own ``(height, width)``, from the
+        top left corner of the batch's; ``None``: all of it."""
+        if canvas is None:
+            return [cls(list(range(pixel_values.shape[0])), pixel_values, patch)]
+        rows: dict[tuple[int, int], list[int]] = {}
+        for b, (h, w) in enumerate(canvas):
+            rows.setdefault((int(h), int(w)), []).append(b)
+        whole = len(rows) == 1
+        return [cls(r, (pixel_values if whole else pixel_values[_index(r, pixel_values.device)])[..., :h, :w], patch)
+                for (h, w), r in rows.items()]
 
 
 class CrossViewAttention(nn.Module):
@@ -732,60 +756,93 @@ class CrossViewAttention(nn.Module):
         self.norm.load_state_dict(block.norm1.state_dict())
         self.attention.load_state_dict({k: v for k, v in block.attention.state_dict().items() if k != "out_proj.bias"})
 
-    def attend_others(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
-        """What the rows ``q`` ``(V, heads, R, dim)`` of each photo of a set read in the tokens ``k``, ``v``
-        ``(V, N, heads, dim)`` of its other photos: ``(out, keys, others)``, ``out`` as ``q``, and per photo the keys it
-        read ``(heads, (V - 1) N, dim)`` and the photos they are of, in order.
+    def attend_others(self, q: list[torch.Tensor], k: list[torch.Tensor], v: list[torch.Tensor]):
+        """What the rows ``q[i]`` ``(heads, R_i, dim)`` of each photo of a set read in the tokens ``k``, ``v`` (each
+        ``(N_i, heads, dim)``) of its other photos: ``(out, keys, others)``, ``out[i]`` as ``q[i]``, and per photo the
+        keys it read ``(heads, their N, dim)`` and the photos they are of, in order.
 
         Photo ``i`` reads photos ``i + 1 ... i + V - 1`` (modulo ``V``), which are contiguous in the tokens of photos
         ``1 ... V - 1, 0 ... V - 2`` laid one after the other: one call per photo, on a window of them. So a set keeps
         its tokens twice, not ``V - 1`` times, and its memory grows with the photos, not with their square."""
-        views, n = k.shape[:2]
-        k, v = (torch.cat((t[1:], t[:-1])).flatten(0, 1).transpose(0, 1) for t in (k, v))  # [heads, (2V - 2) N, dim]
-        windows = [slice(i * n, (i + views - 1) * n) for i in range(views)]
+        views, sizes = len(k), [t.shape[0] for t in k]
+        k, v = (torch.cat((*t[1:], *t[:-1])).transpose(0, 1) for t in (k, v))  # [heads, the tokens twice less two's, dim]
+        starts = [sum(sizes[1:i + 1]) for i in range(views)]
+        windows = [slice(at, at + sum(sizes) - own) for at, own in zip(starts, sizes)]
         keys = [k[:, w] for w in windows]
-        out = [F.scaled_dot_product_attention(q[i: i + 1], keys[i][None], v[None, :, w], scale=self.attention.scale)
+        out = [F.scaled_dot_product_attention(q[i][None], keys[i][None], v[None, :, w], scale=self.attention.scale)[0]
                for i, w in enumerate(windows)]
-        return torch.cat(out), keys, [[(i + j) % views for j in range(1, views)] for i in range(views)]
+        return out, keys, [[(i + j) % views for j in range(1, views)] for i in range(views)]
 
-    def forward(self, hidden_states: torch.Tensor, groups: list[torch.Tensor], num_queries: int, num_prefix: int,
-                grid: tuple[int, int], cache: list | None = None) -> torch.Tensor:
+    def forward(self, hidden: list[torch.Tensor], grids: list[tuple[int, int]], sets: list, num_queries: int,
+                num_prefix: int, cache: list | None = None) -> list[torch.Tensor]:
+        """``hidden``: the tokens ``[B, N, D]`` of the batch's photos by input shape, and ``grids`` the patch grid of each
+        shape. ``sets``: each set's photos and where they are (:func:`_places`). Returns ``hidden`` updated."""
         a, nq = self.attention, num_queries
         h, dh, d = a.num_heads, a.head_dim, a.embed_dim
-        n = hidden_states.shape[1]
         start = nq + num_prefix  # the first patch token
-        queries, patches = hidden_states[:, :nq], hidden_states[:, start:]
-        for idx in groups:
-            v_n = len(idx)
-            x = self.norm(hidden_states[idx])  # [V, N, D]: every token of the set's photos
-            k = a.k_proj(x).view(v_n, n, h, dh)
-            v = a.v_proj(x).view(v_n, n, h, dh)
-            rows = x[:, :nq]
-            if self.patches:
-                pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(v_n, d, *grid), self.pool,
-                                      ceil_mode=any(side % self.pool for side in grid))  # exportable when it divides
-                pgrid = pooled.shape[-2:]
-                rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [V, Q + P, D]
-            qh = a.q_proj(rows).view(v_n, rows.shape[1], h, dh).transpose(1, 2)  # [V, h, R, dh]
+        queries, patches = [x[:, :nq] for x in hidden], [x[:, start:] for x in hidden]
+        for photos, members in sets:
+            views = len(photos)
+            q, k, v, kept = [None] * views, [None] * views, [None] * views, []  # of each photo, at its place in the set
+            for shape, idx, places in members:
+                x, grid = self.norm(hidden[shape][idx]), grids[shape]  # [n, N, D]: every token of these photos
+                n, tokens = len(places), x.shape[1]
+                ks, vs = a.k_proj(x).view(n, tokens, h, dh), a.v_proj(x).view(n, tokens, h, dh)
+                rows, pgrid = x[:, :nq], None
+                if self.patches:
+                    pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(n, d, *grid), self.pool,
+                                          ceil_mode=any(side % self.pool for side in grid))  # exportable when it divides
+                    pgrid = pooled.shape[-2:]
+                    rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [n, Q + P, D]
+                qs = a.q_proj(rows).view(n, rows.shape[1], h, dh).transpose(1, 2)  # [n, h, R, dh]
+                kept.append((rows, pgrid))
+                for i, place in enumerate(places):
+                    q[place], k[place], v[place] = qs[i], ks[i], vs[i]
             if cache is None and torch.compiler.is_exporting():  # exported (TensorRT): one call, as its engines have it
-                ar = torch.arange(v_n - 1, device=x.device)  # photo i's partners: every other photo, in order
-                others = ar[None] + (ar[None] >= torch.arange(v_n, device=x.device)[:, None]).long()
-                kk, vv = (t[others].reshape(v_n, (v_n - 1) * n, h, dh).transpose(1, 2) for t in (k, v))
-                out = F.scaled_dot_product_attention(qh, kk, vv, scale=a.scale)  # [V, h, R, dh]
+                ar = torch.arange(views - 1, device=x.device)  # photo i's partners: every other photo, in order
+                others = ar[None] + (ar[None] >= torch.arange(views, device=x.device)[:, None]).long()
+                kk, vv = (t[others].reshape(views, (views - 1) * tokens, h, dh).transpose(1, 2) for t in (ks, vs))
+                read = F.scaled_dot_product_attention(qs, kk, vv, scale=a.scale)  # photos of one shape: [V, h, R, dh]
             else:
-                out, keys, others = self.attend_others(qh, k, v)
+                read, keys, others = self.attend_others(q, k, v)
                 if cache is not None and nq:
-                    cache.append({"idx": idx, "q": qh[:, :, :nq], "k": keys, "others": others, "tokens": n})
-            if nq:
-                gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [V, h, Q, 1]
-                upd = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(v_n, nq, d))
-                queries = queries.index_add(0, idx, upd.to(queries.dtype))
-            if self.patches:
-                pgate = torch.tanh(self.patch_gate(rows[:, nq:])).transpose(1, 2)[..., None]  # [V, h, P, 1]
-                pupd = a.out_proj((out[:, :, nq:] * pgate).transpose(1, 2).reshape(v_n, -1, d))
-                pupd = F.interpolate(pupd.transpose(1, 2).reshape(v_n, d, *pgrid), size=grid, mode="nearest")
-                patches = patches.index_add(0, idx, pupd.flatten(2).transpose(1, 2).to(patches.dtype))
-        return torch.cat((queries, hidden_states[:, nq:start], patches), dim=1)
+                    of = {place: grids[shape] for shape, _, places in members for place in places}
+                    cache.append({"photos": photos, "grids": [of[i] for i in range(views)], "q": [t[:, :nq] for t in q],
+                                  "k": keys, "others": others})
+            for (shape, idx, places), (rows, pgrid) in zip(members, kept):
+                n = len(places)
+                out = read if torch.is_tensor(read) else torch.stack([read[place] for place in places])  # [n, h, R, dh]
+                if nq:
+                    gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [n, h, Q, 1]
+                    upd = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(n, nq, d))
+                    queries[shape] = queries[shape].index_add(0, idx, upd.to(queries[shape].dtype))
+                if self.patches:
+                    pgate = torch.tanh(self.patch_gate(rows[:, nq:])).transpose(1, 2)[..., None]  # [n, h, P, 1]
+                    pupd = a.out_proj((out[:, :, nq:] * pgate).transpose(1, 2).reshape(n, -1, d))
+                    pupd = F.interpolate(pupd.transpose(1, 2).reshape(n, d, *pgrid), size=grids[shape], mode="nearest")
+                    patches[shape] = patches[shape].index_add(
+                        0, idx, pupd.flatten(2).transpose(1, 2).to(patches[shape].dtype))
+        return [torch.cat((qu, x[:, nq:start], pa), dim=1) for qu, x, pa in zip(queries, hidden, patches)]
+
+
+def _places(groups: list[list[int]], shapes: list[_Photos], device) -> list[tuple]:
+    """Each set (its batch indices) as ``(photos, members)``: those, and the set's photos by input shape, ``(shape, rows,
+    places)`` each: the shape's index, their rows in its tokens and their places in the set."""
+    at = {b: (i, row) for i, p in enumerate(shapes) for row, b in enumerate(p.rows)}
+    sets = []
+    for photos in groups:
+        by: dict[int, tuple[list[int], list[int]]] = {}
+        for place, b in enumerate(photos):
+            shape, row = at[b]
+            rows, places = by.setdefault(shape, ([], []))
+            rows.append(row)
+            places.append(place)
+        sets.append((photos, [(shape, _index(rows, device), places) for shape, (rows, places) in by.items()]))
+    return sets
+
+
+#: What a mask logit is outside a photo's own input, where a batch of several shapes is padded: no mask.
+NO_MASK = -50.0
 
 
 #: Cross-view settings (``EoMTModel(xview=...)``, saved in the checkpoint): whether the pooled patch tokens take part
@@ -1015,9 +1072,10 @@ class EoMTEncoder(nn.Module):
         set_ids: torch.Tensor | None = None,
         ignore_masks: list[torch.Tensor | None] | None = None,
         neg_weight: torch.Tensor | None = None,
-        trunk: torch.Tensor | None = None,
+        trunk: torch.Tensor | list[torch.Tensor] | None = None,
         keep_xview_attn: bool = False,
         one_set: bool = False,
+        canvas: list[tuple[int, int]] | None = None,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -1025,119 +1083,86 @@ class EoMTEncoder(nn.Module):
         (:class:`~eomt.loss.EoMTLoss`). In training every query block's prediction is supervised (deep supervision) and
         ``indices`` is the final prediction's query->target matching.
 
-        ``trunk``: the hidden states :meth:`encode_trunk` returned for ``pixel_values``, to run only the query blocks
-        (e.g. a set predicted alone and together). ``keep_xview_attn`` keeps each cross-view sublayer's query rows and
-        keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`. ``one_set`` makes every photo of the
+        ``canvas``: the ``(height, width)`` of each photo's own input, from the top left corner of the batch's: the rest of
+        ``pixel_values`` is padding, which the network does not see. Each photo gives what it gives alone on its
+        canvas (and its set's photos read its own tokens only); the masks, the labels and the loss are of the batch's
+        size, with no mask in the padding.
+
+        ``trunk``: the hidden states :meth:`encode_trunk` returned for ``pixel_values`` (and ``canvas``), to run only the
+        query blocks (e.g. a set predicted alone and together). ``keep_xview_attn`` keeps each cross-view sublayer's query
+        rows and keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`. ``one_set`` makes every photo of the
         batch one set, as ``set_ids`` all equal would, without reading ids (so the forward exports, e.g. to
         TensorRT)."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
+        device = pixel_values.device
+        shapes = _Photos.of(pixel_values, canvas, self.config.patch_size)
         if self.xview is None:
-            groups = []
-        elif one_set:
+            sets = []
+        elif one_set and canvas is None:
             n = pixel_values.shape[0]
-            groups = [torch.arange(n, device=pixel_values.device)] if n > 1 else []
+            sets = [(list(range(n)), [(0, torch.arange(n, device=device), list(range(n)))])] if n > 1 else []
         else:
-            groups = _set_groups(set_ids, pixel_values.device)
-        xview_cache = [] if keep_xview_attn and groups else None
-        geom_per_layer, class_per_layer = (), ()
+            groups = _set_groups(torch.zeros(pixel_values.shape[0]) if one_set else set_ids)
+            sets = _places(groups, shapes, device)
+        xview_cache = [] if keep_xview_attn and sets else None
         is_detect = self.family == "detect"
         geom_labels = box_labels if is_detect else mask_labels  # GT geometry for this family
         training = self.training and geom_labels is not None
 
-        # The actual patch grid of this input (it may differ from the trained grid at another input size).
-        ps = self.config.patch_size
-        grid = (pixel_values.shape[-2] // ps, pixel_values.shape[-1] // ps)
         targets = geom_labels if is_detect or not training else MaskTargets(geom_labels)
         noisy, noisy_pairs, extra = None, None, 0
-        if self.denoise is not None and training and not groups:  # queries of its own instances, ahead of the model's
-            noisy, noisy_pairs = self.denoise(targets, class_labels)
+        if self.denoise is not None and training and not sets and canvas is None:
+            noisy, noisy_pairs = self.denoise(targets, class_labels)  # queries of its own instances, ahead of the model's
             extra = noisy.shape[1]
-        nq = self.config.num_queries + extra
+        nq, prefix = self.config.num_queries + extra, self.embeddings.num_prefix_tokens
         first_query_block = self.num_hidden_layers - self.config.num_blocks
-        hidden_states = self.encode_trunk(pixel_values) if trunk is None else trunk
-        bank_feats = bank_pos = None
-        detail = self.detail_branch(pixel_values, grid) if self.detail_branch is not None else None
-        deform = detail is not None and self.detail_branch.deform is not None
-        deform_values = None
-        query_span = (nq, nq + self.embeddings.num_prefix_tokens) if deform else None
+        if trunk is None:
+            trunk = [self._trunk(p.x) for p in shapes]
+        for p, hidden in zip(shapes, [trunk] if torch.is_tensor(trunk) else trunk):
+            p.hidden = hidden
+            p.detail = self.detail_branch(p.x, p.grid) if self.detail_branch is not None else None
 
-        for idx, layer_module in enumerate(self.layers):
-            if idx < first_query_block:  # the trunk blocks above encode_trunk's, each with its cross-view sublayer
-                if idx >= self.trunk_split:
-                    hidden_states = layer_module(hidden_states)
-                if self.xview_trunk is not None and groups and str(idx) in self.xview_trunk:
-                    hidden_states = self.xview_trunk[str(idx)](hidden_states, groups, 0,
-                                                               self.embeddings.num_prefix_tokens, grid)
+        def together(sublayer, queries: int, cache=None) -> None:
+            """Each photo takes what the other photos of its set show."""
+            hidden = sublayer([p.hidden for p in shapes], [p.grid for p in shapes], sets, queries, prefix, cache)
+            for p, x in zip(shapes, hidden):
+                p.hidden = x
+
+        for idx, layer in enumerate(self.layers):
+            block = idx - first_query_block
+            if block < 0:  # the trunk blocks above encode_trunk's, each with its cross-view sublayer
+                for p in shapes if idx >= self.trunk_split else ():
+                    p.hidden = layer(p.hidden)
+                if self.xview_trunk is not None and sets and str(idx) in self.xview_trunk:
+                    together(self.xview_trunk[str(idx)], 0)
                 continue
-            if idx == first_query_block:
-                if self.fpn_scales:  # the multi-scale bank, built once at the injection point
-                    patch = hidden_states[:, self.embeddings.num_prefix_tokens:]  # [B, Hn*Wn, hidden]
-                    patch2d = patch.transpose(1, 2).reshape(patch.shape[0], -1, *grid)
-                    levels = self.fpn(patch2d)
-                    if detail is not None and "fine" in detail:  # pixel detail into the 2x level
-                        i = self.fpn_scales.index(2.0)
-                        levels = [lv + detail["fine"].to(lv.dtype) if j == i else lv for j, lv in enumerate(levels)]
-                    bank_feats, bank_pos = self.bank(levels)
-                    if deform:
-                        fine_level = levels[self.fpn_scales.index(2.0)] if 2.0 in self.fpn_scales else None
-                        deform_values = self.detail_branch.deform_values(detail, fine_level)
-                elif deform:
-                    deform_values = self.detail_branch.deform_values(detail, None)
-                query = self.query.weight[None, :, :].expand(hidden_states.shape[0], -1, -1).to(hidden_states.device)
-                hidden_states = torch.cat((*([] if noisy is None else [noisy]), query, hidden_states), dim=1)
+            for p in shapes:
+                if block == 0:
+                    self._add_queries(p, noisy)
+                self._query_block(p, block, layer, nq, extra, training)
+            if sets:
+                together(self.xview[block], nq, xview_cache)
 
-            block_idx = idx - first_query_block
-            in_query_blocks = block_idx >= 0
-            attention_mask = None
-            if in_query_blocks:
-                prob = 0.0 if is_detect else self.mask_probs[block_idx]
-                if training or prob > 0:
-                    norm_hidden_states = self.layernorm(hidden_states)
-                    if training:  # deep supervision: every query block's prediction
-                        geom, cls = self._predict(norm_hidden_states, grid,
-                                                  None if is_detect else INTERMEDIATE_UPSCALE_STEPS, detail, nq)
-                        geom_per_layer += (geom,)
-                        class_per_layer += (cls,)
-                    else:  # masked inference: only the attention mask needs this prediction
-                        with torch.no_grad():
-                            geom, _ = self.predict(norm_hidden_states, grid, INTERMEDIATE_UPSCALE_STEPS, detail)
-                    if prob > 0:  # a block whose annealing probability reached 0 builds no mask at all
-                        attention_mask = self._build_attention_mask(hidden_states[:, extra:], geom[:, extra:].detach(),
-                                                                    prob, grid)
-
-            looks = None
-            if deform and in_query_blocks:
-                hidden_states, looks = layer_module(hidden_states, attention_mask, query_span, extra)
-            else:
-                hidden_states = layer_module(hidden_states, attention_mask, None, extra)
-            if self.fpn_scales and in_query_blocks:  # the queries gather fine / coarse context from the bank
-                refined = self.cross_blocks[block_idx](hidden_states[:, :nq], bank_feats, bank_pos)
-                hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
-            if looks is not None:  # the queries sample pixel detail around where they look (deformable attention)
-                ref = attention_centroid(looks, grid)
-                refined = self.detail_branch.deform[block_idx](hidden_states[:, :nq], ref, deform_values)
-                hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
-            if groups and in_query_blocks:  # cross-view: each photo takes what the other photos show
-                hidden_states = self.xview[block_idx](hidden_states, groups, nq, self.embeddings.num_prefix_tokens,
-                                                      grid, xview_cache)
-
-        sequence_output = self.layernorm(hidden_states)
-        geom_final, class_queries_logits = self._predict(sequence_output, grid, None, detail, nq)
-        quality_logits = None
-        if self.quality_head is not None:
-            quality_logits = self.quality_head(sequence_output[:, :nq])[..., 0]
-        geom_per_layer += (geom_final,)
-        class_per_layer += (class_queries_logits,)
+        quality = []
+        for p in shapes:
+            p.hidden = self.layernorm(p.hidden)
+            geom, cls = self._predict(p.hidden, p.grid, None, p.detail, nq)
+            p.geometry.append(geom)
+            p.classes.append(cls)
+            if self.quality_head is not None:
+                quality.append(self.quality_head(p.hidden[:, :nq])[..., 0])
+        geom_per_layer, class_per_layer, quality_logits, sequence_output = self._as_batch(
+            shapes, tuple(pixel_values.shape[-2:]), quality, nq)
         noisy_predictions = ()
         if extra:  # the queries made from the instances: their predictions apart, with a loss of their own below
             noisy_predictions = [(g[:, :extra], c[:, :extra], None) for g, c in zip(geom_per_layer, class_per_layer)]
             if quality_logits is not None:
                 noisy_predictions[-1] = (*noisy_predictions[-1][:2], quality_logits[:, :extra])
                 quality_logits = quality_logits[:, extra:]
-            geom_per_layer, class_per_layer = (tuple(x[:, extra:] for x in y) for y in (geom_per_layer, class_per_layer))
-            geom_final, class_queries_logits = geom_per_layer[-1], class_per_layer[-1]
+            geom_per_layer, class_per_layer = ([x[:, extra:] for x in y] for y in (geom_per_layer, class_per_layer))
             sequence_output = sequence_output[:, extra:]
+        geom_final, class_queries_logits = geom_per_layer[-1], class_per_layer[-1]
 
         loss = indices = None
         if training and class_labels is not None:
@@ -1164,10 +1189,95 @@ class EoMTEncoder(nn.Module):
             xview_attn=xview_cache,
         )
 
-    def encode_trunk(self, pixel_values: torch.Tensor) -> torch.Tensor:
+    def _add_queries(self, p: _Photos, noisy: torch.Tensor | None) -> None:
+        """What the query blocks read of the photos ``p`` besides their tokens (the multi-scale bank, the detail the
+        deformable attention samples), made once from the last tokens without queries, and the queries before them."""
+        levels = None
+        if self.fpn_scales:
+            patch = p.hidden[:, self.embeddings.num_prefix_tokens:]  # [B, Hn*Wn, hidden]
+            levels = self.fpn(patch.transpose(1, 2).reshape(patch.shape[0], -1, *p.grid))
+            if p.detail is not None and "fine" in p.detail:  # pixel detail into the 2x level
+                i = self.fpn_scales.index(2.0)
+                levels = [lv + p.detail["fine"].to(lv.dtype) if j == i else lv for j, lv in enumerate(levels)]
+            p.bank = self.bank(levels)
+        if p.detail is not None and self.detail_branch.deform is not None:
+            fine = levels[self.fpn_scales.index(2.0)] if levels is not None and 2.0 in self.fpn_scales else None
+            p.deform_values = self.detail_branch.deform_values(p.detail, fine)
+        query = self.query.weight[None, :, :].expand(p.hidden.shape[0], -1, -1).to(p.hidden.device)
+        p.hidden = torch.cat((*([] if noisy is None else [noisy]), query, p.hidden), dim=1)
+
+    def _query_block(self, p: _Photos, block: int, layer: Layer, nq: int, extra: int, training: bool) -> None:
+        """Query block ``block`` on the photos ``p``: in training the prediction before it (deep supervision), the ViT
+        block, with the attention masked while the annealing says so, and the queries' own sublayers."""
+        is_detect = self.family == "detect"
+        attention_mask = None
+        prob = 0.0 if is_detect else self.mask_probs[block]
+        if training or prob > 0:
+            norm_hidden_states = self.layernorm(p.hidden)
+            if training:  # deep supervision: every query block's prediction
+                geom, cls = self._predict(norm_hidden_states, p.grid, None if is_detect else INTERMEDIATE_UPSCALE_STEPS,
+                                          p.detail, nq)
+                p.geometry.append(geom)
+                p.classes.append(cls)
+            else:  # masked inference: only the attention mask needs this prediction
+                with torch.no_grad():
+                    geom, _ = self.predict(norm_hidden_states, p.grid, INTERMEDIATE_UPSCALE_STEPS, p.detail)
+            if prob > 0:  # a block whose annealing probability reached 0 builds no mask at all
+                attention_mask = self._build_attention_mask(p.hidden[:, extra:], geom[:, extra:].detach(), prob, p.grid)
+
+        looks = None
+        if p.deform_values is not None:
+            span = (nq, nq + self.embeddings.num_prefix_tokens)
+            p.hidden, looks = layer(p.hidden, attention_mask, span, extra)
+        else:
+            p.hidden = layer(p.hidden, attention_mask, None, extra)
+        if self.fpn_scales:  # the queries gather fine / coarse context from the bank
+            refined = self.cross_blocks[block](p.hidden[:, :nq], *p.bank)
+            p.hidden = torch.cat((refined, p.hidden[:, nq:]), dim=1)
+        if looks is not None:  # the queries sample pixel detail around where they look (deformable attention)
+            ref = attention_centroid(looks, p.grid)
+            refined = self.detail_branch.deform[block](p.hidden[:, :nq], ref, p.deform_values)
+            p.hidden = torch.cat((refined, p.hidden[:, nq:]), dim=1)
+
+    def _as_batch(self, shapes: list[_Photos], hw: tuple[int, int], quality: list[torch.Tensor], nq: int):
+        """The predictions of every supervised block, the quality logits and the final tokens of the whole batch, in its
+        order: those of the photos of a smaller shape than the batch's ``hw`` padded to it."""
+        first = shapes[0]
+        if len(shapes) == 1 and tuple(first.x.shape[-2:]) == hw:
+            return first.geometry, first.classes, quality[0] if quality else None, first.hidden
+        grid, b = tuple(side // self.config.patch_size for side in hw), sum(len(p.rows) for p in shapes)
+        rows = [_index(p.rows, first.x.device) for p in shapes]
+
+        def batch(parts: list[torch.Tensor], maps: bool = False, fill: float = 0.0) -> torch.Tensor:
+            """``parts``, one per shape, as one tensor; ``maps``: on the photos' grids, or a multiple of them."""
+            x = parts[0]
+            size = tuple(side * x.shape[-1] // first.grid[1] for side in grid) if maps else x.shape[2:]
+            out = x.new_full((b, x.shape[1], *size), fill)
+            for at, part in zip(rows, parts):
+                if maps:
+                    out[at, :, :part.shape[-2], :part.shape[-1]] = part
+                else:
+                    out[at] = part
+            return out
+
+        detect, start = self.family == "detect", nq + self.embeddings.num_prefix_tokens
+        geometry = [batch(list(g), not detect, NO_MASK) for g in zip(*(p.geometry for p in shapes))]
+        classes = [batch(list(c)) for c in zip(*(p.classes for p in shapes))]
+        patches = batch([p.hidden[:, start:].transpose(1, 2).unflatten(-1, p.grid) for p in shapes], maps=True)
+        hidden = torch.cat((batch([p.hidden[:, :start] for p in shapes]), patches.flatten(2).transpose(1, 2)), 1)
+        return geometry, classes, batch(quality) if quality else None, hidden
+
+    def encode_trunk(self, pixel_values: torch.Tensor, canvas=None, run=None) -> torch.Tensor | list[torch.Tensor]:
         """The hidden states a photo has the same alone and in its set: the embeddings and every block before the
         queries, or before the first trunk cross-view sublayer's block included (``trunk_split``); ``forward(trunk=)``
-        runs the rest."""
+        runs the rest. With ``canvas``, a list: of the photos of each shape. ``run``: what gives them for a batch of one
+        shape in place of these blocks (a TensorRT engine)."""
+        run = run or self._trunk
+        if canvas is None:
+            return run(pixel_values)
+        return [run(p.x) for p in _Photos.of(pixel_values, canvas, self.config.patch_size)]
+
+    def _trunk(self, pixel_values: torch.Tensor) -> torch.Tensor:
         hidden_states = self.embeddings(pixel_values)
         for layer_module in self.layers[: self.trunk_split]:
             hidden_states = layer_module(hidden_states)
@@ -1420,9 +1530,10 @@ class EoMTModel(nn.Module):
         set_ids: torch.Tensor | None = None,
         ignore_masks: list[torch.Tensor | None] | None = None,
         neg_weight: torch.Tensor | None = None,
-        trunk: torch.Tensor | None = None,
+        trunk: torch.Tensor | list[torch.Tensor] | None = None,
         keep_xview_attn: bool = False,
         one_set: bool = False,
+        canvas: list[tuple[int, int]] | None = None,
     ):
         out = self.eomt(
             pixel_values=pixel_values,
@@ -1435,6 +1546,7 @@ class EoMTModel(nn.Module):
             trunk=trunk,
             keep_xview_attn=keep_xview_attn,
             one_set=one_set,
+            canvas=canvas,
         )
         training = out.loss is not None
         if self.family == "detect":
@@ -1457,6 +1569,11 @@ class EoMTModel(nn.Module):
         content = F.max_pool2d(pixel_values.detach().abs().amax(1, keepdim=True).float(), ps).flatten(1) > 0
         if content.shape[1] != patches.shape[1]:  # not one input patch per token: every token
             content = torch.ones(patches.shape[:2], dtype=torch.bool, device=patches.device)
+        if canvas is not None:  # outside a photo's own input there are no tokens, whatever the pixels
+            inside = torch.zeros(len(canvas), *(side // ps for side in pixel_values.shape[-2:]), dtype=torch.bool)
+            for own, (h, w) in zip(inside, canvas):
+                own[:h // ps, :w // ps] = True
+            content &= inside.flatten(1).to(content.device, non_blocking=True)
         content |= ~content.any(1, keepdim=True)  # an all-zero input: every patch
         w = content.to(patches.dtype).unsqueeze(-1)
         result["photo_embed"] = (patches * w).sum(1) / w.sum(1)

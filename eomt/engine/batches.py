@@ -27,13 +27,15 @@ class Batches:
     epoch still has ``n``, some of them more than once (the copies count from 0) and others not at all. :attr:`start`: the
     epoch's first step (a run that goes on from the middle of it); the length stays the whole epoch's.
 
-    With several input sizes (``shapes``, or ``sizes``: the input size of each of the ``shares``), an epoch begins by its
-    largest step: a batch that does not fit in memory stops the run there, not hours into it."""
+    With several input sizes (``shapes``; ``sizes``: the input size of each of the ``shares``; ``pixels``: those of each
+    item, a set of photos), an epoch begins by its largest step: a batch that does not fit in memory stops the run there,
+    not hours into it."""
 
-    def __init__(self, n: int, batch: int, *, seed: int, drop_last: bool, shapes=None, shares=(), sizes=(), weights=None):
+    def __init__(self, n: int, batch: int, *, seed: int, drop_last: bool, shapes=None, shares=(), sizes=(), pixels=None,
+                 weights=None):
         self.shapes = [()] * n if shapes is None else [tuple(s) for s in shapes]
         self.step, self.seed, self.drop_last, self.shares = batch * world_size(), seed, drop_last, tuple(shares)
-        self.sizes = tuple(sizes) or (1,) * max(1, len(self.shares))
+        self.sizes, self.pixels = tuple(sizes) or (1,) * max(1, len(self.shares)), pixels
         self.weights = None if weights is None else [w * n / sum(weights) for w in weights]  # expected times an epoch
         self.epoch = self.start = 0
 
@@ -55,8 +57,11 @@ class Batches:
         rng.shuffle(out)
         return out
 
-    def _pixels(self, step: list[tuple[int, int]], view: int) -> int:
-        """The size of a photo's input in ``step``, padded to the step's largest height and width, against the others'."""
+    def _load(self, step: list[tuple[int, int]], view: int) -> int:
+        """The size of ``step`` against the others': of its sets, or of a photo's input, padded to the step's largest height
+        and width."""
+        if self.pixels is not None:
+            return self.sizes[view] ** 2 * sum(self.pixels[i] for i, _ in step)
         return self.sizes[view] ** 2 * math.prod(max(side) for side in zip(*(self.shapes[i] for i, _ in step)))
 
     def __iter__(self):
@@ -74,7 +79,7 @@ class Batches:
         rng.shuffle(steps)
         views = rng.choices(range(len(self.shares)), self.shares, k=len(steps)) if self.shares else [0] * len(steps)
         if steps:
-            largest = max(range(len(steps)), key=lambda k: self._pixels(steps[k], views[k]))
+            largest = max(range(len(steps)), key=lambda k: self._load(steps[k], views[k]))
             for x in (steps, views):
                 x[0], x[largest] = x[largest], x[0]
         for step, view in zip(steps[self.start:], views[self.start:]):

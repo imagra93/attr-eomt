@@ -186,8 +186,8 @@ def aux_loss(
     return total, per_head
 
 
-def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor], mask_labels: list[torch.Tensor],
-                         grid: tuple[int, int]) -> torch.Tensor:
+def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor],
+                         mask_labels: list[torch.Tensor]) -> torch.Tensor:
     """Where the queries look in the other photos of their set (``out["xview_attn"]``, a forward with
     ``keep_xview_attn=True``): for each query matched (``indices``) to an instance of known id that another photo of
     the set shows, in every cross-view sublayer, ``-log`` of the attention (averaged over the heads) it puts on that
@@ -198,12 +198,13 @@ def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor]
     if not cache:
         return zero
     start, dev = model.config.num_queries + model.eomt.embeddings.num_prefix_tokens, zero.device
+    ps = model.config.patch_size
     ids = [i.tolist() for i in inst_ids]
     target_of = [{i: t for t, i in enumerate(photo) if i >= 0} for photo in ids]  # photo -> {id: its target}
     query_of = [{ids[b][t]: q for q, t in zip(src.tolist(), tgt.tolist()) if ids[b][t] >= 0}  # and its matched query
                 for b, (src, tgt) in enumerate(indices)]
 
-    def rows_of(photos: list[int], others: list[list[int]]) -> list[tuple]:
+    def rows_of(photos: list[int], grids: list[tuple[int, int]], others: list[list[int]]) -> list[tuple]:
         """Per photo of a set, the queries that another photo can guide (the same for every sublayer): its place in
         the set, the queries, and the keys of the other photos each should look at ``(R, keys)``."""
         shown = []  # per photo, the ids of its matched instances that another photo shows
@@ -214,24 +215,26 @@ def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor]
         if not row:
             return []
         # the tokens of each photo that show each of those instances: the patches under its mask, and its query
-        tokens = torch.zeros(len(row), len(photos), cache[0]["tokens"], dtype=torch.bool, device=dev)
+        tokens = [torch.zeros(len(row), start + gh * gw, dtype=torch.bool, device=dev) for gh, gw in grids]
         for v, b in enumerate(photos):
-            here = [i for i in row if i in target_of[b]]
-            if here:
-                masks = mask_labels[b][_index([target_of[b][i] for i in here], dev)].float()
-                tokens[_index([row[i] for i in here], dev), v, start:] = (
-                    F.adaptive_max_pool2d(masks[None], grid)[0] > 0.5).flatten(1)
-        seen = [(row[i], v, q) for v, b in enumerate(photos) for i, q in query_of[b].items() if i in row]
-        tokens[_index(seen, dev).unbind(1)] = True
+            here, (gh, gw) = [i for i in row if i in target_of[b]], grids[v]
+            if here:  # its masks on its own input (the batch may be padded)
+                masks = mask_labels[b][_index([target_of[b][i] for i in here], dev)][:, :gh * ps, :gw * ps].float()
+                tokens[v][_index([row[i] for i in here], dev), start:] = (
+                    F.adaptive_max_pool2d(masks[None], grids[v])[0] > 0.5).flatten(1)
+            seen = [(row[i], q) for i, q in query_of[b].items() if i in row]
+            if seen:
+                tokens[v][_index(seen, dev).unbind(1)] = True
         return [(v, _index([query_of[b][i] for i in shown[v]], dev),
-                 tokens[_index([row[i] for i in shown[v]], dev)][:, _index(others[v], dev)].flatten(1))
+                 torch.cat([tokens[j] for j in others[v]], 1)[_index([row[i] for i in shown[v]], dev)])
                 for v, b in enumerate(photos) if shown[v]]
 
     sets, losses, guided = {}, [], []
     for entry in cache:  # one per cross-view sublayer and set
-        if id(entry["idx"]) not in sets:
-            sets[id(entry["idx"])] = rows_of(entry["idx"].tolist(), entry["others"])
-        for v, queries, wanted in sets[id(entry["idx"])]:
+        key = tuple(entry["photos"])
+        if key not in sets:
+            sets[key] = rows_of(entry["photos"], entry["grids"], entry["others"])
+        for v, queries, wanted in sets[key]:
             q, k = entry["q"][v][:, queries].float(), entry["k"][v].float()  # [h, R, dh], [h, keys, dh]
             attn = (q @ k.transpose(-1, -2) * q.shape[-1] ** -0.5).softmax(-1).mean(0)  # [R, keys]
             losses.append(-torch.log((attn * wanted).sum(-1).clamp_min(1e-6)))

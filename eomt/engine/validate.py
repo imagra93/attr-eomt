@@ -992,13 +992,14 @@ def evaluate_sets(
         records = {src: [] for src in LINK_SOURCES}
         oracle = {src: [] for src in LINK_SOURCES}
         out = None
+        own = {"canvas": item["canvas"]} if "canvas" in item else {}  # each photo's own input (a model of rectangular ones)
         with _autocast(device, amp):  # the blocks below the queries: the same for the photos alone and in their set
-            trunk = model.eomt.encode_trunk(pv)
+            trunk = model.eomt.encode_trunk(pv, **own)
         for m in _MODES:  # one forward at a time, each photo's masks dropped once used (validation memory)
             if out is None or cross_view:  # without cross-view sublayers a photo's prediction is the same in its set
                 with _autocast(device, amp):
-                    out = (model(pv, trunk=trunk) if m == "alone"
-                           else model(pv, set_ids=torch.zeros(len(views), dtype=torch.long), trunk=trunk))
+                    out = (model(pv, trunk=trunk, **own) if m == "alone"
+                           else model(pv, set_ids=torch.zeros(len(views), dtype=torch.long), trunk=trunk, **own))
             src = "reid" if m == "alone" else "match"
             embeds = {src: out["query_embed"]}
             # oracle detections: the queries matched to the annotated instances (each its own detection)

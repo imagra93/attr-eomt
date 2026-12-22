@@ -44,6 +44,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F  # noqa: N812
 from PIL import Image
 
 from ..preprocess import open_image
@@ -133,15 +134,15 @@ class _Occluder:
         i = cand[_randint(0, len(cand) - 1)]
         ys, xs = torch.nonzero(masks[i] > 0.05, as_tuple=True)
         x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
-        s, share = img.shape[-1], _uniform(cover)
+        (height, width), share = img.shape[-2:], _uniform(cover)
         if _coin(0.5):  # vertical band, longer than the instance
             w = max(2, round((x1 - x0) * share))
             bx, ext = _randint(x0, max(x0, x1 - w)), round((y1 - y0) * _uniform((0.2, 1.0)))
-            box = (bx, max(0, y0 - ext), min(s, bx + w), min(s, y1 + ext))
+            box = (bx, max(0, y0 - ext), min(width, bx + w), min(height, y1 + ext))
         else:  # horizontal band
             h = max(2, round((y1 - y0) * share))
             by, ext = _randint(y0, max(y0, y1 - h)), round((x1 - x0) * _uniform((0.2, 1.0)))
-            box = (max(0, x0 - ext), by, min(s, x1 + ext), min(s, by + h))
+            box = (max(0, x0 - ext), by, min(width, x1 + ext), min(height, by + h))
         bx0, by0, bx1, by1 = box
         img = img.clone()
         img[:, by0:by1, bx0:bx1] = self._patch(by1 - by0, bx1 - bx0)
@@ -172,6 +173,9 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
     fixes every set (validation); ``None`` draws new ones. ``augment=False`` (validation) only fits each photo to the
     input as inference letterboxes it, with no random augmentation (no flip, no hard anchor). ``fixed`` (file names,
     each set's anchor first; :meth:`read_sets`) replaces the drawn sets.
+
+    ``rect=True``: each photo in its own shape (:attr:`canvas`), from the top left corner of the square, the rest padding;
+    the item then says each photo's (``canvas``), for ``EoMTModel.forward(canvas=...)``, which does not see the padding.
     """
 
     def __init__(self, img_dir, json_file, imgsz: int = 644, *, aug: AugConfig | dict | None = None,
@@ -286,6 +290,12 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
             return len(self.fixed)
         return len(self._groups) + self._n_random if self._groups else len(self.anchors)
 
+    def pixels(self) -> list[int]:
+        """The input pixels of each set, 0 for one drawn at random (what an epoch begins by:
+        :class:`~eomt.engine.batches.Batches`)."""
+        photo = np.full(len(self.ids), self.imgsz ** 2) if self.canvas is None else self.canvas.prod(1)
+        return [int(photo[g].sum()) for g in self._groups] + [0] * (len(self) - len(self._groups))
+
     @property
     def num_subjects(self) -> int:
         return len(self._members)
@@ -360,8 +370,9 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
             *view, ignore, neg = self._real_view(idx, flip, slot, hard if slot == 0 else None)
             views.append(tuple(view))
             extras.append({"ignore": ignore, "neg": neg})
+        own = {} if self.canvas is None else {"canvas": [tuple(self.canvas[idx].tolist()) for idx in photos]}
         return {"views": views, "case": "real" if hard is None else f"real_{hard}", "extras": extras,
-                "photos": [self.ids[i] for i in photos]}
+                "photos": [self.ids[i] for i in photos], **own}
 
     def _load_subject_raw(self, idx: int):
         """One photo before augmentation: ``(image_tv, masks, class_t, attr_t, inst_ids)``, with the instances of a
@@ -409,9 +420,13 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
         attr_all = {k: torch.cat([v, _attr_ignored(s, 1)]) for (k, v), s in zip(attr_t.items(), self.aux_specs)}
         tf = self._tf[int(flip)] if hard is None else self._tf_hard[(hard, int(flip))]
         weights = np.r_[np.ones(n), 0.0] if n else None
-        img, masks, cls, attrs = tf(image_tv, masks_tv, class_all, attr_all, weights=weights)
+        out_hw = None if self.canvas is None else tuple(self.canvas[idx].tolist())
+        img, masks, cls, attrs = tf(image_tv, masks_tv, class_all, attr_all, weights=weights, out_hw=out_hw)
         if hard == "occluded" and n:
             img, masks = self._occlude(img, masks, tf, self.sets.occluder_cover, n_inst=len(masks) - 1)
+        if out_hw is not None:  # padded to the square, as the letterbox pads: the normalised mean colour, and no mask
+            pad = (0, self.imgsz - out_hw[1], 0, self.imgsz - out_hw[0])
+            img, masks = F.pad(img, pad), F.pad(masks, pad)
         ign, masks, cls = masks[-1], masks[:-1], cls[:-1]
         attrs = {k: v[:-1] for k, v in attrs.items()}
         info = {k: v[:-1] if torch.is_tensor(v) and v.ndim and len(v) == n + 1 else v for k, v in tf.last_info.items()}
@@ -445,8 +460,8 @@ def subjects_from_file_names(src: str | Path, dst: str | Path, sep: str = "_", *
 def collate_sets(batch: list[dict]):
     """Flatten a batch of sets into one batch of photos: ``(pixel_values, mask_labels, class_labels, aux_labels,
     set_ids, inst_ids, extras)``, where ``set_ids[b]`` is the set of photo ``b``, ``inst_ids[b]`` the instance ids of
-    its targets and ``extras`` ``{"ignore": [(S, S) float or None], "neg_weight": (B,) float}`` (ignore maps and "no
-    object" weights)."""
+    its targets and ``extras`` ``{"ignore": [(S, S) float or None], "neg_weight": (B,) float, "canvas": [(h, w)] or
+    None}`` (ignore maps, "no object" weights and each photo's own input: ``CocoSubjectSets(rect=True)``)."""
     views = [(s, v) for s, item in enumerate(batch) for v in item["views"]]
     names = list(views[0][1][3])
     ignore, neg = [], []
@@ -462,7 +477,8 @@ def collate_sets(batch: list[dict]):
         {n: [v[3][n] for _, v in views] for n in names},
         torch.tensor([s for s, _ in views]),
         [v[4] for _, v in views],
-        {"ignore": ignore, "neg_weight": torch.tensor(neg)},
+        {"ignore": ignore, "neg_weight": torch.tensor(neg),
+         "canvas": [hw for item in batch for hw in item["canvas"]] if "canvas" in batch[0] else None},
     )
 
 

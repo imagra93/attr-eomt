@@ -156,7 +156,7 @@ def test_photos_read_the_others_through_windows_of_the_same_tokens(monkeypatch, 
     block: CrossViewAttention = m.eomt.xview[0]
     nq, prefix = m.config.num_queries, m.eomt.embeddings.num_prefix_tokens
     x = torch.randn(views + 1, nq + prefix + 64, m.config.hidden_size, dtype=torch.float64)
-    groups = [torch.arange(views)]
+    sets = [(list(range(views)), [(0, torch.arange(views), list(range(views)))])]
     res, kept = [], []
     for exporting in (False, True):
         monkeypatch.setattr(torch.compiler, "is_exporting", lambda: exporting)
@@ -168,7 +168,7 @@ def test_photos_read_the_others_through_windows_of_the_same_tokens(monkeypatch, 
             return t
 
         with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
-            out = block(x, groups, nq, prefix, GRID)
+            (out,) = block([x], [GRID], sets, nq, prefix)
         kept.append(sum(stores.values()))
         out.square().sum().backward()
         res.append([out] + [p.grad.clone() for p in block.parameters()])
@@ -180,30 +180,37 @@ def test_photos_read_the_others_through_windows_of_the_same_tokens(monkeypatch, 
     assert kept[1] - kept[0] >= (views - 1) * (views - 2) * 2 * tokens - views * rows
 
 
-def test_the_attention_loss_is_the_mass_on_the_instance_in_the_other_photos():
+@pytest.mark.parametrize("canvas", [None, [(112, 112), (84, 112), (112, 84), (84, 112), (112, 112)]])
+def test_the_attention_loss_is_the_mass_on_the_instance_in_the_other_photos(canvas):
     """``xview_attention_loss`` against its definition, query by query: ids shared by two or three photos, ids of one
-    photo only, unknown links, two sets, and an instance (id 5) the other photo shows in no patch and no query."""
+    photo only, unknown links, two sets, and an instance (id 5) the other photo shows in no patch and no query. With
+    ``canvas``, photos of several shapes."""
     m = _model(xview={"max_views": 4}).train()
     x = torch.randn(5, 3, IMGSZ, IMGSZ)
     sets = torch.tensor([0, 0, 0, 1, 1])
     masks, classes = _targets((4, 3, 5, 2, 3), seed=3)
     ids = [torch.tensor(v) for v in ([0, 1, 2, 5], [1, 0, 5], [2, 1, 9, -2, 0], [0, 3], [3, 4, -1])]
     masks[1][2] = 0.0
-    out = m(x, mask_labels=masks, class_labels=classes, set_ids=sets, keep_xview_attn=True)
+    for own, (h, w) in zip(masks, canvas or ()):  # nothing past a photo's own input
+        own[:, h:], own[:, :, w:] = 0.0, 0.0
+    grids = [GRID] * 5 if canvas is None else [(h // 14, w // 14) for h, w in canvas]
+    out = m(x, mask_labels=masks, class_labels=classes, set_ids=sets, keep_xview_attn=True, canvas=canvas)
     indices = [(src[: len(src) - (b == 1)], tgt[: len(tgt) - (b == 1)]) for b, (src, tgt) in enumerate(out["indices"])]
     start = m.config.num_queries + m.eomt.embeddings.num_prefix_tokens
     terms, unguided = [], 0
     for entry in out["xview_attn"]:
-        photos = entry["idx"].tolist()
+        photos = entry["photos"]
         for v, b in enumerate(photos):
             for q, t in zip(*(i.tolist() for i in indices[b])):
                 iid, wanted = int(ids[b][t]), []
                 if iid < 0:
                     continue
                 for j in entry["others"][v]:
-                    o, at = photos[j], torch.zeros(entry["tokens"], dtype=torch.bool)
+                    o = photos[j]
+                    h, w = grids[o]
+                    at = torch.zeros(start + h * w, dtype=torch.bool)
                     for t2 in (ids[o] == iid).nonzero().flatten().tolist():
-                        at[start:] |= (F.adaptive_max_pool2d(masks[o][t2][None, None], GRID) > 0.5).flatten()
+                        at[start:] |= (F.max_pool2d(masks[o][t2][None, None, :14 * h, :14 * w], 14) > 0.5).flatten()
                         at[[q2 for q2, t3 in zip(*(i.tolist() for i in indices[o])) if t3 == t2]] = True
                     wanted.append(at)
                 wanted = torch.cat(wanted)
@@ -213,12 +220,12 @@ def test_the_attention_loss_is_the_mass_on_the_instance_in_the_other_photos():
                     attn = (scores * (m.config.hidden_size // m.config.num_attention_heads) ** -0.5).softmax(-1)
                     terms.append(-attn.mean(0)[wanted].sum().clamp_min(1e-6).log())
     assert len(terms) >= 4 * 8 and unguided == 4
-    loss = xview_attention_loss(m, out, indices, ids, masks, GRID)
+    loss = xview_attention_loss(m, out, indices, ids, masks)
     assert loss.item() == pytest.approx(torch.stack(terms).mean().item(), rel=1e-5)
     loss.backward()
     assert m.eomt.xview[0].attention.q_proj.weight.grad.abs().sum() > 0
     none = [torch.full_like(i, -1) for i in ids]  # nothing linked: 0, and it still has a gradient to give
-    assert float(xview_attention_loss(m, m(x, set_ids=sets, keep_xview_attn=True), indices, none, masks, GRID)) == 0.0
+    assert float(xview_attention_loss(m, m(x, set_ids=sets, keep_xview_attn=True), indices, none, masks)) == 0.0
 
 
 # ------------------------------------------------------------------------------------------------- data and updates

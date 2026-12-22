@@ -4,6 +4,7 @@ loss, LoRA, the post-training, its validation, and prediction / linking of a sub
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import math
 
@@ -18,7 +19,7 @@ from eomt.matcher import SetMatcher, dual_log_softmax, mask_boxes, matcher_loss
 from eomt.data import CocoInstanceSeg, CocoSubjectSets, collate_sets, subjects_from_file_names
 from eomt.data.subjects import UNKNOWN_IDS
 from eomt.loss import EoMTLoss
-from eomt.preprocess import preprocess_numpy
+from eomt.preprocess import preprocess_numpy, rect_canvas
 from eomt.serialization import load_model, migrate_checkpoint, save_checkpoint, wrap_checkpoint
 
 BLOB, LINE = (10, 10, 70, 60), (60, 80, 150, 92)
@@ -30,11 +31,12 @@ def _poly(box):
     return [[x0, y0, x1, y0, x1, y1, x0, y1]]
 
 
-def _subject_coco(tmp_path, n_s2: int = 2):
+def _subject_coco(tmp_path, n_s2: int = 2, heights=(120,)):
     """Two subjects: s1 of 3 photos, s2 of ``n_s2``, and a photo with no subject. In each subject the blob is one
     instance in every photo (in "s1" instance_id 7, a number in photo 1 and a string in the others; in "s2" the text id
     "blob-b"); photo 2 is annotated with positives only, photo 3 is input only; photos 3 and 4 have an ignore region (a
-    crowd annotation) away from the blob and the line; the line has no instance id."""
+    crowd annotation) away from the blob and the line; the line has no instance id. The photos are 160 px wide and, in
+    turn, ``heights`` high."""
     img_dir = tmp_path / "images"
     img_dir.mkdir()
     rng = np.random.default_rng(0)
@@ -43,8 +45,8 @@ def _subject_coco(tmp_path, n_s2: int = 2):
     images += [{"id": 4 + i, "subject_id": "s2"} for i in range(n_s2)] + [{"id": 4 + n_s2}]
     anns = []
     for im in images:
-        im.update(file_name=f"im{im['id']}.png", width=160, height=120)
-        Image.fromarray(rng.integers(0, 255, (120, 160, 3), dtype=np.uint8)).save(img_dir / im["file_name"])
+        im.update(file_name=f"im{im['id']}.png", width=160, height=heights[im["id"] % len(heights)])
+        Image.fromarray(rng.integers(0, 255, (im["height"], 160, 3), dtype=np.uint8)).save(img_dir / im["file_name"])
         for cat, side, box in ((1, 0, BLOB), (2, 1, LINE)):
             x0, y0, x1, y1 = box
             anns.append({"id": len(anns) + 1, "image_id": im["id"], "category_id": cat, "iscrowd": 0,
@@ -122,6 +124,46 @@ def test_unaugmented_sets_give_the_inputs_of_inference_and_the_same_after_a_roun
     assert (view[0] - torch.from_numpy(want)).abs().mean() < 0.05   # the same pixels (resampling aside)
     blob = view[1][view[2] == 0][0]
     assert abs(float(blob.sum()) - 60 * 50 * (112 / 160) ** 2) < 60 and int(view[3]["side"][view[2] == 0][0]) == 0
+
+
+def test_the_photos_of_a_set_keep_their_own_shape(tmp_path):
+    """``rect=True``: each photo on its own canvas, padded to the square. Unaugmented, the same tensors as without; in
+    training nothing of the photo, nor of a band laid over it, is past its canvas."""
+    img_dir, jf = _subject_coco(tmp_path, heights=(120, 160, 90))
+    kw = dict(imgsz=112, aug={**AUG, "min_scale": 1.0, "max_scale": 1.0}, augment=False, seed=0)
+    square, rect = CocoSubjectSets(img_dir, jf, **kw), CocoSubjectSets(img_dir, jf, **kw, rect=True)
+    hw = {1: (112, 112), 2: (84, 112), 3: (84, 112), 4: (112, 112), 5: (84, 112)}  # 90 of 160: over 9/16, in patches of 28
+    for a, b in zip((square[i] for i in range(len(square))), (rect[i] for i in range(len(rect)))):
+        assert b["canvas"] == [hw[p] for p in b["photos"]] and "canvas" not in a and a["photos"] == b["photos"]
+        for va, vb in zip(a["views"], b["views"]):
+            assert torch.equal(va[0], vb[0]) and torch.equal(va[1], vb[1])
+    train = CocoSubjectSets(img_dir, jf, imgsz=112, aug=AUG, rect=True, sets={"max_views": 3, "p_hard": 1.0})
+    for seed in range(12):
+        torch.manual_seed(seed)
+        batch = collate_sets([train[0], train[3]])
+        pixels, masks, canvas, ignore = batch[0], batch[1], batch[6]["canvas"], batch[6]["ignore"]
+        assert len(canvas) == len(pixels) and pixels.shape[1:] == (3, 112, 112)
+        for x, m, region, (h, w) in zip(pixels, masks, ignore, canvas):
+            for t in (x, m, *([] if region is None else [region])):
+                assert t.shape[-2:] == (112, 112) and float(t[..., h:, :].abs().sum() + t[..., w:].abs().sum()) == 0
+    assert collate_sets([square[0]])[6]["canvas"] is None
+    big = train.at_imgsz(168)[0]
+    assert big["canvas"] == [rect_canvas((120, 160, 90)[p % 3], 160, 168) for p in big["photos"]]
+
+
+def test_an_epoch_of_sets_begins_by_the_largest(tmp_path):
+    from eomt.engine.batches import Batches
+
+    img_dir, jf = _subject_coco(tmp_path, n_s2=5, heights=(120, 160))
+    ds = CocoSubjectSets(img_dir, jf, imgsz=112, aug=AUG, rect=True, sets={"max_views": 3, "groups": "subject_id",
+                                                                         "p_random": 0.5})
+    pixels = ds.pixels()  # s1's 3 photos, s2's 3 and 2 (one of the groups is split), and as many drawn at random
+    assert len(pixels) == len(ds) == 6 and pixels[3:] == [0, 0, 0] and max(pixels) > min(pixels[:3]) > 0
+    for epoch in range(5):
+        batches = Batches(len(ds), 1, seed=0, drop_last=True, pixels=pixels)
+        batches.epoch = epoch
+        order = [i for step in batches for _, i, _ in step]
+        assert pixels[order[0]] == max(pixels) and sorted(order) == list(range(6))
 
 
 def test_fixed_sets_keep_what_a_new_version_of_the_data_shares(tmp_path):
@@ -326,7 +368,7 @@ def test_multi_view_checkpoints_before_3_1_are_refused():
 # ------------------------------------------------------------------------------------- post-training end to end
 
 
-def _init_checkpoint(tmp_path, img_dir, jf):
+def _init_checkpoint(tmp_path, img_dir, jf, **meta):
     """A single-photo checkpoint to post-train: ``(model, path)``."""
     specs = CocoInstanceSeg(img_dir, jf, imgsz=112).aux_specs
     torch.manual_seed(0)
@@ -334,7 +376,7 @@ def _init_checkpoint(tmp_path, img_dir, jf):
     init = tmp_path / "init.pt"
     save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, aux_heads=specs,
                                     aux_head_arch=start.aux_head_arch, fpn_scales=start.fpn_scales,
-                                    loss_weights=start.loss_weights, inference={"conf_thres": 0.0}), init)
+                                    loss_weights=start.loss_weights, inference={"conf_thres": 0.0}, **meta), init)
     return start, init
 
 
@@ -347,11 +389,17 @@ def _post_train(tmp_path, img_dir, jf, init, name, **multiview):
                  multiview={"sets": {"max_views": 3, "sizes": {2: 1.0, 3: 1.0}}, **multiview})
 
 
-def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone(tmp_path):
-    img_dir, jf = _subject_coco(tmp_path, n_s2=5)
-    start, init = _init_checkpoint(tmp_path, img_dir, jf)
+@pytest.mark.parametrize("rect", [False, True])
+def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone(tmp_path, monkeypatch, rect):
+    """``rect``: from a checkpoint of rectangular inputs, each photo of a set in its own shape."""
+    trainer = importlib.import_module("eomt.engine.train")  # eomt.engine.train is also the function's name
+    img_dir, jf = _subject_coco(tmp_path, n_s2=5, heights=(120, 160))
+    start, init = _init_checkpoint(tmp_path, img_dir, jf, rect=rect)
+    seen, forward = [], trainer._Forward.forward
+    monkeypatch.setattr(trainer._Forward, "forward", lambda self, *a: seen.append(a[6]["canvas"]) or forward(self, *a))
     res = _post_train(tmp_path, img_dir, jf, init, "xv", gate=["class"])
     post = load_model(res["best"], device="cpu")
+    assert post.rect is rect and ({hw for c in seen for hw in c} == {(84, 112), (112, 112)} if rect else not any(seen))
     before, after = start.state_dict(), post.state_dict()
     assert all(torch.equal(before[k], after[k]) for k in before)        # "new": only the added modules trained
     assert post.eomt.xview is not None and post.matcher is not None
