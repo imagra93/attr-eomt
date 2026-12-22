@@ -378,7 +378,7 @@ def _resize(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
 
 
 class DetailBranch(nn.Module):
-    """Pixels the ViT only sees through 14 px patches: a small CNN on the normalized image, at stride 2 and 4.
+    """Pixels the ViT only sees through its patches: a small CNN on the normalized image, at stride 2 and 4.
 
     * Every mask prediction reads its stride-4 features: each query projects its mask embedding onto them (``q4``),
       which is the same as adding a 1 x 1 projection of them to the mask features, at a fraction of the cost.
@@ -1232,6 +1232,7 @@ def build_model(
     xview: dict | None = None,
     matcher: dict | None = None,
     detail_branch: dict | None = None,
+    patch_size: int = PATCH_SIZE,
 ) -> "EoMTModel":
     """Build an :class:`EoMTModel`.
 
@@ -1243,7 +1244,9 @@ def build_model(
     ``xview`` (see :data:`DEFAULT_XVIEW`) adds the cross-view sublayers that let several photos of one subject be
     predicted together, and ``matcher`` (see :data:`~eomt.matcher.DEFAULT_MATCHER`) the set matcher that links the
     instances of several photos (:class:`~eomt.matcher.SetMatcher`). ``detail_branch`` (see
-    :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`; instance only).
+    :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`; instance only). ``patch_size``:
+    the input pixels a token covers, which divides ``imgsz`` (21 at 966 px makes the tokens of 14 at 644 px, from a finer
+    photo; pretrained weights are resized to it).
     """
     if family not in FAMILIES:
         raise ValueError(f"family={family!r} is not one of {FAMILIES}.")
@@ -1253,7 +1256,7 @@ def build_model(
         size=size,
         nc=nc,
         image_size=imgsz,
-        patch_size=PATCH_SIZE,
+        patch_size=patch_size,
         names=names,
         family=family,
         aux_heads=aux_heads,

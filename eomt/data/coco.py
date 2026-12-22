@@ -29,7 +29,7 @@ import torch.nn.functional as F  # noqa: N812
 from PIL import Image
 from torch.utils.data import Dataset
 
-from ..config import AuxHeadSpec
+from ..config import PATCH_SIZE, AuxHeadSpec
 from ..preprocess import open_image, preprocess_numpy, rect_canvas
 from .transforms import AugConfig, TrainAugment, build_val_transform, letterbox_target
 
@@ -544,9 +544,9 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
     (``False``) drops them, as before.
 
     ``rect=True`` gives each photo in its own shape, without most of its padding (``(3, h, w)`` and ``(num_inst, h, w)``;
-    :attr:`canvas`, :func:`eomt.preprocess.rect_canvas`), instead of the square: with the built-in augmentation or the
-    validation letterbox (:func:`~eomt.data.transforms.build_val_transform`). :func:`collate_train` pads the photos of a
-    batch to one shape, so a batch should take photos of one.
+    :attr:`canvas`, :func:`eomt.preprocess.rect_canvas`; ``patch_size``: the model's), instead of the square: with the
+    built-in augmentation or the validation letterbox (:func:`~eomt.data.transforms.build_val_transform`).
+    :func:`collate_train` pads the photos of a batch to one shape, so a batch should take photos of one.
     """
 
     def __init__(
@@ -564,11 +564,13 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
         attributes: list[str] | dict | bool = True,
         shared_aux: tuple[list[AuxHeadSpec], dict] | None = None,
         rect: bool = False,
+        patch_size: int = PATCH_SIZE,
     ):
         from pycocotools.coco import COCO
 
         self.img_dir = Path(img_dir)
         self.imgsz = imgsz
+        self.patch_size = patch_size
         self.keep_empty = keep_empty
         # One source of truth for the augmentation defaults (:class:`AugConfig`); the explicit keywords
         # (``flip_prob`` / ``min_scale`` / ``max_scale``) override ``aug`` when given.
@@ -615,7 +617,7 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
     def _canvases(self, imgsz: int) -> np.ndarray:
         """:func:`~eomt.preprocess.rect_canvas` of every photo, ``(photos, 2)`` (the square where its size is unknown)."""
         shapes = [(i.get("height") or 1, i.get("width") or 1) for i in self.coco.loadImgs(self.ids)]
-        return np.array([rect_canvas(h, w, imgsz) for h, w in shapes], dtype=np.int32).reshape(-1, 2)
+        return np.array([rect_canvas(h, w, imgsz, self.patch_size) for h, w in shapes], dtype=np.int32).reshape(-1, 2)
 
     def at_imgsz(self, imgsz: int, aug: AugConfig | None = None) -> CocoInstanceSeg:
         """This dataset at another input size: the same images and annotations, sharing the loaded COCO index (a large

@@ -63,6 +63,10 @@ it did):
   matching (DN-DETR, Mask DINO, MP-Former). The model's own queries and the patches do not see them; `best.pt` and
   `final.pt` do not carry them, and a model trained with them predicts at the same cost. With 32: 7 % more time per step
   on L and 23 % on S (RTX 3090). Instance family, photo by photo.
+- **The pixel-detail branch on a finer photo, as an option** (`model.patch_size`, default 14): the input pixels a token of
+  the ViT covers. With 21 at `imgsz` 966, the ViT gets the tokens it has with 14 at 644 px, at the same cost, and the
+  detail branch and the mask loss see the photo at 1.5 times the size. DINOv2, COCO and a checkpoint to start from are
+  resized to it, so a warm start begins as its checkpoint; the checkpoint keeps it.
 - **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
   recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
   of 4 photos at 770 px, about 10 % slower.

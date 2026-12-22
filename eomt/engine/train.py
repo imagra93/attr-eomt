@@ -58,8 +58,8 @@ from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig
 from ..device import compile_error, gpu_ids, resolve_device
 from ..ema import ModelEMA
-from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, DenoisingQueries, _interp_pos_grid, build_model,
-                     check_detail_branch, check_pretrained, load_pretrained)
+from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, DenoisingQueries, _interp_pos_grid, _resize_patch_projection,
+                     build_model, check_detail_branch, check_pretrained, load_pretrained)
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
@@ -99,6 +99,10 @@ class ModelConfig:
     architecture (FPN, mask-head depth, attribute-head shape) and takes the loss weights from here; a resume or a
     multi-view post-training keeps everything of its checkpoint.
 
+    ``patch_size``: the input pixels a token of the ViT covers (``None`` = 14, or a warm start's checkpoint's), which
+    divides ``imgsz``. Larger, with ``imgsz`` in proportion (21 at 966 px, for 14 at 644), the ViT costs the same and the
+    pixel-detail branch and the mask loss see a finer photo; the weights a run starts from are resized to it. The
+    settings of ``aug`` in pixels are of the input: scale them too.
     ``fpn_scales``: the multi-scale pyramid read by the queries (``None`` = the original single-scale EoMT).
     ``num_upscale_blocks``: mask-head upsampling steps (``None`` = the size preset's, 2; 3 gives finer masks).
     ``detail_width``: the pixel-detail branch (:class:`~eomt.model.DetailBranch`; on by default, ``0`` or ``None`` =
@@ -107,7 +111,7 @@ class ModelConfig:
     features, and ``detail_deform`` gives every query block a deformable cross-attention (Deformable DETR) into its
     stride-4 features and the FPN's fine level, around where each query looks. ``detail_fine`` / ``detail_upscale``
     ``None`` (the default) = on when the architecture has room for them: an FPN with its 2x level, two mask-head
-    upsampling steps. A warm start takes ``num_upscale_blocks`` from here when it is set; it keeps its checkpoint's
+    upsampling steps. A warm start takes ``patch_size`` and ``num_upscale_blocks`` from here when set; it keeps its checkpoint's
     detail branch when the checkpoint has one, else adds the one set here (``0`` = none). What fits loads; the rest
     starts fresh: a new upscale step, the branch at zero output. Checkpoints from before the branch load without it.
     The loss weights are those of the reference recipe; ``iou_aware_cls`` trains a matched query's class probability
@@ -125,6 +129,7 @@ class ModelConfig:
     encoder's) with ``aux_head_dropout``.
     """
 
+    patch_size: int | None = None
     fpn_scales: tuple[float, ...] | None = DEFAULT_FPN_SCALES
     num_upscale_blocks: int | None = None
     no_object_weight: float = 0.1
@@ -148,6 +153,8 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
+        if self.patch_size is not None and self.patch_size < 1:
+            raise ValueError(f"model.patch_size={self.patch_size}: input pixels, 1 or more")
         if not 0 <= self.near_points <= 1:
             raise ValueError(f"model.near_points={self.near_points}: a share of the points, 0 to 1")
         if self.denoising_queries < 0:
@@ -883,6 +890,16 @@ def _balance(ds, balance: float) -> tuple[list[float], dict[str, float]]:
     return [max((factor[c] for c in classes), default=1.0) for classes in held], rare
 
 
+def _check_sizes(patch: int, imgsz: int, val_imgsz: int | None, imgsz_mix: dict | None) -> None:
+    """Raise unless every input size of a run is a whole number of patches."""
+    sizes = [("imgsz", imgsz), *([("val.imgsz", val_imgsz)] if val_imgsz else []), *(("imgsz_mix", s) for s in imgsz_mix or ())]
+    for name, size in sizes:
+        if size % patch:
+            low = size // patch * patch
+            raise ValueError(f"{name} {size}: not divisible by {patch}, the patch size (model.patch_size); near it: "
+                             f"{f'{low} or ' if low else ''}{low + patch}")
+
+
 def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
               inference, resume, init_weights, pretrained, save_epochs, balance):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
@@ -891,12 +908,12 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
     acfg, vcfg = _section(AuxConfig, aux, "aux"), _section(ValConfig, val, "val")
     mv = None if multiview is None else _section(MultiviewConfig, multiview, "multiview")
     aug_cfg = AugConfig.resolve(aug)
-    if (imgsz and imgsz % PATCH_SIZE) or (vcfg.imgsz and vcfg.imgsz % PATCH_SIZE):
-        raise ValueError(f"imgsz={imgsz} and val.imgsz={vcfg.imgsz} must be divisible by {PATCH_SIZE} (DINOv2 grid)")
+    if mcfg.patch_size or not (resume or init_weights):  # else the start checkpoint's, checked with it
+        _check_sizes(mcfg.patch_size or PATCH_SIZE, imgsz or DEFAULT_IMAGE_SIZE, vcfg.imgsz, imgsz_mix)
     if imgsz_mix:
-        if any(s <= 0 or s % PATCH_SIZE or not 0 < p < 1 for s, p in imgsz_mix.items()) or sum(imgsz_mix.values()) >= 1:
-            raise ValueError(f"imgsz_mix={imgsz_mix}: {{input size: share of the batches}}, each size divisible by "
-                             f"{PATCH_SIZE}, the shares summing to less than 1 (the rest trains at imgsz)")
+        if any(s <= 0 or not 0 < p < 1 for s, p in imgsz_mix.items()) or sum(imgsz_mix.values()) >= 1:
+            raise ValueError(f"imgsz_mix={imgsz_mix}: {{input size: share of the batches}}, the shares summing to less "
+                             "than 1 (the rest trains at imgsz)")
         if family == "detect" or train_transform is not None:
             raise ValueError("imgsz_mix: instance family and built-in augmentation only")
     if rect and (family == "detect" or train_transform is not None or mv is not None):
@@ -960,6 +977,12 @@ def check_train(**kw) -> dict:
     for key, prefer in (("resume", "last"), ("init_weights", "best")):
         if a[key] and not is_hf_ref(a[key]):
             start = str(resolve_checkpoint(a[key], prefer=prefer))  # FileNotFoundError when it is not there
+            if not a["imgsz_mix"] and not a["imgsz"] and not vcfg.imgsz and not mcfg.patch_size:
+                continue  # all of it as the checkpoint has it
+            ck = load_raw(start, mmap=True)
+            own = key == "resume" or mv is not None
+            _check_sizes(int((None if own else mcfg.patch_size) or ck.get("patch_size") or PATCH_SIZE),
+                         int((None if own else a["imgsz"]) or ck.get("imgsz") or DEFAULT_IMAGE_SIZE), vcfg.imgsz, a["imgsz_mix"])
         elif a[key]:
             start = str(a[key])
     # the input size as train() resolves it; None: the start checkpoint's (a resume, a multi-view post-training, or a
@@ -1109,6 +1132,10 @@ def train(
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
     imgsz = int(imgsz or DEFAULT_IMAGE_SIZE)
+    patch_size = int((src or {}).get("patch_size") or PATCH_SIZE)
+    if not resume and multiview is None and mcfg.patch_size:  # a new model, or a warm start with another
+        patch_size = mcfg.patch_size
+    _check_sizes(patch_size, imgsz, vcfg.imgsz, imgsz_mix)
     is_detect = family == "detect"
     rect = bool(resume_ckpt.get("rect") if resume_ckpt is not None else rect)
     if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
@@ -1180,7 +1207,7 @@ def train(
         train_ds = (CocoDetection if is_detect else CocoInstanceSeg)(
             train_images, train_json, imgsz=imgsz, transform=train_transform, aug=aug_cfg,
             attributes=True if attributes is None else attributes, **({"keep_empty": True} if keep_empty else {}),
-            **({"rect": True} if rect else {}))
+            **({"rect": True, "patch_size": patch_size} if rect else {}))
         n_neg = sum(1 for i in train_ds.ids if not train_ds.coco.getAnnIds(imgIds=i, iscrowd=False)) if keep_empty else 0
         LOG.info(f"[data] train: {len(train_ds)} images" + (f" (incl. {n_neg} negatives)" if keep_empty else ""))
     nc, names, aux_specs = train_ds.num_classes, train_ds.names, train_ds.aux_specs
@@ -1257,7 +1284,7 @@ def train(
         "gpus": world, "batch": batch, "accum": accum_steps,
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
         "keep_empty": keep_empty, "balance": balance, "compile": bool(compile), "recompute_masks": bool(recompute_masks),
-        "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
+        "model": {**_record(mcfg), "patch_size": patch_size, "fpn_scales": list(fpn_scales) if fpn_scales else None,
                   "num_upscale_blocks": num_upscale_blocks, "detail_branch": detail_branch,
                   "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
         "optim": {**_record(ocfg), "mask_anneal": mask_anneal},
@@ -1285,7 +1312,8 @@ def train(
     # --- model
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
-                      fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch).to(dev)
+                      fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch,
+                      patch_size=patch_size).to(dev)
     net.rect = rect
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
@@ -1307,6 +1335,10 @@ def train(
             ckpt_sd = {**ckpt_sd, pos_key: _interp_pos_grid(ckpt_sd[pos_key].float(), (g_old, g_old), (g_new, g_new))
                        .to(ckpt_sd[pos_key].dtype)}
             LOG.info(f"[init] position embeddings resized {g_old}x{g_old} -> {g_new}x{g_new} (imgsz {imgsz})")
+        proj_key = "eomt.embeddings.patch_embeddings.projection.weight"
+        if proj_key in ckpt_sd and ckpt_sd[proj_key].shape[-1] != patch_size:
+            LOG.info(f"[init] patch embedding resized {ckpt_sd[proj_key].shape[-1]} -> {patch_size} px")
+            ckpt_sd = {**ckpt_sd, proj_key: _resize_patch_projection(ckpt_sd[proj_key], patch_size)}
         filtered = {k: v for k, v in ckpt_sd.items() if k in cur and cur[k].shape == v.shape}
         skipped = [k for k, v in ckpt_sd.items() if k in cur and cur[k].shape != v.shape]
         missing, unexpected = net.load_state_dict(filtered, strict=False)

@@ -398,6 +398,41 @@ def test_a_new_model_starts_from_a_trained_eomt(tmp_path):
         check_train(**{**kw, "pretrained": "cocoo"})
 
 
+def test_a_larger_patch_makes_the_same_tokens_from_a_finer_photo(tmp_path):
+    """``model.patch_size=21`` at 1.5 times the input: a warm start from a 14 px checkpoint begins as that model, each
+    token the one of its patch reduced to 14 px; the run and its checkpoint keep the size."""
+    from test_rect import _data
+
+    from eomt.engine.train import check_train, train
+
+    images, ann = (str(p) for p in _data(tmp_path / "data"))
+    kw = dict(train_images=images, train_json=ann, val_images=images, val_json=ann, size="s", batch=2, nominal_batch=2,
+              workers=0, device="cpu", amp=False, seed=0, pretrained=False, project=str(tmp_path / "runs"),
+              optim={"warmup_steps": (1, 1), "lr0": 1e-12, "ema": False})
+    small = train(**kw, epochs=1, imgsz=112, name="p14")["last"]
+    fine = dict(imgsz=168, rect=True, init_weights=small, model={"patch_size": 21})
+    big = train(**kw, **fine, epochs=2, stop_after_epochs=1, name="p21")["last"]
+    a, b = load_model(small, device="cpu"), load_model(big, device="cpu")
+    assert (a.patch_size, b.patch_size, b.image_size, b.rect) == (14, 21, 168, True)
+    proj, wa, wb = "eomt.embeddings.patch_embeddings.projection.", a.state_dict(), b.state_dict()
+    assert wa.keys() == wb.keys() and all(torch.allclose(wb[k], v, atol=1e-6) for k, v in wa.items() if k != proj + "weight")
+    x = torch.randn(4, 3, 21, 21)
+    reduced = F.interpolate(x, size=(14, 14), mode="bilinear", align_corners=False, antialias=True)
+    assert torch.allclose(F.conv2d(x, wb[proj + "weight"], wb[proj + "bias"]),
+                          F.conv2d(reduced, wa[proj + "weight"], wa[proj + "bias"]), atol=1e-5)
+    assert b.eomt.embeddings.positions((6, 8)).shape[-2] == 48  # 126 x 168 px: 6 x 8 patches of 21 px
+    with torch.no_grad():
+        assert b(torch.randn(1, 3, 126, 168))["masks_queries_logits"].shape[-2:] == (48, 64)  # 8 times the patch grid
+    r = train(**{**kw, "seed": None}, epochs=2, resume=big)["last"]  # goes on with it
+    assert torch.load(r, weights_only=True)["patch_size"] == 21
+    for bad, msg in (({**fine, "imgsz": 112}, "imgsz 112: not divisible by 21.*105 or 126"), ({"imgsz": 650}, "by 14"),
+                     ({"init_weights": big, "imgsz": 182}, "imgsz 182: not divisible by 21"),
+                     ({**fine, "val": {"imgsz": 644}}, "val.imgsz 644: not divisible by 21")):
+        with pytest.raises(ValueError, match=msg):
+            check_train(**kw, epochs=1, **bad)
+    assert check_train(**kw, epochs=1, init_weights=big, imgsz=189)["imgsz"] == 189
+
+
 def test_predict_image_amp_flag(tmp_path):
     from eomt.engine.predict import _amp_dtype, predict_image
 

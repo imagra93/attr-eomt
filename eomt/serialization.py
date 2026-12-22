@@ -18,7 +18,7 @@ from typing import Any
 
 import torch
 
-from .config import HIDDEN_TO_SIZE, aux_specs_from_meta, aux_specs_to_meta
+from .config import HIDDEN_TO_SIZE, PATCH_SIZE, aux_specs_from_meta, aux_specs_to_meta
 from .device import resolve_device
 from .lora import has_lora, merge_state
 from .model import EoMTModel, build_model
@@ -168,13 +168,13 @@ def save_checkpoint(checkpoint: dict[str, Any], path: str | Path) -> None:
     tmp.replace(path)  # replace, not rename: rename fails on Windows when the target exists
 
 
-def load_raw(path: str | Path, *, map_location: Any = "cpu") -> dict[str, Any]:
+def load_raw(path: str | Path, *, map_location: Any = "cpu", mmap: bool = False) -> dict[str, Any]:
     """Load a checkpoint dict from disk, as plain data: tensors and Python containers only (``weights_only``), so a
     checkpoint can never run code when it is loaded. Refused on torch < 2.6, whose ``weights_only`` a crafted file can
-    escape (CVE-2025-32434)."""
+    escape (CVE-2025-32434). ``mmap``: its tensors stay on the disk until they are read (for its metadata alone)."""
     if torch.__version__ < "2.6":
         raise RuntimeError(f"torch {torch.__version__} cannot load checkpoints safely (CVE-2025-32434): install torch>=2.6")
-    return torch.load(path, map_location=map_location, weights_only=True)
+    return torch.load(path, map_location=map_location, weights_only=True, mmap=mmap)
 
 
 #: Default checkpoint filename used for Hugging Face Hub repos when none is given.
@@ -331,6 +331,7 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
         xview=ckpt.get("xview"),
         matcher=ckpt.get("matcher"),
         detail_branch=ckpt.get("detail_branch"),
+        patch_size=int(ckpt.get("patch_size") or PATCH_SIZE),
     )
     state = ckpt["model"]
     if ema:
