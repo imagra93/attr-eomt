@@ -626,6 +626,9 @@ class TrainAugment:
       copy-paste, which add instances. ``sampler()`` must return another raw sample as a dict with keys
       ``image``, ``target``, ``labels``, ``attrs`` (and optionally ``weights``).
 
+    A mask labelled below 0 is no instance but a region to leave out (a COCO crowd): it follows the augmentation, and no
+    crop, close-up or copy-paste picks it.
+
     ``weights`` (per instance, any positive scale) drive the instance-aware crop's choice of focus instance. ``out_hw``:
     the output's ``(height, width)``, a rectangle of the photo's shape (:func:`eomt.preprocess.rect_canvas`) instead of
     the square; the scale stays that of the square (a photo's long side at ``imgsz``).
@@ -678,7 +681,7 @@ class TrainAugment:
             tgt = _as_mask(tgt)
         full = labels is not None
         labels_o, attrs_o = labels, attrs
-        w = None if weights is None else np.asarray(weights, dtype=np.float64)
+        w = self._instance_weights(weights, labels)
 
         multi = None
         if full and not is_boxes and sampler is not None and float(self.progress) < c.multi_until:
@@ -692,7 +695,8 @@ class TrainAugment:
         if multi == "mosaic":
             img_f, tgt, labels_o, attrs_o, signals = self._mosaic(img, tgt, labels, attrs, w, sampler, out_hw)
         else:
-            img_f, tgt, info = self._geometry(img, tgt, out_hw, w, is_boxes, zoom_ok=self._zoom_ok(tgt, attrs, is_boxes))
+            img_f, tgt, info = self._geometry(img, tgt, out_hw, w, is_boxes, with_focus=labels is None or self._any(labels),
+                                              zoom_ok=self._zoom_ok(tgt, attrs, is_boxes, labels))
             self.last_info.update(info)
             signals = {k: info[k] for k in _SIGNALS}
             if multi == "copy_paste":
@@ -794,18 +798,30 @@ class TrainAugment:
         edge = float(F.max_pool2d(m, 3, 1, 1).sum() - (-F.max_pool2d(-m, 3, 1, 1)).sum())  # ~ 2 x perimeter
         return 4.0 * area / max(edge, 1.0)
 
-    def _zoom_ok(self, tgt, attrs, is_boxes):
+    @staticmethod
+    def _any(labels) -> bool:
+        """Whether there is an instance to focus on, and not only a region to leave out."""
+        return bool((labels >= 0).any())
+
+    @staticmethod
+    def _instance_weights(weights, labels) -> np.ndarray | None:
+        """The weights of the choice of a focus instance, 0 for a region to leave out; None: all alike."""
+        w = None if weights is None else np.asarray(weights, dtype=np.float64)
+        if labels is None or not bool((labels < 0).any()):
+            return w
+        return np.where(labels.numpy() < 0, 0.0, np.ones(len(labels)) if w is None else w)
+
+    def _zoom_ok(self, tgt, attrs, is_boxes, labels=None):
         """Per instance, may the close-up focus on it (``zoom_ok``); None when the zoom is off or has no candidate."""
         c = self.cfg
         if c.zoom_prob <= 0 or is_boxes or tgt.shape[0] == 0:
             return None
-        if c.zoom_attr is None:
-            ok = torch.ones(tgt.shape[0], dtype=torch.bool)
-        else:
+        ok = torch.ones(tgt.shape[0], dtype=torch.bool) if labels is None else labels >= 0
+        if c.zoom_attr is not None:
             v = (attrs or {}).get(c.zoom_attr)
             if v is None:
                 return None
-            ok = ~torch.isnan(v) if v.is_floating_point() else v >= 0
+            ok = ok & (~torch.isnan(v) if v.is_floating_point() else v >= 0)
         if c.zoom_small_px > 0:  # small instances only: area at the whole-image view under zoom_small_px^2
             H, W = tgt.shape[-2:]
             fit = min(self.imgsz / H, self.imgsz / W)
@@ -1041,8 +1057,8 @@ class TrainAugment:
 
     def _raw(self, sampler):
         s = sampler()
-        w = s.get("weights")
-        return _as_tensor(s["image"]), _as_mask(_as_tensor(s["target"])), s["labels"], s["attrs"], (None if w is None else np.asarray(w, dtype=np.float64))
+        return (_as_tensor(s["image"]), _as_mask(_as_tensor(s["target"])), s["labels"], s["attrs"],
+                self._instance_weights(s.get("weights"), s["labels"]))
 
     def _mosaic(self, img, tgt, labels, attrs, weights, sampler, out_hw):
         """2x2 mosaic: the current sample + 3 others, each an independently augmented half-size crop."""
@@ -1056,7 +1072,7 @@ class TrainAugment:
             ri, ci = divmod(cell, 2)
             im_k, t_k, l_k, a_k, w_k = samples[k]
             Ho, Wo = hs[ri], ws[ci]
-            out_i, out_m, info = self._geometry(im_k, t_k, (Ho, Wo), w_k, False)
+            out_i, out_m, info = self._geometry(im_k, t_k, (Ho, Wo), w_k, False, with_focus=self._any(l_k))
             y_off, x_off = ri * hs[0], ci * ws[0]
             canvas[:, y_off:y_off + Ho, x_off:x_off + Wo] = out_i
             full = torch.zeros(out_m.shape[0], H, W)
@@ -1071,7 +1087,7 @@ class TrainAugment:
     def _mixup(self, img_f, tgt, labels, attrs, signals, sampler):
         """Blend with a second augmented sample (lambda ~ Beta(a, a)); the instances of both are kept."""
         im2, t2, l2, a2, w2 = self._raw(sampler)
-        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False)
+        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False, with_focus=self._any(l2))
         lam = float(torch.distributions.Beta(self.cfg.mixup_alpha, self.cfg.mixup_alpha).sample())
         attrs_o = {k: torch.cat([attrs[k], a2[k]], 0) for k in attrs}
         return lam * img_f + (1.0 - lam) * o2, torch.cat([tgt, m2], 0), torch.cat([labels, l2], 0), attrs_o, _cat_signals([signals, info])
@@ -1080,9 +1096,9 @@ class TrainAugment:
         """Paste up to ``copy_paste_max`` instances (their pixels, feathered) from another sample; they occlude existing masks."""
         c = self.cfg
         im2, t2, l2, a2, w2 = self._raw(sampler)
-        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False)
+        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False, with_focus=self._any(l2))
         mass = m2.flatten(1).sum(1)
-        cand = [i for i in range(m2.shape[0]) if float(mass[i]) >= max(c.min_mask_mass, 1.0)]
+        cand = [i for i in range(m2.shape[0]) if float(mass[i]) >= max(c.min_mask_mass, 1.0) and l2[i] >= 0]
         if not cand:
             return img_f, tgt, labels, attrs, signals
         perm = torch.randperm(len(cand)).tolist()

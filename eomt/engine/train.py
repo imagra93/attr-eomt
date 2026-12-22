@@ -1542,7 +1542,10 @@ def train(
         for step, batch_data in enumerate(pbar):
             data_wait += time.perf_counter() - data_t
             pixel_values, geom_labels, class_labels, aux_labels = batch_data[:4]
-            set_ids, inst_ids, extras = batch_data[4:7] if mv is not None else (None, None, None)
+            if mv is not None:
+                set_ids, inst_ids, extras = batch_data[4:7]
+            else:
+                set_ids, inst_ids, extras = None, None, batch_data[4] if len(batch_data) > 4 else None
             it = epoch * iters_per_epoch + step
             head_factor, vit_factor = _poly_two_stage_factors(it // accum_steps, total_opt_steps, ocfg.warmup_steps,
                                                               ocfg.poly_power)
@@ -1555,8 +1558,9 @@ def train(
             class_labels = [c.to(dev, non_blocking=True) for c in class_labels]
             aux_labels = {k: [t.to(dev, non_blocking=True) for t in v] for k, v in aux_labels.items()}
             if extras is not None:
+                neg = extras["neg_weight"]
                 extras = {"ignore": [None if t is None else t.to(dev, non_blocking=True) for t in extras["ignore"]],
-                          "neg_weight": extras["neg_weight"].to(dev, non_blocking=True)}
+                          "neg_weight": None if neg is None else neg.to(dev, non_blocking=True)}
 
             # gradient accumulation: zero at the start of each window, step on its boundary (or the epoch's last batch);
             # on several GPUs the gradients are averaged over them on the boundary only

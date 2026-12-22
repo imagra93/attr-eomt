@@ -74,6 +74,10 @@ it did):
   workers' collections leave the inherited objects alone (`eomt.data.init_worker`, for a data loader of your own too):
   8 MB each. A spawned worker (macOS, Windows, Python 3.14) gets the dataset without its index (`dataset.coco` is
   `None` there).
+- **`iscrowd` annotations are left out of a photo-by-photo training**, as COCO's evaluation and the multi-view sets
+  leave them out: neither instances nor background. A query whose mask lies mostly in such a region is not taught to be
+  "no object", and no crop, close-up or copy-paste picks one. They were taught as background. Data without `iscrowd`
+  trains as before. When the data has any, `CocoInstanceSeg` gives a fifth element, the photo's region map or `None`.
 - **COCO evaluation on every core**: with 20,000 detections or more, the categories are shared over up to 16 processes
   (Linux). The same numbers in a quarter of the time: 35 -> 8 s for 340,000 detections (boxes and masks) of 27 classes.
 - **A validation takes one pass over the photos, not two**: the attribute metrics of the matched queries (`aux_acc/*`,

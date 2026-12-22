@@ -113,7 +113,7 @@ def test_the_validation_photos_bring_the_targets_of_training(tmp_path, targets):
         if img_id == 99:
             assert len(geometry) == len(classes) == len(attrs["kind"]) == len(attrs["cost"]) == 0
             continue
-        _, g, c, a = train[train.ids.index(img_id)]
+        _, g, c, a = train[train.ids.index(img_id)][:4]  # with `iscrowd` in the data, a fifth: the regions left out
         assert torch.equal(geometry.float(), g) and torch.equal(classes, c) and attrs.keys() == a.keys()
         assert all(torch.equal(attrs[k].nan_to_num(-1), a[k].nan_to_num(-1)) for k in a)
     with pytest.raises(ValueError, match="targets"):

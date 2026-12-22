@@ -14,7 +14,7 @@ from PIL import Image
 from torchvision import tv_tensors
 
 from eomt.data import (AugConfig, CocoDetection, CocoInstanceSeg, CocoValImages, TrainAugment, build_train_transform,
-                       init_worker)
+                       init_worker, collate_train)
 from eomt.data.transforms import _MEAN, _STD, build_val_transform
 
 # every photometric / sensor op off: geometry tests then compare pure colours
@@ -598,8 +598,6 @@ def test_keep_empty_keeps_negatives_as_zero_target_samples(tmp_path):
 
 
 def test_collate_and_train_handle_negatives(tmp_path):
-    from eomt.data import collate_train
-
     img_dir, jf = _mini_coco(tmp_path, n_images=2, n_negatives=6)
     ds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True, aug=MULTI_OFF)
     px, masks, classes, aux = collate_train([ds[2], ds[3]])  # an all-negative batch
@@ -834,3 +832,72 @@ def test_cli_set_parsing():
         mod.parse_sets(["oops"])
     with pytest.raises(SystemExit):
         mod.parse_sets(["optimizer.lr0=1"])
+
+
+# ------------------------------------------------------------------------------------------- regions to leave out
+
+
+def _with_crowds(tmp_path, **kw):
+    """The mini COCO with the thin instance of images 1 and 2 as a crowd, and image 4 with nothing else."""
+    img_dir, jf = _mini_coco(tmp_path, **kw)
+    coco = json.loads(jf.read_text())
+    for a in coco["annotations"]:
+        a["iscrowd"] = int(a["image_id"] == 4 or a["image_id"] < 3 and a["attributes"]["kind"] == 1)
+    jf.write_text(json.dumps(coco))
+    return img_dir, jf
+
+
+def test_a_crowd_is_a_region_to_leave_out_not_an_instance(tmp_path):
+    img_dir, jf = _with_crowds(tmp_path)
+    kw = dict(imgsz=112, transform=build_val_transform(112))
+    ds = CocoInstanceSeg(img_dir, jf, **kw)
+    assert len(ds) == 3  # the photo with only a crowd is a negative
+    x, masks, classes, attrs, region = ds[0]
+    assert masks.shape == (1, 112, 112) and classes.tolist() == [0] and attrs["kind"].tolist() == [0]
+    # the line x 20-140, y 80-86 of the 160 x 120 photo, at 112 px
+    assert region.shape == (112, 112) and region[56:60, 14:98].mean() > 0.9 and region.sum() == region[55:61, 13:99].sum()
+    assert ds[2][4] is None and len(ds[2][1]) == 2  # a photo without a crowd
+    (tmp_path / "b").mkdir()
+    plain = CocoInstanceSeg(*_mini_coco(tmp_path / "b"), **kw)
+    assert len(plain[0]) == 4 and len(collate_train([plain[0], plain[1]])) == 4
+    negatives = CocoInstanceSeg(img_dir, jf, keep_empty=True, **kw)
+    assert len(negatives) == 4 and len(negatives[3][1]) == len(negatives[3][3]["kind"]) == 0 and negatives[3][4].sum() > 0
+    # rectangular inputs: cut and padded with the photo
+    rect = CocoInstanceSeg(img_dir, jf, rect=True, **kw)
+    assert rect[0][4].shape == (84, 112) and torch.equal(rect[0][4], region[:84])
+    batch = collate_train([rect[0], tuple(torch.zeros(3, 112, 112) if i == 0 else v for i, v in enumerate(ds[2]))])
+    assert torch.equal(batch[4]["ignore"][0], region) and batch[4]["ignore"][1] is None and batch[4]["neg_weight"] is None
+    assert len(collate_train([ds[2]])) == 4  # no region in the batch
+
+
+def test_no_crop_close_up_or_paste_picks_a_crowd(tmp_path):
+    img_dir, jf = _with_crowds(tmp_path)
+    torch.manual_seed(0)
+    aug = {"instance_crop_prob": 1.0, "zoom_prob": 0.5, "zoom_small_px": 200.0, "min_scale": 2.0, "max_scale": 3.0, "flip_prob": 0.0}
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug=aug)
+    for i in (0, 1) * 15:
+        x, masks, classes, _, region = ds[i]
+        assert classes.tolist() == [0] and masks[0].sum() > 500, ds.transform.last_info  # the window is on the instance
+        assert region is None or region.shape == (112, 112)
+    crowds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True, aug={"copy_paste_prob": 1.0, "multi_until": 1.0})
+    crowds.ids, crowds._records = [crowds.ids[3]] * 2, [crowds._records[3]] * 2  # only a crowd to paste
+    assert all(len(crowds[i][1]) == 0 for i in (0, 1) * 5)
+    mosaic = CocoInstanceSeg(img_dir, jf, imgsz=112, aug={"mosaic_prob": 1.0, "multi_until": 1.0})
+    got = [mosaic[i] for i in range(3)]
+    assert all((g[2] >= 0).all() and len(g[1]) == len(g[2]) for g in got) and any(g[4] is not None for g in got)
+
+
+def test_a_training_leaves_the_crowds_out_of_the_no_object_loss(tmp_path, monkeypatch):
+    from eomt.engine.train import train
+    from eomt.loss import EoMTLoss
+
+    img_dir, jf = _with_crowds(tmp_path)
+    seen, plain = [], EoMTLoss.negative_weights
+    monkeypatch.setattr(EoMTLoss, "negative_weights",
+                        lambda self, masks, ignore, neg: seen.append(ignore) or plain(self, masks, ignore, neg))
+    train(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, batch=1, nominal_batch=1, workers=0,
+          device="cpu", amp=False, pretrained=False, seed=0, optim={"ema": False, "warmup_steps": (1, 1)},
+          aug={"min_scale": 0.9, "max_scale": 1.0}, project=str(tmp_path / "runs"), name="c")
+    given = [ig is not None for ig in seen]
+    assert 0 < sum(given) < len(given)  # the photos with one in view, at each supervised prediction
+    assert all(m.shape == (112, 112) and set(m.unique().tolist()) == {0.0, 1.0} for ig in seen if ig for m in ig)
