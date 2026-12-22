@@ -49,6 +49,8 @@ from .loss import EoMTLoss, MaskTargets, match_predictions
 from .matcher import DEFAULT_MATCHER, SetMatcher
 from .preprocess import IMAGENET_MEAN, IMAGENET_STD
 
+_is_exporting = getattr(torch.compiler, "is_exporting", torch.compiler.is_compiling)  # torch 2.6: an export compiles
+
 #: Supported task families. ``"instance"`` is the original mask-classification head;
 #: ``"detect"`` swaps the mask head for a DETR-style box-regression head.
 FAMILIES = ("instance", "detect")
@@ -798,7 +800,7 @@ class CrossViewAttention(nn.Module):
                 kept.append((rows, pgrid))
                 for i, place in enumerate(places):
                     q[place], k[place], v[place] = qs[i], ks[i], vs[i]
-            if cache is None and torch.compiler.is_exporting():  # exported (TensorRT): one call, as its engines have it
+            if cache is None and _is_exporting():  # exported (TensorRT): one call, as its engines have it
                 ar = torch.arange(views - 1, device=x.device)  # photo i's partners: every other photo, in order
                 others = ar[None] + (ar[None] >= torch.arange(views, device=x.device)[:, None]).long()
                 kk, vv = (t[others].reshape(views, (views - 1) * tokens, h, dh).transpose(1, 2) for t in (ks, vs))
