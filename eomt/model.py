@@ -19,13 +19,15 @@ wrapper around it:
   optional secondary per-instance classification heads (attributes).
 * :func:`load_dinov2_backbone` initializes the ViT encoder from pretrained
   DINOv2-with-registers weights; the mask/class prediction head is left random and
-  learned during training.
+  learned during training. :func:`load_eomt_weights` starts all but the classes from
+  a trained EoMT instead (e.g. on COCO), and :func:`load_pretrained` picks either.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -1429,12 +1431,14 @@ def _remap_dinov2_key(key: str) -> str | None:
 
 
 def _resize_patch_projection(weight: torch.Tensor, target_patch: int) -> torch.Tensor:
-    """Bilinearly resize a ``(out, 3, p, p)`` patch-embed conv kernel to ``target_patch``."""
-    if weight.shape[-1] == target_patch:
+    """The ``(out, 3, p, p)`` patch-embed conv kernel for ``target_patch`` px patches: it answers to a patch as ``weight``
+    does to the same patch resized to ``p`` px (that resize, transposed, applied to the kernel)."""
+    p = weight.shape[-1]
+    if p == target_patch:
         return weight
-    return F.interpolate(
-        weight, size=(target_patch, target_patch), mode="bilinear", align_corners=False
-    )
+    pixels = torch.eye(target_patch ** 2, dtype=torch.float32, device=weight.device).view(-1, 1, target_patch, target_patch)
+    resized = F.interpolate(pixels, size=(p, p), mode="bilinear", align_corners=False, antialias=p < target_patch)
+    return (weight.float().flatten(2) @ resized.flatten(1).T).reshape(*weight.shape[:2], target_patch, target_patch).to(weight)
 
 
 def _interp_pos_grid(
@@ -1548,3 +1552,69 @@ def load_dinov2_backbone(model: EoMTModel, *, verbose: bool = True) -> dict[str,
             stacklevel=2,
         )
     return {"matched": matched, "skipped": skipped, "interpolated": interpolated}
+
+
+#: EoMT trained on COCO by its authors (https://huggingface.co/tue-mps: the licence is on each model's page), per size:
+#: what a new model starts from with ``pretrained="coco"``.
+COCO_WEIGHTS = {"s": "tue-mps/coco_panoptic_eomt_small_640_2x", "b": "tue-mps/coco_panoptic_eomt_base_640_2x",
+                "l": "tue-mps/coco_instance_eomt_large_640"}
+
+
+def load_eomt_weights(model: EoMTModel, source: str, *, verbose: bool = True) -> dict[str, int]:
+    """Start a new model from a trained EoMT in Hugging Face's format (``source``: a Hub repository or a folder): the
+    ViT, the queries and the mask head with its upscaling, all but its classes. The patch embedding and the positions
+    are resized to the model's; what that EoMT has no weights for (the class head, the pyramid, the pixel-detail branch,
+    the attribute heads) keeps its fresh start. Returns ``{"matched", "fresh", "interpolated"}`` counts."""
+    from safetensors.torch import load_file
+
+    folder = Path(source)
+    if folder.is_dir():
+        file = folder / "model.safetensors"
+    else:
+        from huggingface_hub import hf_hub_download
+
+        file = hf_hub_download(source, "model.safetensors")
+    src, own = load_file(str(file)), model.eomt.state_dict()
+    pos, proj, query = (f"{k}.weight" for k in ("embeddings.position_embeddings", "embeddings.patch_embeddings.projection",
+                                                "query"))
+    if query not in src or src[query].shape[1] != model.config.hidden_size:
+        raise ValueError(f"{source}: not an EoMT of size {model.size!r} in Hugging Face's format")
+    new, resized = {}, 0
+    for k, v in src.items():
+        if k == "attn_mask_probs" or k.startswith(("class_predictor.", "criterion.")):
+            continue
+        if k == pos:
+            grids = [(round(len(t) ** 0.5),) * 2 for t in (v, own[k])]
+            resized += grids[0] != grids[1]
+            v = _interp_pos_grid(v, *grids)
+        elif k == proj:
+            resized += v.shape[-1] != model.patch_size
+            v = _resize_patch_projection(v, model.patch_size)
+        elif k == query:  # with more queries than it has, the rest start fresh
+            n = min(len(v), len(own[k]))
+            v = torch.cat([v[:n], own[k][n:].to(v)])
+        if k in own and own[k].shape == v.shape:
+            new[k] = v
+        elif model.family != "detect":  # which has no mask head
+            raise ValueError(f"{source}: {k} {tuple(v.shape)} does not fit the model")
+    model.eomt.load_state_dict(new, strict=False)
+    if verbose:
+        LOG.info(f"[eomt] {source}: {len(new)} tensors loaded, {resized} of them resized; {len(own) - len(new)} start fresh")
+    return {"matched": len(new), "fresh": len(own) - len(new), "interpolated": resized}
+
+
+def load_pretrained(model: EoMTModel, pretrained: bool | str = True, *, verbose: bool = True) -> dict[str, int]:
+    """The weights a new model starts from: ``True`` or ``"dinov2"``, the DINOv2 backbone
+    (:func:`load_dinov2_backbone`); ``"coco"``, EoMT trained on COCO (:data:`COCO_WEIGHTS`); a Hub repository or a
+    folder, that EoMT (:func:`load_eomt_weights`)."""
+    if pretrained is True or pretrained == "dinov2":
+        return load_dinov2_backbone(model, verbose=verbose)
+    return load_eomt_weights(model, COCO_WEIGHTS[model.size] if pretrained == "coco" else str(pretrained), verbose=verbose)
+
+
+def check_pretrained(pretrained) -> None:
+    """Raise unless ``pretrained`` is a value :func:`load_pretrained` takes, or ``False``."""
+    if not (isinstance(pretrained, bool) or pretrained in ("dinov2", "coco")
+            or isinstance(pretrained, str) and ("/" in pretrained or Path(pretrained).is_dir())):
+        raise ValueError(f"pretrained={pretrained!r}: True or 'dinov2' (the DINOv2 backbone), 'coco' (EoMT trained on "
+                         "COCO), a Hub repository ('org/name') or a folder of an EoMT in Hugging Face's format, or False")

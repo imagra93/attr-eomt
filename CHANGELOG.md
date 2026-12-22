@@ -40,6 +40,11 @@ it did):
   - TensorRT: an engine for 4:3, 16:9, 3:4 and square inputs, instead of one (each holds its own weights); a photo of
     another shape goes in the smallest that holds it.
   - Instance family, photo by photo, with the built-in augmentation; sets of photos keep square inputs.
+- **A new model can start from EoMT trained on COCO** (`pretrained: coco`, `EoMT("l", pretrained="coco")`; default: the
+  DINOv2 backbone alone, as before): the authors' weights of each size on the Hugging Face Hub, or any EoMT in Hugging
+  Face's format (a repository or a folder). The queries, the mask head and its upscaling start trained too; the classes
+  and what that model has not (the pyramid, the pixel-detail branch, the attribute heads) start fresh. Its 16 px patch
+  embedding is converted to this model's 14 px: each patch gives the token it gave enlarged to 16 px.
 - **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
   each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
   Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.

@@ -59,7 +59,7 @@ from ..data.transforms import AugConfig
 from ..device import gpu_ids, resolve_device
 from ..ema import ModelEMA
 from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, check_detail_branch,
-                     load_dinov2_backbone)
+                     check_pretrained, load_pretrained)
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
@@ -915,7 +915,7 @@ class _SizedBatches:
 
 
 def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
-              inference, resume, init_weights, save_epochs):
+              inference, resume, init_weights, pretrained, save_epochs):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
     is loaded (:func:`train` and :func:`check_train` alike)."""
     mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
@@ -940,6 +940,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
         check_score(inference["score"])
     if resume and init_weights:
         raise ValueError("pass either resume (continue a run) or init_weights (warm-start a new run), not both")
+    check_pretrained(pretrained)
     if epochs < 1:
         raise ValueError(f"epochs={epochs}: a run needs at least one")
     return mcfg, ocfg, acfg, vcfg, mv, aug_cfg, _save_epoch_set(save_epochs, epochs)
@@ -964,7 +965,7 @@ def check_train(**kw) -> dict:
         model=a["model"], optim=a["optim"], aux=a["aux"], val=a["val"], multiview=a["multiview"], aug=a["aug"],
         imgsz=a["imgsz"], imgsz_mix=a["imgsz_mix"], rect=a["rect"], family=a["family"], train_transform=a["train_transform"],
         epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
-        init_weights=a["init_weights"], save_epochs=a["save_epochs"])
+        init_weights=a["init_weights"], pretrained=a["pretrained"], save_epochs=a["save_epochs"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
         raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
     if not (a["init_weights"] or a["resume"]) and a["family"] != "detect":
@@ -1019,7 +1020,7 @@ def train(
     name: str | None = None,
     resume: str | None = None,
     init_weights: str | None = None,
-    pretrained: bool = True,
+    pretrained: bool | str = True,
     keep_empty: bool = False,
     stop_after_epochs: int | None = None,
     save_epochs: int | list[int] | None = None,
@@ -1039,9 +1040,11 @@ def train(
     """Train an EoMT model on a COCO-format dataset (the module docstring lists the settings sections).
 
     ``size`` (``"s"``, ``"b"``, ``"l"``) and ``family`` (``"instance"`` masks, ``"detect"`` boxes) define a new model,
-    initialised from DINOv2 when ``pretrained``. ``init_weights`` warm-starts from a checkpoint instead (weights only, a
-    new run from epoch 0); ``resume`` continues a run from its ``last.pt`` exactly (epoch, optimizer, schedule, EMA,
-    best). The two exclude each other, and both keep their checkpoint's size, family and input size.
+    which starts from ``pretrained``: ``True``, the DINOv2 backbone, the rest random; ``"coco"``, EoMT trained on COCO,
+    all but its classes (or a Hub repository or folder of another EoMT in Hugging Face's format:
+    :func:`eomt.model.load_pretrained`); ``False``, random. ``init_weights`` warm-starts from a checkpoint instead
+    (weights only, a new run from epoch 0); ``resume`` continues a run from its ``last.pt`` exactly (epoch, optimizer,
+    schedule, EMA, best). The two exclude each other, and both keep their checkpoint's size, family and input size.
 
     ``imgsz_mix`` trains part of the batches at other input sizes, with the same augmentation settings: ``{966: 0.33}``
     makes a third of them 966 px, the rest ``imgsz`` (for a model also run larger, as ``augment=True`` does). Validation
@@ -1084,7 +1087,7 @@ def train(
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
         model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, imgsz_mix=imgsz_mix,
         rect=rect, family=family, train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
-        init_weights=init_weights, save_epochs=save_epochs)
+        init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs)
     world, main = world_size(), is_main()
     if seed is not None:
         _seed_everything(seed + rank())  # DDP copies process 0's initial weights to the others
@@ -1332,7 +1335,7 @@ def train(
         if net.eomt.xview is not None:
             net.init_xview(filtered)  # each new cross-view sublayer starts as a copy of its block's attention
     elif resume_ckpt is None and pretrained:
-        load_dinov2_backbone(net)
+        load_pretrained(net, pretrained)
         net.to(dev)
     if mv is not None and mv.lora:  # after the weights (a resumed run's come with its factors): they start at 0
         lora_cfg = add_lora(net, **mv.lora)

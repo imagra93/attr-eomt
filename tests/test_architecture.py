@@ -338,6 +338,66 @@ def test_train_with_the_new_architecture_then_resume_keeps_it(tmp_path):
     assert back.fpn_scales is None and back.eomt.quality_head is None
 
 
+def _hf_eomt(folder, patch=16, side=8, queries=200, nc=7):
+    """A trained EoMT in Hugging Face's format (its key names, a config of its own), with random weights."""
+    from safetensors.torch import save_file
+
+    from eomt.config import build_eomt_config
+    from eomt.model import EoMTEncoder
+
+    torch.manual_seed(1)
+    cfg = build_eomt_config("s", nc=nc, image_size=14 * side)
+    cfg.patch_size, cfg.image_size, cfg.num_queries = patch, patch * side, queries
+    state = {k: v.clone() for k, v in EoMTEncoder(cfg).state_dict().items()}
+    folder.mkdir()
+    save_file({**state, "attn_mask_probs": torch.ones(3)}, str(folder / "model.safetensors"))
+    return state
+
+
+def test_a_new_model_starts_from_a_trained_eomt(tmp_path):
+    from safetensors.torch import save_file
+
+    from eomt.engine.train import check_train, train
+    from eomt.model import load_eomt_weights, load_pretrained
+
+    src = _hf_eomt(tmp_path / "coco")
+    kw = dict(fpn_scales=(2.0, 1.0, 0.5), detail_branch={"width": 32})
+    m, fresh = _model(**kw), _model(**kw).eomt.state_dict()  # 140 px: a 10 x 10 grid of 14 px patches
+    got = load_pretrained(m, str(tmp_path / "coco"), verbose=False)
+    new = m.eomt.state_dict()
+    same = {k for k in new if k in src and new[k].shape == src[k].shape and torch.equal(new[k], src[k])}
+    resized = {"embeddings.position_embeddings.weight", "embeddings.patch_embeddings.projection.weight"}
+    part = {"query.weight"}  # the size has 100 queries: the first ones
+    own = {k for k in new if torch.equal(new[k], fresh[k])}
+    assert {k for k in new if k.startswith(("layers.", "layernorm.", "mask_head.", "upscale_block."))} <= same
+    assert not (resized | part) & (same | own) and torch.equal(new["query.weight"], src["query.weight"][:100])
+    assert all(k in own for k in new if k.startswith(("class_predictor.", "fpn.", "detail_branch.", "quality_head.")))
+    assert got["interpolated"] == 2 and got["matched"] + got["fresh"] == len(new)
+    # a 14 px patch gives the token that the source gives to the same patch enlarged to its 16 px
+    x, proj = torch.randn(4, 3, 14, 14), "embeddings.patch_embeddings.projection."
+    big = F.interpolate(x, size=(16, 16), mode="bilinear", align_corners=False)
+    want = F.conv2d(big, src[proj + "weight"], src[proj + "bias"])
+    assert torch.allclose(F.conv2d(x, new[proj + "weight"], new[proj + "bias"]), want, atol=1e-5)
+    # more queries than the source has: the rest are fresh
+    few = _hf_eomt(tmp_path / "few", patch=14, side=10, queries=60)
+    m = _model()
+    load_eomt_weights(m, str(tmp_path / "few"), verbose=False)
+    q = m.eomt.query.weight
+    assert torch.equal(q[:60], few["query.weight"]) and torch.equal(q[60:], fresh["query.weight"][60:])
+    (tmp_path / "wide").mkdir()
+    save_file({"query.weight": torch.zeros(200, 768)}, str(tmp_path / "wide" / "model.safetensors"))
+    with pytest.raises(ValueError, match="not an EoMT of size 's'"):
+        load_eomt_weights(m, str(tmp_path / "wide"))
+    # a run says where it started from
+    kw = {**_quick(tmp_path, name="c", optim={"warmup_steps": (1, 1), "lr0": 1e-12, "ema": False}),
+          "pretrained": str(tmp_path / "coco")}
+    back = load_model(train(epochs=1, **kw)["last"], device="cpu")
+    assert torch.allclose(back.eomt.mask_head.fc1.weight, src["mask_head.fc1.weight"], atol=1e-6)
+    assert yaml.safe_load((tmp_path / "runs" / "c" / "args.yaml").read_text())["pretrained"] == kw["pretrained"]
+    with pytest.raises(ValueError, match="pretrained='cocoo'"):
+        check_train(**{**kw, "pretrained": "cocoo"})
+
+
 def test_predict_image_amp_flag(tmp_path):
     from eomt.engine.predict import _amp_dtype, predict_image
 

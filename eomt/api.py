@@ -23,7 +23,7 @@ from ._log import LOG
 from .config import INFERENCE_DEFAULTS, SIZES, check_score
 from .data import CocoValImages, load_data_config
 from .device import resolve_device
-from .model import build_model, load_dinov2_backbone
+from .model import build_model, check_pretrained, load_pretrained
 from .serialization import (
     download_from_hub,
     format_summary,
@@ -109,7 +109,7 @@ def _resolve_data(data: str | Path, *, autodownload: bool = True) -> dict:
 
 
 def _train_kwargs(data: str | Path, kw: dict, *, ckpt: str | None, resume: bool, size: str, device: str,
-                  pretrained: bool, autodownload: bool = True) -> dict:
+                  pretrained: bool | str, autodownload: bool = True) -> dict:
     """The keywords of :func:`eomt.engine.train.train` for ``EoMT(...).train(data, resume=resume, **kw)``: the run
     config's, beaten by ``kw`` (a section given as a mapping merged over the YAML's key by key), and the model's
     checkpoint as the start of the run."""
@@ -161,8 +161,9 @@ class EoMT:
     """An EoMT model with ``train`` / ``val`` / ``predict`` / ``match``.
 
     Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model with a pretrained DINOv2 backbone and
-    randomly initialised heads) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the
-    size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
+    randomly initialised heads, or with ``pretrained="coco"`` from EoMT trained on COCO:
+    :func:`eomt.model.load_pretrained`) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference:
+    the size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
     (``last.pt``) EMA weights instead of its raw ones.
 
     ``tensorrt`` compiles a checkpoint's model as it loads (:meth:`compile`), in any form a service keeps the setting
@@ -170,8 +171,9 @@ class EoMT:
     says the same, so a service turns TensorRT on from its environment alone. ``tensorrt=False`` keeps PyTorch.
     """
 
-    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, ema: bool = False,
-                 tensorrt=None, **build_kwargs):
+    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool | str = True,
+                 ema: bool = False, tensorrt=None, **build_kwargs):
+        check_pretrained(pretrained)
         self.device = device
         self._ckpt: str | None = None
         self._pretrained = pretrained
@@ -251,7 +253,7 @@ class EoMT:
         if self._model is None:
             self._model = build_model(self.size, **self._build_kwargs)
             if self._pretrained:
-                load_dinov2_backbone(self._model)
+                load_pretrained(self._model, self._pretrained)
             self._model = self._model.to(resolve_device(self.device)).eval()
         return self._model
 
