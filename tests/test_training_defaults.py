@@ -5,6 +5,8 @@ positions and per-layer loss; and the checkpoints from before them load and trai
 from __future__ import annotations
 
 import importlib
+import json
+from collections import Counter
 
 import pytest
 import torch
@@ -13,7 +15,7 @@ from torch.utils.data import DataLoader, Dataset
 from eomt import build_model
 from eomt.aux_cls import gate_indices
 from eomt.data.transforms import AugConfig, TrainAugment
-from eomt.engine.batches import Batches
+from eomt.engine.batches import Batches, Seeded
 from eomt.engine.train import MultiviewConfig
 from eomt.matcher import DEFAULT_MATCHER, SetMatcher, rotary_2d
 from eomt.serialization import migrate_checkpoint
@@ -197,16 +199,51 @@ def test_a_post_training_keeps_its_checkpoints_loss_weights_unless_the_run_gives
 def test_each_batch_has_one_size_and_every_photo_is_seen_once():
     n = 400
     s = Batches(n, 2, seed=0, drop_last=False, shares=[0.7, 0.3])
-    first = [[i for _, i in b] for b in s]
+    first = [[i for _, i, _ in b] for b in s]
     assert len(first) == len(s) == n // 2 and sorted(i % n for b in first for i in b) == list(range(n))
     assert all(len({i // n for i in b}) == 1 for b in first)  # one view of the data, so one size
     assert 0.2 < sum(b[0] >= n for b in first) / len(first) < 0.4
-    assert [[i for _, i in b] for b in s] == first  # the same draws on every process
+    assert [[i for _, i, _ in b] for b in s] == first  # the same draws on every process
     s.epoch = 1
-    assert [[i for _, i in b] for b in s] != first
+    assert [[i for _, i, _ in b] for b in s] != first
     whole = list(s)
     s.start = 150
-    assert list(s) == whole[150:] and len(s) == 200 and {e for b in whole for e, _ in b} == {1}
+    assert list(s) == whole[150:] and len(s) == 200 and {e for b in whole for e, *_ in b} == {1}
+
+
+def test_balance_shows_the_photos_of_rare_classes_more(tmp_path):
+    from test_augment import _mini_coco
+
+    from eomt.data import CocoInstanceSeg
+
+    T = importlib.import_module("eomt.engine.train")
+    img_dir, jf = _mini_coco(tmp_path, n_images=5, n_negatives=3)
+    coco = json.loads(jf.read_text())
+    coco["categories"].append({"id": 7, "name": "rare"})
+    coco["annotations"][0]["category_id"] = 7  # one photo of 8 holds it
+    coco["annotations"].append({**coco["annotations"][2], "id": 999, "category_id": 7, "iscrowd": 1})  # a region is no instance
+    jf.write_text(json.dumps(coco))
+    ds = CocoInstanceSeg(img_dir, jf, 112, keep_empty=True)
+    weights, rare = T._balance(ds, 0.5)
+    assert rare == {"rare": 2.0} and sorted(weights) == [1.0] * 7 + [2.0]  # sqrt(0.5 / (1 / 8))
+    at = weights.index(2.0)
+    s, n = Batches(8, 1, seed=0, drop_last=False, weights=weights), 400
+    counts = torch.zeros(8)
+    for s.epoch in range(n):
+        items = [b[0] for b in s]
+        assert len(items) == len(set(items)) == 8  # as many as without it, and each copy has its own augmentation
+        times = Counter(i for _, i, _ in items)
+        assert all(times[i] <= 1 for i in range(8) if i != at) and 1 <= times[at] <= 2
+        counts += torch.tensor([times[i] for i in range(8)])
+    assert abs(counts[at] / n - 16 / 9) < 0.06 and (counts / n - 8 / 9).abs()[[i for i in range(8) if i != at]].max() < 0.06
+    seeded = Seeded(CocoInstanceSeg(img_dir, jf, 112), 0)
+    assert not torch.equal(seeded[0, 0, 0][0], seeded[0, 0, 1][0]) and torch.equal(seeded[0, 0, 1][0], seeded[0, 0, 1][0])
+    kw = dict(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, batch=2, nominal_batch=2,
+              workers=0, device="cpu", pretrained=False, project=str(tmp_path), seed=0, name="b")
+    assert T.train(**kw, balance=0.5, rect=True)["final"]
+    for bad in ({"balance": 20}, {"balance": 0.2, "multiview": {}, "init_weights": "x.pt"}):
+        with pytest.raises(ValueError, match="balance"):
+            T.check_train(**kw, **bad)
 
 
 def test_training_at_two_sizes(tmp_path, monkeypatch):

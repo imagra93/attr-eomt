@@ -36,6 +36,7 @@ train:
   batch: 4                         # per GPU; accumulated to nominal_batch
   nominal_batch: 16
   # init_weights: ../runs/train/eomt-l/weights/best.pt   # warm start from a checkpoint instead of DINOv2
+  # balance: 0.2                   # photos of the classes that less than 20 % of the photos hold, more often
   # save_epochs: [5, 8, 11]        # also keep these epochs' weights (weights/epoch<N>.pt, numbered from 0), or k: every k-th
   # save_minutes: 30               # the trainer state (weights/last.pt), to resume from, also this often within an epoch
 

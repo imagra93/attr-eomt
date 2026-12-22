@@ -48,6 +48,10 @@ it did):
 - **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
   each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
   Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.
+- **The photos of rare classes more often, as an option** (`train(balance=0.2)`, default off): repeat factor sampling, as
+  LVIS does. A class that fewer than that share of the photos hold brings its photos `sqrt(balance / share)` times as
+  often as the others, each time with another augmentation; an epoch has as many photos as before. The log says each
+  class's factor. Photo by photo (masks or boxes), not for the sets of a multi-view post-training.
 - **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
   recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
   of 4 photos at 770 px, about 10 % slower.

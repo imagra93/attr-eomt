@@ -127,7 +127,7 @@ def test_the_batches_hold_photos_of_one_shape(data, monkeypatch):
         monkeypatch.setattr(engine_batches, "world_size", lambda: 2)
         monkeypatch.setattr(engine_batches, "rank", lambda r=r: r)
         ranks.append(Batches(len(canvas), 4, seed=1, drop_last=True, shapes=canvas.tolist()))
-        ranks[-1].got = [[i for _, i in b] for b in ranks[-1]]
+        ranks[-1].got = [[i for _, i, _ in b] for b in ranks[-1]]
     a, b = (r.got for r in ranks)
     assert len(a) == len(b) == len(ranks[0]) == len(canvas) // 8
     seen = [i for x in a + b for i in x]
@@ -135,12 +135,12 @@ def test_the_batches_hold_photos_of_one_shape(data, monkeypatch):
     shapes = [{tuple(canvas[i]) for i in x + y} for x, y in zip(a, b)]  # of a step, on both GPUs
     assert sum(len(s) > 1 for s in shapes) <= len({tuple(c) for c in canvas.tolist()})
     monkeypatch.setattr(engine_batches, "rank", lambda: 0)
-    assert [[i for _, i in x] for x in ranks[0]] == a  # the same epoch again (a resume)
+    assert [[i for _, i, _ in x] for x in ranks[0]] == a  # the same epoch again (a resume)
     ranks[0].epoch = 1
-    assert [[i for _, i in x] for x in ranks[0]] != a
+    assert [[i for _, i, _ in x] for x in ranks[0]] != a
     # fewer photos than a batch: one step, with something for every process
     one = Batches(1, 4, seed=1, drop_last=False, shapes=canvas[:1].tolist())
-    assert len(one) == 1 and list(one) == [[(0, 0)]]
+    assert len(one) == 1 and list(one) == [[(0, 0, 0)]]
 
 
 def test_the_training_samples_are_the_squares_without_their_padding(data):

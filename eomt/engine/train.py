@@ -872,8 +872,18 @@ def _save_epoch_set(save_epochs, epochs: int) -> set[int]:
     return out
 
 
+def _balance(ds, balance: float) -> tuple[list[float], dict[str, float]]:
+    """How often each photo of ``ds`` is seen against one of common classes only, as its rarest class asks for (repeat
+    factor sampling, LVIS), and that factor for each class it makes more frequent."""
+    held = [{a["category_id"] for a in ds.coco.imgToAnns.get(i, []) if not a["iscrowd"]} for i in ds.ids]
+    photos = Counter(c for classes in held for c in classes)
+    factor = {c: max(1.0, math.sqrt(balance * len(held) / n)) for c, n in photos.items()}
+    rare = {ds.names[ds.cat2contig[c]]: f for c, f in sorted(factor.items(), key=lambda x: -x[1]) if f > 1}
+    return [max((factor[c] for c in classes), default=1.0) for classes in held], rare
+
+
 def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
-              inference, resume, init_weights, pretrained, save_epochs):
+              inference, resume, init_weights, pretrained, save_epochs, balance):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
     is loaded (:func:`train` and :func:`check_train` alike)."""
     mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
@@ -899,6 +909,9 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
     if resume and init_weights:
         raise ValueError("pass either resume (continue a run) or init_weights (warm-start a new run), not both")
     check_pretrained(pretrained)
+    if not 0 <= balance <= 1 or (balance and mv is not None):
+        raise ValueError(f"balance={balance}: a share of the photos, 0 (off) to 1, for a training photo by photo (the sets "
+                         "of a multi-view post-training are not balanced)")
     if epochs < 1:
         raise ValueError(f"epochs={epochs}: a run needs at least one")
     return mcfg, ocfg, acfg, vcfg, mv, aug_cfg, _save_epoch_set(save_epochs, epochs)
@@ -909,8 +922,8 @@ def check_train(**kw) -> dict:
     section as :func:`train` checks it (unknown keys, bad values, conflicts), and the files it reads (the data, the
     checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded). Raises on the first
     problem, else returns the run's settings as :func:`train` would record them (``args.yaml``) before the data:
-    ``size``, ``family``, ``imgsz`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start checkpoint and
-    each section."""
+    ``size``, ``family``, ``imgsz`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start (a checkpoint, or
+    a new model's ``pretrained``) and each section."""
     params = inspect.signature(train).parameters
     unknown = sorted(set(kw) - set(params))
     if unknown:
@@ -923,7 +936,7 @@ def check_train(**kw) -> dict:
         model=a["model"], optim=a["optim"], aux=a["aux"], val=a["val"], multiview=a["multiview"], aug=a["aug"],
         imgsz=a["imgsz"], imgsz_mix=a["imgsz_mix"], rect=a["rect"], family=a["family"], train_transform=a["train_transform"],
         epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
-        init_weights=a["init_weights"], pretrained=a["pretrained"], save_epochs=a["save_epochs"])
+        init_weights=a["init_weights"], pretrained=a["pretrained"], save_epochs=a["save_epochs"], balance=a["balance"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
         raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
     if not (a["init_weights"] or a["resume"]) and a["family"] != "detect":
@@ -949,8 +962,8 @@ def check_train(**kw) -> dict:
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
              None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
     return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"], "rect": a["rect"],
-            "epochs": a["epochs"], "save_epochs": sorted(keep_epochs) or None,
-            "resume" if a["resume"] else "init_weights": start,
+            "balance": a["balance"], "epochs": a["epochs"], "save_epochs": sorted(keep_epochs) or None,
+            "resume" if a["resume"] else "init_weights": start, "pretrained": a["pretrained"] if start is None else None,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
             "aug": aug_cfg.to_dict() if a["train_transform"] is None else "custom train_transform",
             "val": _record(vcfg), "multiview": _record(mv) if mv is not None else None}
@@ -980,6 +993,7 @@ def train(
     init_weights: str | None = None,
     pretrained: bool | str = True,
     keep_empty: bool = False,
+    balance: float = 0.0,
     stop_after_epochs: int | None = None,
     save_epochs: int | list[int] | None = None,
     save_minutes: float | None = 30,
@@ -1021,7 +1035,10 @@ def train(
     the micro-batch per GPU and ``nominal_batch`` the global effective batch, the rest accumulated, so one GPU and
     several follow the same optimizer steps. ``workers`` are data-loader workers per GPU. ``amp`` trains in bf16 where
     the GPU has it (else fp16 with a gradient scaler). ``keep_empty`` keeps the images without annotations as negatives
-    (instance family). ``train_transform`` replaces the built-in augmentation with your own ``(image, masks) -> (image,
+    (instance family). ``balance`` shows the photos of rare classes more often (repeat factor sampling, as LVIS does): a
+    class that fewer than this share of the photos hold brings its photos ``sqrt(balance / share)`` times as often as the
+    others, in epochs of as many photos (``0``: off; ``0.2``: the classes in less than a fifth of the photos).
+    ``train_transform`` replaces the built-in augmentation with your own ``(image, masks) -> (image,
     masks)`` callable. ``logger``: ``"tensorboard"`` or ``"wandb"`` (needs the ``logging`` extra). ``compile``: on a GPU,
     the blocks a step repeats go through ``torch.compile`` (:meth:`~eomt.model.EoMTModel.compile_blocks`; 8-11 % faster
     and 1-2 GiB less on an RTX 5090, the first steps of each input shape slower); the checkpoints are the same.
@@ -1050,7 +1067,7 @@ def train(
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
         model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, imgsz_mix=imgsz_mix,
         rect=rect, family=family, train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
-        init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs)
+        init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs, balance=balance)
     world, main = world_size(), is_main()
     if seed is not None:
         _seed_everything(seed + rank())  # DDP copies process 0's initial weights to the others
@@ -1178,7 +1195,11 @@ def train(
     if imgsz_mix:  # one view of the data per size, and each batch from one of them
         LOG.info("[data] share of the batches at each size: "
                  + ", ".join(f"{s} px {p:.0%}" for s, p in zip((imgsz, *imgsz_mix), shares)))
-    batches = Batches(len(train_ds), batch, seed=data_seed, drop_last=drop_last, shares=shares,
+    weights, rare = _balance(train_ds, balance) if balance else (None, {})
+    if rare:
+        LOG.info(f"[data] balance {balance:g}: the photos of {', '.join(f'{n} x{f:.1f}' for n, f in rare.items())}; the "
+                 f"others {len(weights) / sum(weights):.2f} times an epoch")
+    batches = Batches(len(train_ds), batch, seed=data_seed, drop_last=drop_last, shares=shares, weights=weights,
                       shapes=train_ds.canvas.tolist() if rect else None)
     seen = train_ds if not imgsz_mix else ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)])
     train_loader = DataLoader(
@@ -1229,7 +1250,7 @@ def train(
         "epochs": epochs, "stop_after_epochs": stop_after_epochs, "save_epochs": sorted(keep_epochs) or None,
         "gpus": world, "batch": batch, "accum": accum_steps,
         "effective_batch": eff_batch, "workers": workers, "seed": seed, "amp": amp, "pretrained": pretrained,
-        "keep_empty": keep_empty, "compile": bool(compile), "recompute_masks": bool(recompute_masks),
+        "keep_empty": keep_empty, "balance": balance, "compile": bool(compile), "recompute_masks": bool(recompute_masks),
         "model": {**_record(mcfg), "fpn_scales": list(fpn_scales) if fpn_scales else None,
                   "num_upscale_blocks": num_upscale_blocks, "detail_branch": detail_branch,
                   "aux_head_arch": aux_head_arch, "loss_weights": loss_weights},
