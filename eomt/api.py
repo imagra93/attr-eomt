@@ -466,7 +466,7 @@ class EoMT:
             state, size=m.size, nc=m.nc, imgsz=m.image_size, names=m.names, task=m.family, aux_heads=m.aux_specs,
             aux_head_arch=m.aux_head_arch, letterbox=bool(getattr(m, "preprocess_letterbox", True)),
             loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
-            norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, xview=m.xview_cfg,
+            norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, rect=m.rect or None, xview=m.xview_cfg,
             matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
             link_group_by=list(m.link_group_by) if m.link_group_by else None,
             inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,

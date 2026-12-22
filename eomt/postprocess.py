@@ -91,20 +91,26 @@ def boxes_from_masks(masks: torch.Tensor) -> torch.Tensor:
     return boxes * nonempty[:, None]
 
 
+def _canvas(preprocess_meta: dict) -> tuple[int, int]:
+    """The ``(height, width)`` of the input a letterboxed photo was predicted on."""
+    h, w = preprocess_meta.get("canvas_hw") or (preprocess_meta["input_size"],) * 2
+    return int(h), int(w)
+
+
 def _masks_to_original(mask_logits, orig_h, orig_w, preprocess_meta):
     """Upsample low-res mask logits ``(N, h, w)`` back to the original image size.
 
     For **stretch** preprocessing (no meta, or ``letterbox=False``) the logits cover
     the whole square input, so we resize straight to ``(orig_h, orig_w)``. For
-    **letterbox** we first upscale to the square canvas, crop off the bottom/right
+    **letterbox** we first upscale to the canvas (the square, or what
+    :func:`eomt.preprocess.rect_inputs` left of it), crop off the bottom/right
     padding (keeping only the real content region), then resize to the original —
     exactly inverting :func:`eomt.preprocess.preprocess_numpy`.
     """
     if preprocess_meta and preprocess_meta.get("letterbox"):
-        size = int(preprocess_meta["input_size"])
         ch, cw = (int(v) for v in preprocess_meta["content_hw"])
         canvas = F.interpolate(
-            mask_logits.unsqueeze(0), size=(size, size), mode="bilinear", align_corners=False
+            mask_logits.unsqueeze(0), size=_canvas(preprocess_meta), mode="bilinear", align_corners=False
         )[0]
         content = canvas[:, :ch, :cw]
         return F.interpolate(
@@ -122,8 +128,8 @@ def masks_to_original(mask_logits: torch.Tensor, orig_h: int, orig_w: int, prepr
     out = torch.empty((mask_logits.shape[0], orig_h, orig_w), dtype=torch.bool, device=mask_logits.device)
     t = min(max(float(mask_thresh), 0.0), 1.0)
     cut = -math.inf if t <= 0 else math.inf if t >= 1 else math.log(t / (1 - t))
-    side = int(preprocess_meta["input_size"]) if preprocess_meta and preprocess_meta.get("letterbox") else 0
-    chunk = max(1, _UPSAMPLE_BUDGET // (4 * max(orig_h * orig_w, side * side)))
+    canvas = math.prod(_canvas(preprocess_meta)) if preprocess_meta and preprocess_meta.get("letterbox") else 0
+    chunk = max(1, _UPSAMPLE_BUDGET // (4 * max(orig_h * orig_w, canvas)))
     for i in range(0, mask_logits.shape[0], chunk):
         out[i:i + chunk] = _masks_to_original(mask_logits[i:i + chunk], orig_h, orig_w, preprocess_meta) > cut
     return out

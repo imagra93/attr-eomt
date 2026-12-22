@@ -372,6 +372,27 @@ def test_the_plan_of_tta_tiles_and_scales():
         EngineShape(644), trt.SplitShape(644, max_batch=4, opt_batch=4, head_batch=0, set_sizes=(2, 3, 4))]
 
 
+def test_a_model_of_rectangular_inputs_has_an_engine_per_shape(fake, tmp_path):
+    from eomt.preprocess import make_preprocess_meta, rect_inputs
+
+    net = Tiny()
+    net.rect = True
+    shapes = [EngineShape((504, 644)), EngineShape((364, 644)), EngineShape((644, 504)), EngineShape(644)]
+    assert plan(net, 644) == shapes and [str(s) for s in shapes] == ["644x504px x1", "644x364px x1", "504x644px x1", "644px x1"]
+    assert len(plan(net, 644, batch=8)) == 8
+    tta = plan(net, 644, tta=TTAConfig.resolve(True, False))  # the 1.5x pass too
+    assert tta[:4] == shapes and EngineShape((728, 966)) in tta and EngineShape(966) in tta
+    install(net, plan(net, 644), cache_dir=tmp_path)
+    photos = [(483, 644), (300, 644), (644, 362), (644, 644), (500, 644)]  # their content at 644 px
+    metas = [make_preprocess_meta(True, hw, 644) for hw in photos]
+    groups = {tuple(x.shape[-2:]): (idx, net(x)["by"]) for idx, x, _ in rect_inputs(torch.zeros(5, 3, 644, 644), metas, net)
+              for x in x.split(1)}
+    assert groups == {(504, 644): ([0, 4], "engine"), (364, 644): ([1], "engine"), (644, 504): ([2], "engine"),
+                      (644, 644): ([3], "engine")}  # the 9:16 photo in the 3:4 engine
+    uninstall(net)
+    assert [tuple(x.shape[-2:]) for _, x, _ in rect_inputs(torch.zeros(1, 3, 644, 644), metas[2:3], net)] == [(644, 364)]
+
+
 def test_the_gap_is_the_class_logits_share_and_nan_when_not_finite():
     ref = {"class_queries_logits": torch.full((1, 4, 3), 10.0), "masks_queries_logits": torch.zeros(1, 4, 8, 8)}
     out = {"class_queries_logits": torch.full((1, 4, 3), 10.5), "masks_queries_logits": torch.zeros(1, 4, 8, 8)}

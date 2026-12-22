@@ -29,7 +29,7 @@ from .._log import LOG
 from ..config import check_score
 from ..matcher import link_probabilities, mask_boxes
 from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
-from ..preprocess import decode_image, open_image, orient, preprocess_numpy, preprocess_torch
+from ..preprocess import decode_image, open_image, orient, preprocess_numpy, preprocess_torch, rect_inputs
 from ..serialization import load_model
 from ..tta import TTAConfig, predict_views
 from ..visualize import draw_instances
@@ -222,23 +222,24 @@ def predict_batch(model, images: list, *, device, imgsz: int, conf_thres: float 
                   mask_thresh: float = 0.5, letterbox: bool = True, amp: bool | str = "auto", embed: bool = False,
                   prepared: list | None = None, sizes: list | None = None, photo_embed: bool = False,
                   score: str = "quality") -> list[dict]:
-    """Several independent photos (PIL images or RGB arrays) in one forward pass, one result dict per photo (see
-    :func:`predict_image`). ``prepared`` (one ``(chw, meta)`` per photo, from
-    :func:`eomt.preprocess.preprocess_numpy` or :func:`eomt.preprocess.preprocess_torch`, e.g. already on the GPU)
-    skips the preprocessing; ``sizes`` (one ``(w, h)`` per photo) returns the boxes and masks at that size instead of
+    """Several independent photos (PIL images or RGB arrays) in one forward pass (one per input shape for a model of
+    rectangular inputs, :func:`eomt.preprocess.rect_inputs`), one result dict per photo (see :func:`predict_image`).
+    ``prepared`` (one ``(chw, meta)`` per photo, from :func:`eomt.preprocess.preprocess_numpy` or
+    :func:`eomt.preprocess.preprocess_torch`, e.g. already on the GPU) skips the preprocessing; ``sizes`` (one ``(w, h)`` per photo) returns the boxes and masks at that size instead of
     the photo's own (e.g. a fixed mask grid). ``photo_embed`` adds ``"photo_embed"`` ``(hidden,)``, the photo's mean
     final patch token (to compare photos by appearance, :func:`similar_groups`). ``score``: what ``conf_thres`` cuts and
     the detections are ranked by (:data:`eomt.config.SCORES`; instance family)."""
     prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
-    out = _forward(model, _stack(prepared, device), device, amp)
-    results = []
-    for b, (size, (_, meta)) in enumerate(zip(sizes, prepared)):
-        res = _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh, score)
-        if embed:  # the per-query embedding of each kept detection (raw: normalising is the linker's job)
-            res["embed"] = out["query_embed"][b, res["query_idx"]].float().cpu()
-        if photo_embed and "photo_embed" in out:
-            res["photo_embed"] = out["photo_embed"][b].float().cpu()
-        results.append(res)
+    results: list[dict] = [{}] * len(images)
+    for idx, x, metas in rect_inputs(_stack(prepared, device), [meta for _, meta in prepared], model):
+        out = _forward(model, x, device, amp)
+        for b, (i, meta) in enumerate(zip(idx, metas)):
+            res = _postprocess(model, out, b, sizes[i], meta, conf_thres, max_det, mask_thresh, score)
+            if embed:  # the per-query embedding of each kept detection (raw: normalising is the linker's job)
+                res["embed"] = out["query_embed"][b, res["query_idx"]].float().cpu()
+            if photo_embed and "photo_embed" in out:
+                res["photo_embed"] = out["photo_embed"][b].float().cpu()
+            results[i] = res
     return results
 
 
@@ -331,16 +332,19 @@ def predict_set(
     if getattr(model, "family", "instance") == "detect":
         raise ValueError("predict_set: the detect family predicts photos one by one (predict_batch)")
     prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
-    out = _forward(model, _stack(prepared, device), device, amp, set_ids=torch.zeros(len(images), dtype=torch.long))
-    results = []
-    for b, (size, (_, meta)) in enumerate(zip(sizes, prepared)):
-        res = _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh, score)
-        q = res["query_idx"].to(out["query_embed"].device)
-        res["embed"] = out["query_embed"][b, q].float().cpu()
-        res["link_box"] = mask_boxes(out["masks_queries_logits"][b, q]).cpu()
-        if "photo_embed" in out:
-            res["photo_embed"] = out["photo_embed"][b].float().cpu()
-        results.append(res)
+    x, metas = _stack(prepared, device), [meta for _, meta in prepared]
+    together = getattr(model, "xview_cfg", None)  # one forward, on squares; without cross-view each photo in its shape
+    results: list[dict] = [{}] * len(images)
+    for idx, x, metas in [(range(len(images)), x, metas)] if together else rect_inputs(x, metas, model):
+        out = _forward(model, x, device, amp, set_ids=torch.zeros(len(idx), dtype=torch.long))
+        for b, (i, meta) in enumerate(zip(idx, metas)):
+            res = _postprocess(model, out, b, sizes[i], meta, conf_thres, max_det, mask_thresh, score)
+            q = res["query_idx"].to(out["query_embed"].device)
+            res["embed"] = out["query_embed"][b, q].float().cpu()
+            res["link_box"] = mask_boxes(out["masks_queries_logits"][b, q]).cpu()
+            if "photo_embed" in out:
+                res["photo_embed"] = out["photo_embed"][b].float().cpu()
+            results[i] = res
     return results
 
 

@@ -26,11 +26,12 @@ import warnings
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from ..data import collate_val, init_worker
 from ..matcher import link_probabilities, mask_boxes
 from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
+from ..preprocess import rect_canvas, rect_inputs
 from ..progress import progress
 from ..tta import TTAConfig, predict_views
 from .distributed import broadcast, gather, shard, shard_groups, sum_over_processes
@@ -44,6 +45,24 @@ def _loader(ds, batch_size: int, num_workers: int, collate_fn) -> DataLoader:
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_fn,
                       pin_memory=torch.cuda.is_available(), timeout=LOADER_TIMEOUT if num_workers > 0 else 0,
                       worker_init_fn=init_worker)
+
+
+def _by_canvas(val_ds, model):
+    """``val_ds``, for a model of rectangular inputs with the photos of each input shape together (:func:`_forwards`
+    then runs whole batches of one)."""
+    if not getattr(model, "rect", False):
+        return val_ds
+    canvas = [rect_canvas(i.get("height", 1), i.get("width", 1), val_ds.imgsz) for i in val_ds.coco.loadImgs(val_ds.ids)]
+    return Subset(val_ds, sorted(range(len(canvas)), key=canvas.__getitem__))
+
+
+def _forwards(model, loader, device, amp: bool):
+    """``(out, image_ids, sizes, metas)`` of each forward over ``loader``'s batches (one per input shape in the batch)."""
+    for x, image_ids, sizes, metas in loader:
+        for idx, part, part_metas in rect_inputs(x.to(device, non_blocking=True), metas, model):
+            with _autocast(device, amp):
+                out = model(part)
+            yield out, [image_ids[i] for i in idx], [sizes[i] for i in idx], part_metas
 
 
 def amp_dtype(device, amp: bool):
@@ -391,7 +410,7 @@ def evaluate(
     if cfg is not None and not getattr(val_ds, "raw", False):  # the views are cut from the original image
         val_ds = copy.copy(val_ds)
         val_ds.raw = True
-    loader = _loader(shard(val_ds), batch_size, num_workers, collate_val)
+    loader = _loader(shard(_by_canvas(val_ds, model)), batch_size, num_workers, collate_val)
 
     segm_results: list[dict] = []
     bbox_results: list[dict] = []
@@ -402,46 +421,29 @@ def evaluate(
     attr_tot = {s.name: 0 for s in attr_specs if not s.regression}
     attr_reg = {s.name: ([], []) for s in attr_specs if s.regression}
 
-    for pixel_values, image_ids, sizes, metas in progress(
-        loader, desc="val", unit="batch", leave=False, disable=not verbose
-    ):
-        if cfg is not None:
-            batch_results = [
-                predict_views(
-                    model, image, cfg, imgsz=val_ds.imgsz, conf_thres=conf_thres, max_det=max_det,
-                    mask_thresh=mask_thresh, min_mask_area=min_mask_area, letterbox=val_ds.letterbox,
-                    mean=val_ds.mean, std=val_ds.std, amp_dtype=amp_dtype(device, amp), score=score,
-                )
-                for image in pixel_values
-            ]
-        else:
-            pixel_values = pixel_values.to(device, non_blocking=True)
-            with _autocast(device, amp):
-                out = model(pixel_values)
-            mql = out["masks_queries_logits"]
-            cql = out["class_queries_logits"]
-            batch_results = [
-                postprocess_instance(
-                    {
-                        "masks_queries_logits": mql[b : b + 1],
-                        "class_queries_logits": cql[b : b + 1],
-                        **({"quality_logits": out["quality_logits"][b : b + 1]} if "quality_logits" in out else {}),
-                        **({k: {n: v[b : b + 1] for n, v in out[k].items()}
-                            for k in ("aux_queries_logits", "aux_queries_values") if k in out} if attr_specs else {}),
-                    },
-                    conf_thres,
-                    (orig_w, orig_h),
-                    max_det=max_det,
-                    mask_thresh=mask_thresh,
-                    min_mask_area=min_mask_area,
-                    preprocess_meta=meta,
-                    score=score,
-                    iou_aware=aware,
-                )
-                for b, ((orig_w, orig_h), meta) in enumerate(zip(sizes, metas))
-            ]
+    bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
+    if cfg is not None:
+        predicted = ((image_ids, [
+            predict_views(
+                model, image, cfg, imgsz=val_ds.imgsz, conf_thres=conf_thres, max_det=max_det,
+                mask_thresh=mask_thresh, min_mask_area=min_mask_area, letterbox=val_ds.letterbox,
+                mean=val_ds.mean, std=val_ds.std, amp_dtype=amp_dtype(device, amp), score=score,
+            )
+            for image in images
+        ]) for images, image_ids, _, _ in bar)
+    else:
+        kept = ("masks_queries_logits", "class_queries_logits", "quality_logits",
+                *(("aux_queries_logits", "aux_queries_values") if attr_specs else ()))
+        predicted = ((image_ids, [
+            postprocess_instance(
+                slice_batch({k: out[k] for k in kept if k in out}, b), conf_thres, size, max_det=max_det,
+                mask_thresh=mask_thresh, min_mask_area=min_mask_area, preprocess_meta=meta, score=score, iou_aware=aware,
+            )
+            for b, (size, meta) in enumerate(zip(sizes, metas))
+        ]) for out, image_ids, sizes, metas in _forwards(model, bar, device, amp))
 
-        for img_id, res in zip(image_ids, batch_results):
+    for image_ids, results in predicted:
+        for img_id, res in zip(image_ids, results):
             seg, box, rles = _records(img_id, res, contig2cat, bbox=also_bbox)
             segm_results += seg
             bbox_results += box
@@ -555,18 +557,14 @@ def sweep(
     model.eval()
     _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
-    loader = _loader(val_ds, batch_size, num_workers, collate_val)
+    loader = _loader(_by_canvas(val_ds, model), batch_size, num_workers, collate_val)
 
     # One result accumulator per grid point.
     segm_results: list[list[dict]] = [[] for _ in grid]
     bbox_results: list[list[dict]] = [[] for _ in grid]
 
-    for pixel_values, image_ids, sizes, metas in progress(
-        loader, desc="sweep", unit="batch", leave=False, disable=not verbose
-    ):
-        pixel_values = pixel_values.to(device, non_blocking=True)
-        with _autocast(device, amp):
-            out = model(pixel_values)
+    bar = progress(loader, desc="sweep", unit="batch", leave=False, disable=not verbose)
+    for out, image_ids, sizes, metas in _forwards(model, bar, device, amp):
         mql = out["masks_queries_logits"]
         cql = out["class_queries_logits"]
 

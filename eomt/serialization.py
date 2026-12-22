@@ -339,6 +339,7 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
     if ema:
         model.meta["weights"] = "ema"
     model.preprocess_letterbox = bool(ckpt["letterbox"])
+    model.rect = bool(ckpt.get("rect"))
     model.pixel_mean = tuple(float(x) for x in ckpt["norm_mean"])
     model.pixel_std = tuple(float(x) for x in ckpt["norm_std"])
     # How the model is meant to be run (the run config's `inference`: conf_thres, ...): the defaults of predict().
@@ -423,6 +424,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "imgsz": ckpt["imgsz"],
         "patch_size": ckpt.get("patch_size", 14),
         "letterbox": ckpt.get("letterbox"),
+        "rect": bool(ckpt.get("rect")),
         "norm_mean": ckpt.get("norm_mean", list(IMAGENET_MEAN)),
         "norm_std": ckpt.get("norm_std", list(IMAGENET_STD)),
         "names": ckpt.get("names"),

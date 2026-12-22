@@ -626,7 +626,9 @@ class TrainAugment:
       copy-paste, which add instances. ``sampler()`` must return another raw sample as a dict with keys
       ``image``, ``target``, ``labels``, ``attrs`` (and optionally ``weights``).
 
-    ``weights`` (per instance, any positive scale) drive the instance-aware crop's choice of focus instance.
+    ``weights`` (per instance, any positive scale) drive the instance-aware crop's choice of focus instance. ``out_hw``:
+    the output's ``(height, width)``, a rectangle of the photo's shape (:func:`eomt.preprocess.rect_canvas`) instead of
+    the square; the scale stays that of the square (a photo's long side at ``imgsz``).
 
     After each call, ``last_info["visible"]`` holds, per output instance, the fraction of it still in view: its mask
     mass (box area) inside the crop window, measured before the warp, times the share copy-paste did not occlude. The
@@ -664,7 +666,8 @@ class TrainAugment:
 
     # ------------------------------------------------------------------------------------------------ entry point
 
-    def __call__(self, image, target, labels=None, attrs=None, *, weights=None, sampler=None):
+    def __call__(self, image, target, labels=None, attrs=None, *, weights=None, sampler=None,
+                 out_hw: tuple[int, int] | None = None):
         c = self.cfg
         is_boxes = isinstance(target, tv_tensors.BoundingBoxes)
         if is_boxes and target.format != tv_tensors.BoundingBoxFormat.XYXY:
@@ -685,11 +688,11 @@ class TrainAugment:
                     break
         self.last_info = {"multi": multi}
 
-        S = self.imgsz
+        out_hw = out_hw or (self.imgsz, self.imgsz)
         if multi == "mosaic":
-            img_f, tgt, labels_o, attrs_o, signals = self._mosaic(img, tgt, labels, attrs, w, sampler)
+            img_f, tgt, labels_o, attrs_o, signals = self._mosaic(img, tgt, labels, attrs, w, sampler, out_hw)
         else:
-            img_f, tgt, info = self._geometry(img, tgt, (S, S), w, is_boxes, zoom_ok=self._zoom_ok(tgt, attrs, is_boxes))
+            img_f, tgt, info = self._geometry(img, tgt, out_hw, w, is_boxes, zoom_ok=self._zoom_ok(tgt, attrs, is_boxes))
             self.last_info.update(info)
             signals = {k: info[k] for k in _SIGNALS}
             if multi == "copy_paste":
@@ -1041,13 +1044,13 @@ class TrainAugment:
         w = s.get("weights")
         return _as_tensor(s["image"]), _as_mask(_as_tensor(s["target"])), s["labels"], s["attrs"], (None if w is None else np.asarray(w, dtype=np.float64))
 
-    def _mosaic(self, img, tgt, labels, attrs, weights, sampler):
+    def _mosaic(self, img, tgt, labels, attrs, weights, sampler, out_hw):
         """2x2 mosaic: the current sample + 3 others, each an independently augmented half-size crop."""
-        S = self.imgsz
-        hs, ws = (S // 2, S - S // 2), (S // 2, S - S // 2)
+        H, W = out_hw
+        hs, ws = (H // 2, H - H // 2), (W // 2, W - W // 2)
         samples = [(img, tgt, labels, attrs, weights)] + [self._raw(sampler) for _ in range(3)]
         order = torch.randperm(4).tolist()
-        canvas = self._mean.expand(3, S, S).clone()
+        canvas = self._mean.expand(3, H, W).clone()
         masks, labs, atts, sigs = [], [], [], []
         for k, cell in enumerate(order):
             ri, ci = divmod(cell, 2)
@@ -1056,7 +1059,7 @@ class TrainAugment:
             out_i, out_m, info = self._geometry(im_k, t_k, (Ho, Wo), w_k, False)
             y_off, x_off = ri * hs[0], ci * ws[0]
             canvas[:, y_off:y_off + Ho, x_off:x_off + Wo] = out_i
-            full = torch.zeros(out_m.shape[0], S, S)
+            full = torch.zeros(out_m.shape[0], H, W)
             full[:, y_off:y_off + Ho, x_off:x_off + Wo] = out_m
             masks.append(full)
             labs.append(l_k)
@@ -1068,7 +1071,7 @@ class TrainAugment:
     def _mixup(self, img_f, tgt, labels, attrs, signals, sampler):
         """Blend with a second augmented sample (lambda ~ Beta(a, a)); the instances of both are kept."""
         im2, t2, l2, a2, w2 = self._raw(sampler)
-        o2, m2, info = self._geometry(im2, t2, (self.imgsz, self.imgsz), w2, False)
+        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False)
         lam = float(torch.distributions.Beta(self.cfg.mixup_alpha, self.cfg.mixup_alpha).sample())
         attrs_o = {k: torch.cat([attrs[k], a2[k]], 0) for k in attrs}
         return lam * img_f + (1.0 - lam) * o2, torch.cat([tgt, m2], 0), torch.cat([labels, l2], 0), attrs_o, _cat_signals([signals, info])
@@ -1077,7 +1080,7 @@ class TrainAugment:
         """Paste up to ``copy_paste_max`` instances (their pixels, feathered) from another sample; they occlude existing masks."""
         c = self.cfg
         im2, t2, l2, a2, w2 = self._raw(sampler)
-        o2, m2, info = self._geometry(im2, t2, (self.imgsz, self.imgsz), w2, False)
+        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False)
         mass = m2.flatten(1).sum(1)
         cand = [i for i in range(m2.shape[0]) if float(mass[i]) >= max(c.min_mask_mass, 1.0)]
         if not cand:

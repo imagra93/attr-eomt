@@ -31,6 +31,15 @@ it did):
   `{iou_aware_cls: false}` for a class target without the mask overlap. They act on what `multiview.trainable` trains,
   and `quality_weight` cannot go to or from 0 (the quality head is the checkpoint's). The run's log now says when the
   `model` section's loss weights differ from the checkpoint's: a post-training does not read them.
+- **Rectangular inputs, as an option** (`train(rect=True)`, default off): each photo in its own shape, `imgsz` along its
+  long side and 9/16, 3/4 or 1 of it along the other, not in a padded square. 30 % fewer patches with 4:3 and 16:9
+  photos, and 30 % less time per training step (L, 644 px, RTX 3090, without `compile`).
+  - A batch takes photos of one shape, the same on every GPU; the few left over at the end of an epoch are padded.
+  - The checkpoint keeps it: its model is validated and predicts so too, and a photo's result does not depend on the
+    photos beside it. A checkpoint trained on squares keeps them: without their padding it loses mAP.
+  - TensorRT: an engine for 4:3, 16:9, 3:4 and square inputs, instead of one (each holds its own weights); a photo of
+    another shape goes in the smallest that holds it.
+  - Instance family, photo by photo, with the built-in augmentation; sets of photos keep square inputs.
 - **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
   each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
   Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.
@@ -64,6 +73,8 @@ it did):
   (Linux). The same numbers in a quarter of the time: 35 -> 8 s for 340,000 detections (boxes and masks) of 27 classes.
 - **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
+- **Fix**: with more than two input sizes (`imgsz_mix`), some of the compiled blocks' graphs went past PyTorch's limit and
+  ran uncompiled, in silence.
 - **Fix**: a `model.mal_gamma` between 0 and 1 gave infinite gradients once "no object" was certain for a query.
 - Where `torch.compile` cannot build, a training says so and goes on without it, instead of stopping at its first step.
 

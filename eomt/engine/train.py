@@ -29,6 +29,7 @@ import inspect
 import math
 import random
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -638,18 +639,20 @@ def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float
 
 
 def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect: bool = False,
-                    sets: SubjectSetConfig | None = None, fixed=None) -> dict:
+                    sets: SubjectSetConfig | None = None, fixed=None, rect: bool = False) -> dict:
     """The validation data of a run: ``photos`` (the val images one by one, COCO mAP) with ``photos_aux`` (a
     deterministic view of them for the matched-query attribute metrics, when there are heads) and, for a multi-view
     post-training (``sets``), ``sets``: fixed sets of the val photos of each subject, unaugmented (``fixed`` file names,
-    else drawn with seed 0). ``aux`` is the ``(specs, id maps)`` the attribute labels are read with."""
+    else drawn with seed 0). ``aux`` is the ``(specs, id maps)`` the attribute labels are read with; ``rect``: the model
+    takes rectangular inputs."""
     parts: dict = {}
     if not (val_images and val_json):
         return parts
     parts["photos"] = CocoValImages(val_images, val_json, imgsz=imgsz)
     if aux[0]:
         parts["photos_aux"] = (CocoDetection if is_detect else CocoInstanceSeg)(
-            val_images, val_json, imgsz=imgsz, transform=build_val_transform(imgsz), shared_aux=aux)
+            val_images, val_json, imgsz=imgsz, transform=build_val_transform(imgsz), shared_aux=aux,
+            **({"rect": True} if rect else {}))
     if sets is not None:
         parts["sets"] = CocoSubjectSets(val_images, val_json, imgsz=imgsz, aug=aug_cfg, seed=0, augment=False,
                                         sets={**dataclasses.asdict(sets), "p_single": 0.0, "p_hard": 0.0, "p_random": 0.0},
@@ -865,6 +868,36 @@ def _save_epoch_set(save_epochs, epochs: int) -> set[int]:
     return out
 
 
+class _RectBatches:
+    """The batches of a dataset of rectangular inputs (``canvas``, each photo's ``(height, width)``), in an order drawn
+    from the seed and :attr:`epoch` alike in every process. ``batch`` photos per process of one shape at each step, the
+    same shape on every GPU. The few left over at the end of an epoch (less than one step per shape) go together, padded
+    (:func:`~eomt.data.collate_train`): as many batches as without the shapes."""
+
+    def __init__(self, canvas, batch: int, *, seed: int, drop_last: bool):
+        self.keys, self.step, self.seed, self.drop_last, self.epoch = \
+            [tuple(c) for c in canvas.tolist()], batch * world_size(), seed, drop_last, 0
+
+    def __len__(self) -> int:
+        return len(self.keys) // self.step if self.drop_last else math.ceil(len(self.keys) / self.step)
+
+    def __iter__(self):
+        rng = random.Random(f"{self.seed}-{self.epoch}")
+        steps, waiting = [], {}
+        for i in rng.sample(range(len(self.keys)), len(self.keys)):
+            same = waiting.setdefault(self.keys[i], [])
+            same.append(i)
+            if len(same) == self.step:
+                steps.append(waiting.pop(self.keys[i]))
+        rest = [i for key in sorted(waiting) for i in waiting[key]]
+        steps += [rest[k:k + self.step] for k in range(0, len(rest), self.step)]
+        steps = steps[:len(self)]  # drop_last: the last, incomplete one
+        rng.shuffle(steps)
+        world = world_size()
+        for step in steps:  # an incomplete one (no drop_last): some photos twice, so that every process has as many
+            yield (step * world)[:math.ceil(len(step) / world) * world][rank()::world]
+
+
 class _SizedBatches:
     """The batches of ``sampler`` with an input size each, for a dataset made of ``n`` items repeated once per size
     (``ConcatDataset`` of :meth:`~eomt.data.CocoInstanceSeg.at_imgsz` views): every index of a batch moves to the view
@@ -884,8 +917,8 @@ class _SizedBatches:
             yield [i + k * self.n for i in idx]
 
 
-def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, family, train_transform, epochs, inference,
-              resume, init_weights, save_epochs):
+def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
+              inference, resume, init_weights, save_epochs):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
     is loaded (:func:`train` and :func:`check_train` alike)."""
     mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
@@ -900,6 +933,9 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, famil
                              f"{PATCH_SIZE}, the shares summing to less than 1 (the rest trains at imgsz)")
         if family == "detect" or train_transform is not None:
             raise ValueError("imgsz_mix: instance family and built-in augmentation only")
+    if rect and (family == "detect" or train_transform is not None or mv is not None):
+        raise ValueError("rect: the instance family photo by photo, with the built-in augmentation, only (the photos of a "
+                         "multi-view set, the detect family and a train_transform of your own take square inputs)")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
@@ -929,7 +965,7 @@ def check_train(**kw) -> dict:
     a = {k: p.default for k, p in params.items() if p.default is not inspect.Parameter.empty} | kw
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
         model=a["model"], optim=a["optim"], aux=a["aux"], val=a["val"], multiview=a["multiview"], aug=a["aug"],
-        imgsz=a["imgsz"], imgsz_mix=a["imgsz_mix"], family=a["family"], train_transform=a["train_transform"],
+        imgsz=a["imgsz"], imgsz_mix=a["imgsz_mix"], rect=a["rect"], family=a["family"], train_transform=a["train_transform"],
         epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
         init_weights=a["init_weights"], save_epochs=a["save_epochs"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
@@ -956,7 +992,7 @@ def check_train(**kw) -> dict:
     # warm start without one given)
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
              None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
-    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"],
+    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"], "rect": a["rect"],
             "epochs": a["epochs"], "save_epochs": sorted(keep_epochs) or None,
             "resume" if a["resume"] else "init_weights": start,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
@@ -974,6 +1010,7 @@ def train(
     family: str = "instance",
     imgsz: int | None = None,
     imgsz_mix: dict[int, float] | None = None,
+    rect: bool | None = None,
     epochs: int = 12,
     batch: int = 4,
     nominal_batch: int = 16,
@@ -1012,6 +1049,10 @@ def train(
     ``imgsz_mix`` trains part of the batches at other input sizes, with the same augmentation settings: ``{966: 0.33}``
     makes a third of them 966 px, the rest ``imgsz`` (for a model also run larger, as ``augment=True`` does). Validation
     and the checkpoints keep ``imgsz``. Instance family, with the built-in augmentation.
+    ``rect`` trains each photo in its own shape, ``imgsz`` along its long side and 9/16, 3/4 or 1 of it along the other
+    (:func:`eomt.preprocess.rect_canvas`), not in a padded square: about 30 % fewer patches for 4:3 and 16:9 photos. The
+    batches take photos of one shape, and the checkpoint keeps it: its model is validated and predicts so too. Default:
+    off; a resume keeps its run's.
 
     ``epochs`` sets the schedule: the LR decay and the masked-attention annealing span it (12 is the official COCO
     instance recipe); ``stop_after_epochs`` ends the run earlier on the same schedule (truncated A/B runs). ``batch`` is
@@ -1045,7 +1086,7 @@ def train(
         return launch(train, gpus, {k: v for k, v in locals().items() if k != "gpus"})
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
         model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, imgsz_mix=imgsz_mix,
-        family=family, train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
+        rect=rect, family=family, train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
         init_weights=init_weights, save_epochs=save_epochs)
     world, main = world_size(), is_main()
     if seed is not None:
@@ -1084,6 +1125,7 @@ def train(
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
     imgsz = int(imgsz or DEFAULT_IMAGE_SIZE)
     is_detect = family == "detect"
+    rect = bool(resume_ckpt.get("rect") if resume_ckpt is not None else rect)
     if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
         run_dir = Path(resume_path).parent.parent  # a resume continues in the run's own folder
     else:
@@ -1151,27 +1193,36 @@ def train(
     else:
         train_ds = (CocoDetection if is_detect else CocoInstanceSeg)(
             train_images, train_json, imgsz=imgsz, transform=train_transform, aug=aug_cfg,
-            attributes=True if attributes is None else attributes, **({"keep_empty": True} if keep_empty else {}))
+            attributes=True if attributes is None else attributes, **({"keep_empty": True} if keep_empty else {}),
+            **({"rect": True} if rect else {}))
         n_neg = sum(1 for i in train_ds.ids if not train_ds.coco.getAnnIds(imgIds=i, iscrowd=False)) if keep_empty else 0
         LOG.info(f"[data] train: {len(train_ds)} images" + (f" (incl. {n_neg} negatives)" if keep_empty else ""))
     nc, names, aux_specs = train_ds.num_classes, train_ds.names, train_ds.aux_specs
     LOG.info(f"[data] {nc} classes" + ("; attribute heads: " + "; ".join(_head_banner(s, names, train_ds) for s in aux_specs)
                                     if aux_specs else ""))
     drop_last = len(train_ds) >= batch * world  # a dataset smaller than one batch trains on a partial one
-    sampler = DistributedSampler(train_ds, shuffle=True, seed=seed or 0, drop_last=drop_last) if world > 1 else None
+    sampler = (DistributedSampler(train_ds, shuffle=True, seed=seed or 0, drop_last=drop_last)
+               if world > 1 and not rect else None)
     # with a seed, the loader draws from its own RNG (the photo order without DDP, the workers' augmentation seeds), not
     # from the global one the model's init has consumed: every architecture sees the same photos and augmentations
     loader_rng = torch.Generator().manual_seed(seed + rank()) if seed is not None else None
-    sized = None
+    sized = rects = None
+    if rect:  # each batch from the photos of one shape
+        rects = _RectBatches(train_ds.canvas, batch, seed=seed or 0, drop_last=drop_last)
+        shapes = Counter(rects.keys)
+        patches = sum(n * h * w for (h, w), n in shapes.items()) / (len(train_ds) * imgsz * imgsz)
+        LOG.info("[data] rectangular inputs: " + ", ".join(f"{w} x {h} px {n / len(train_ds):.0%}" for (h, w), n in
+                                                         shapes.most_common()) + f"; {1 - patches:.0%} fewer patches")
+        loader_kw = {"dataset": train_ds, "batch_sampler": rects}
     if imgsz_mix:  # one view of the data per size, and each batch from one of them
         order = RandomSampler(train_ds, generator=loader_rng) if sampler is None else sampler
-        sized = _SizedBatches(BatchSampler(order, batch, drop_last), len(train_ds),
+        sized = _SizedBatches(rects or BatchSampler(order, batch, drop_last), len(train_ds),
                               [1 - sum(imgsz_mix.values()), *imgsz_mix.values()], seed or 0)
         loader_kw = {"dataset": ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)]),
                      "batch_sampler": sized}
         LOG.info("[data] share of the batches at each size: "
                  + ", ".join(f"{s} px {p:.0%}" for s, p in zip((imgsz, *imgsz_mix), sized.shares)))
-    else:
+    elif not rect:
         loader_kw = {"dataset": train_ds, "batch_size": batch, "shuffle": sampler is None, "sampler": sampler,
                      "drop_last": drop_last}
     train_loader = DataLoader(
@@ -1184,7 +1235,7 @@ def train(
     fixed = CocoSubjectSets.read_sets(mv.val_sets) if mv is not None and mv.val_sets else None
     val_parts = build_val_parts(val_images=val_images, val_json=val_json, imgsz=val_size, aug_cfg=aug_cfg,
                                 aux=(aux_specs, train_ds._attr_id_maps), is_detect=is_detect,
-                                sets=mv.sets if mv is not None else None, fixed=fixed)
+                                sets=mv.sets if mv is not None else None, fixed=fixed, rect=rect)
     if "photos" in val_parts:
         LOG.info(f"[data] val: {len(val_parts['photos'])} images" + (f" at {val_size} px" if val_size != imgsz else ""))
     if "sets" in val_parts:
@@ -1216,7 +1267,7 @@ def train(
 
     # --- the run, as args.yaml and every checkpoint's run_config record it
     run_cfg = {
-        "size": size, "family": family, "imgsz": imgsz, "imgsz_mix": imgsz_mix, "nc": nc,
+        "size": size, "family": family, "imgsz": imgsz, "imgsz_mix": imgsz_mix, "rect": rect, "nc": nc,
         "train_images": train_images, "train_json": train_json, "val_images": val_images, "val_json": val_json,
         "epochs": epochs, "stop_after_epochs": stop_after_epochs, "save_epochs": sorted(keep_epochs) or None,
         "gpus": world, "batch": batch, "accum": accum_steps,
@@ -1251,6 +1302,7 @@ def train(
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
                       fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch).to(dev)
+    net.rect = rect
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
           + (f"; detail branch {net.detail_cfg}" if net.detail_cfg else "")
@@ -1387,7 +1439,7 @@ def train(
     if compile and dev.type == "cuda":  # after the EMA's copy: the averaged model stays plain
         error = _compile_error(dev)
         if error is None:
-            net.compile_blocks(dynamic=False if imgsz_mix else None)
+            net.compile_blocks(dynamic=False if imgsz_mix or rect else None)
             LOG.info("[compile] the repeated blocks go through torch.compile: the first steps of each input shape are "
                      "slower")
         else:
@@ -1438,7 +1490,7 @@ def train(
             num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
             norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=inference, run_config=run_cfg,
-            xview=net.xview_cfg, matcher=net.matcher_cfg, **link,
+            xview=net.xview_cfg, matcher=net.matcher_cfg, rect=net.rect or None, **link,
             **extra,
         ), path)
 
@@ -1468,8 +1520,9 @@ def train(
         step_model.train()
         if sampler is not None:
             sampler.set_epoch(epoch)
-        if sized is not None:
-            sized.epoch = epoch
+        for batches in (rects, sized):
+            if batches is not None:
+                batches.epoch = epoch
         tf = getattr(train_ds, "transform", None)
         if hasattr(tf, "progress"):  # the multi-image augmentations stop at aug.multi_until of the epochs
             tf.progress.fill_(epoch / epochs)

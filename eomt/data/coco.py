@@ -25,11 +25,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F  # noqa: N812
 from PIL import Image
 from torch.utils.data import Dataset
 
 from ..config import AuxHeadSpec
-from ..preprocess import open_image, preprocess_numpy
+from ..preprocess import open_image, preprocess_numpy, rect_canvas
 from .transforms import AugConfig, TrainAugment, build_val_transform
 
 
@@ -536,6 +537,11 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
     ``keep_empty=True`` keeps the images with no annotations as **negatives**: they yield zero targets (``masks``
     ``(0, imgsz, imgsz)``, empty ``class_t`` / attribute tensors), so every query is trained as "no object". The default
     (``False``) drops them, as before.
+
+    ``rect=True`` gives each photo in its own shape, without most of its padding (``(3, h, w)`` and ``(num_inst, h, w)``;
+    :attr:`canvas`, :func:`eomt.preprocess.rect_canvas`), instead of the square: with the built-in augmentation or the
+    validation letterbox (:func:`~eomt.data.transforms.build_val_transform`). :func:`collate_train` pads the photos of a
+    batch to one shape, so a batch should take photos of one.
     """
 
     def __init__(
@@ -552,6 +558,7 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
         keep_empty: bool = False,
         attributes: list[str] | dict | bool = True,
         shared_aux: tuple[list[AuxHeadSpec], dict] | None = None,
+        rect: bool = False,
     ):
         from pycocotools.coco import COCO
 
@@ -585,6 +592,8 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
             for i in self.coco.getImgIds()
             if keep_empty or len(self.coco.getAnnIds(imgIds=i, iscrowd=False)) > 0
         ]
+        #: Each photo's input ``(height, width)`` with ``rect``, else None (the square).
+        self.canvas = self._canvases(imgsz) if rect else None
         self._pack()
         self._init_weights()
         # ``transform`` replaces the built-in pipeline (any ``(image, masks) -> (image, masks)`` callable, e.g. a
@@ -597,6 +606,11 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
     def __len__(self) -> int:
         return len(self.ids)
 
+    def _canvases(self, imgsz: int) -> np.ndarray:
+        """:func:`~eomt.preprocess.rect_canvas` of every photo, ``(photos, 2)`` (the square where its size is unknown)."""
+        shapes = [(i.get("height") or 1, i.get("width") or 1) for i in self.coco.loadImgs(self.ids)]
+        return np.array([rect_canvas(h, w, imgsz) for h, w in shapes], dtype=np.int32).reshape(-1, 2)
+
     def at_imgsz(self, imgsz: int, aug: AugConfig | None = None) -> CocoInstanceSeg:
         """This dataset at another input size: the same images and annotations, sharing the loaded COCO index (a large
         train JSON is not read again), with the same augmentation settings or ``aug`` (the instance weights stay those of
@@ -606,6 +620,7 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
             raise ValueError("at_imgsz needs the built-in augmentation: a custom transform cannot be resized")
         view = copy.copy(self)
         view.imgsz = imgsz
+        view.canvas = self._canvases(imgsz) if self.canvas is not None else None
         view.aug = aug or self.aug
         view.transform = TrainAugment(imgsz, view.aug)
         view.transform.progress = self.transform.progress
@@ -657,6 +672,13 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
         return {"image": image_tv, "target": masks_tv, "labels": class_t, "attrs": attr_t, "weights": self._instance_weights(keys)}
 
     def __getitem__(self, idx: int):
+        out_hw = tuple(self.canvas[idx].tolist()) if self.canvas is not None else None
+        image_t, masks_t, class_t, attr_t = self._augmented(idx, out_hw)
+        if out_hw is not None:  # a letterboxed square (no augmentation) without the rest of its padding
+            image_t, masks_t = image_t[..., :out_hw[0], :out_hw[1]], masks_t[..., :out_hw[0], :out_hw[1]]
+        return image_t, masks_t, class_t, attr_t
+
+    def _augmented(self, idx: int, out_hw: tuple[int, int] | None):
         image_tv, masks_tv, class_t, attr_t, keys = self._load_raw(idx)
 
         if self.keep_empty and class_t.numel() == 0:  # negative: augment once, keep the empty target
@@ -664,7 +686,7 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
                 c = self.transform.cfg
                 multi = c.mosaic_prob > 0 or c.mixup_prob > 0 or c.copy_paste_prob > 0
                 image_t, masks_t, class_t, attr_t = self.transform(
-                    image_tv, masks_tv, class_t, attr_t, sampler=self._sample_other if multi else None
+                    image_tv, masks_tv, class_t, attr_t, sampler=self._sample_other if multi else None, out_hw=out_hw
                 )
                 attr_t = _follow_aug(self.aux_specs, attr_t, self.transform.last_info)  # instances pasted in
                 keep = masks_t.flatten(1).sum(1) >= c.min_mask_mass  # a pasted instance cropped away is no target
@@ -685,7 +707,8 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
             class_o, attr_o = class_t, attr_t
             for _ in range(3):
                 image_t, masks_t, class_o, attr_o = tf(
-                    image_tv, masks_tv, class_t, attr_t, weights=weights, sampler=self._sample_other if multi else None
+                    image_tv, masks_tv, class_t, attr_t, weights=weights, sampler=self._sample_other if multi else None,
+                    out_hw=out_hw,
                 )
                 keep = masks_t.flatten(1).sum(1) >= c.min_mask_mass
                 if keep.any():
@@ -924,12 +947,16 @@ class CocoValImages(_FromRecords, Dataset):
 
 
 def collate_train(batch):
-    """Stack pixel values; keep masks/classes/attrs as per-image lists (variable N).
+    """Stack pixel values; keep masks/classes/attrs as per-image lists (variable N). Photos of several shapes (a dataset
+    with ``rect``) are padded to the largest height and width.
 
     Returns ``(pixel_values, mask_labels, class_labels, aux_labels)`` where
     ``aux_labels`` is ``{attr_name: [per-image LongTensor]}`` (FloatTensor for a regression head; empty dict when the
     dataset has no attributes).
     """
+    h, w = (max(b[0].shape[d] for b in batch) for d in (-2, -1))
+    if any(b[0].shape[-2:] != (h, w) for b in batch):  # with zeros: the normalised mean colour, and no mask
+        batch = [(*(F.pad(x, (0, w - x.shape[-1], 0, h - x.shape[-2])) for x in b[:2]), *b[2:]) for b in batch]
     pixel_values = torch.stack([b[0] for b in batch])
     mask_labels = [b[1] for b in batch]
     class_labels = [b[2] for b in batch]

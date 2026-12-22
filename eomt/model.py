@@ -116,16 +116,24 @@ class Embeddings(nn.Module):
         embeddings = self.patch_embeddings(pixel_values.to(dtype=target_dtype))
         cls_tokens = self.cls_token.expand(batch_size, -1, -1)
         register_tokens = self.register_tokens.expand(batch_size, -1, -1)
-        # Native size -> use the stored table directly (identical numerics); otherwise
-        # bicubically interpolate the trained grid onto the actual input grid.
         grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
-        if grid == self.base_grid:
-            pos = self.position_embeddings(self.position_ids)
-        else:
-            pos = _interp_pos_grid(self.position_embeddings.weight, self.base_grid, grid)[None]
-        embeddings = embeddings + pos
+        embeddings = embeddings + self.positions(grid)
         embeddings = torch.cat([cls_tokens, register_tokens, embeddings], dim=1)
         return self.dropout(embeddings)
+
+    def positions(self, grid: tuple[int, int]) -> torch.Tensor:
+        """The patches' position embeddings ``(1, patches, hidden)`` for an input of ``grid`` (rows, columns): the
+        trained table, bicubically interpolated to the grid's longer side when that is another, and its top left part
+        when the input is not square: a photo without the padding of its letterbox (:func:`eomt.preprocess.rect_canvas`),
+        whose patches stay where they are in the square."""
+        side = max(grid)
+        if (side, side) == self.base_grid:
+            pos = self.position_embeddings(self.position_ids)
+        else:
+            pos = _interp_pos_grid(self.position_embeddings.weight, self.base_grid, (side, side))[None]
+        if grid != (side, side):
+            pos = pos.unflatten(1, (side, side))[:, :grid[0], :grid[1]].flatten(1, 2)
+        return pos
 
 
 class Attention(nn.Module):
@@ -1212,6 +1220,9 @@ class EoMTModel(nn.Module):
         self.patch_size = patch_size
         self.names = names
         self.family = family
+        #: Trained on rectangular inputs, each photo without most of its letterbox's padding (``train(rect=True)``):
+        #: predicted and evaluated so too (:func:`eomt.preprocess.rect_inputs`). Kept in the checkpoint.
+        self.rect = False
         # Pixel normalization (ImageNet), persisted in the checkpoint so eval/predict reproduce preprocessing.
         self.pixel_mean: tuple[float, float, float] = tuple(float(x) for x in IMAGENET_MEAN)
         self.pixel_std: tuple[float, float, float] = tuple(float(x) for x in IMAGENET_STD)
@@ -1285,6 +1296,13 @@ class EoMTModel(nn.Module):
         if not e.recompute_masks:  # the recomputation could pick another compiled graph than the forward: an error
             names += ["upscale_block", "mask_head", "box_head"]  # the masks' or, in the detect family, the boxes'
         parts += [m for m in (getattr(e, name, None) for name in names) if m is not None]
+        if dynamic is False:  # a ViT block has up to 3 graphs per shape (without queries, with them, masked or not) and
+            # its code is every block's: past PyTorch's limit (8 per function) the rest would run uncompiled, in silence
+            config = torch._dynamo.config
+            for name in ("recompile_limit", "cache_size_limit"):  # its name, and the one before torch 2.6
+                if hasattr(config, name):
+                    setattr(config, name, max(getattr(config, name), 64))
+                    break
         for m in parts:
             m.compile(dynamic=dynamic)
 

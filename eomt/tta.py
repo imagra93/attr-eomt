@@ -46,7 +46,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 
 from .postprocess import _masks_to_original, aux_result, aux_value_result, boxes_from_masks, is_iou_aware, query_scores
-from .preprocess import preprocess_numpy, preprocess_torch
+from .preprocess import preprocess_numpy, preprocess_torch, rect_inputs
 
 _AUGMENT_KEYS = {"flip", "scales"}
 _TILES_KEYS = {"size", "overlap", "full"}
@@ -341,16 +341,17 @@ def predict_views(
         for start in range(0, len(idx), cfg.batch):
             chunk = idx[start : start + cfg.batch]
             pre = [view_input(views[i], size) for i in chunk]
-            x = torch.stack([torch.as_tensor(chw) for chw, _ in pre]).to(dev)
-            ctx = torch.autocast(dev.type, dtype=amp_dtype) if amp_dtype is not None else contextlib.nullcontext()
-            with ctx:
-                out = model(x)
-            for b, (i, (_, meta)) in enumerate(zip(chunk, pre)):
-                inst = _view_instances(out, b, views[i], meta, view_cells[i], conf_thres, max_det, mask_thresh, embed,
-                                       flip_perms, score, aware)
-                if inst is not None:
-                    inst["view"] = i
-                    found.append(inst)
+            stacked = torch.stack([torch.as_tensor(chw) for chw, _ in pre]).to(dev)
+            for part, x, metas in rect_inputs(stacked, [meta for _, meta in pre], model):
+                ctx = torch.autocast(dev.type, dtype=amp_dtype) if amp_dtype is not None else contextlib.nullcontext()
+                with ctx:
+                    out = model(x)
+                for b, (i, meta) in enumerate(zip((chunk[k] for k in part), metas)):
+                    inst = _view_instances(out, b, views[i], meta, view_cells[i], conf_thres, max_det, mask_thresh,
+                                           embed, flip_perms, score, aware)
+                    if inst is not None:
+                        inst["view"] = i
+                        found.append(inst)
 
     if not found:
         specs = getattr(model, "aux_specs", [])
