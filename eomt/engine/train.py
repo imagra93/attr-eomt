@@ -116,7 +116,9 @@ class ModelConfig:
     upsampling steps. A warm start takes ``patch_size`` and ``num_upscale_blocks`` from here when set; it keeps its checkpoint's
     detail branch when the checkpoint has one, else adds the one set here (``0`` = none). What fits loads; the rest
     starts fresh: a new upscale step, the branch at zero output. Checkpoints from before the branch load without it.
-    The loss weights are those of the reference recipe; ``iou_aware_cls`` trains a matched query's class probability
+    The loss weights are those of the reference recipe. ``class_weight`` counts in the matching and in the class loss,
+    ``class_scale`` in the class loss alone: it is an average over all the queries, so with few instances per photo it
+    counts little against the mask losses. ``iou_aware_cls`` trains a matched query's class probability
     towards ``(1 + mask IoU) / 2`` so the score ranks masks by quality, and ``quality_weight > 0`` adds a head that
     predicts each mask's IoU (Mask Scoring R-CNN). ``mal_gamma`` > 0 (with ``iou_aware_cls``) makes the class loss
     DEIM's MAL on the softmax: target ``IoU ** mal_gamma`` for a matched query, and the "no object" term of an unmatched
@@ -136,6 +138,7 @@ class ModelConfig:
     num_upscale_blocks: int | None = None
     no_object_weight: float = 0.1
     class_weight: float = 2.0
+    class_scale: float = 1.0
     mask_weight: float = 5.0
     dice_weight: float = 5.0
     iou_aware_cls: bool = True
@@ -157,6 +160,8 @@ class ModelConfig:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
         if self.patch_size is not None and self.patch_size < 1:
             raise ValueError(f"model.patch_size={self.patch_size}: input pixels, 1 or more")
+        if not self.class_scale > 0:
+            raise ValueError(f"model.class_scale={self.class_scale}: more than 0 (1: the class loss as it is)")
         if not 0 <= self.near_points <= 1:
             raise ValueError(f"model.near_points={self.near_points}: a share of the points, 0 to 1")
         if self.denoising_queries < 0:
@@ -173,7 +178,7 @@ class ModelConfig:
                 "deform": bool(self.detail_deform)}
 
     def loss_weights(self, family: str) -> dict:
-        keys = ("no_object_weight", "class_weight") + (
+        keys = ("no_object_weight", "class_weight", "class_scale") + (
             ("l1_weight", "giou_weight") if family == "detect"
             else ("mask_weight", "dice_weight", "iou_aware_cls", "quality_weight", "mal_gamma", "near_points"))
         return normalize_loss_weights({k: getattr(self, k) for k in keys}, family=family)

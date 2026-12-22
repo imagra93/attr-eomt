@@ -65,6 +65,11 @@ it did):
 - **Instances too small to learn from left out, as an option** (`aug.ignore_px`, default 0: off): an instance that comes
   out of a crop smaller than this (the side of a square of its area, in input pixels) is neither an instance nor
   background there; the samples that show it larger still teach it (SNIP). Instance family, photo by photo.
+- **A heavier class loss, as an option** (`model.class_scale`, default 1): the class loss times that, with the matching as
+  it is (`class_weight` counts in both). That loss is an average over all the queries, the mask losses one over the
+  instances, so with few instances per photo it counts little: 8 % of the gradient with 1.5 per photo, 20 % with 12.
+  With 4, on photos of 1-2 instances (L, one epoch of fine-tuning, one seed), the F1 of what each photo has goes from
+  66.5 to 67.1 %, and that of what each subject has, over all its photos, from 62.0 to 63.3 %.
 - **More of the mask loss for small objects, as an option** (`model.near_points`, default 0: off): that share of the
   12,544 points of the mask BCE is drawn around each object (its box at twice its size) instead of over the whole
   photo, where a 16 px object gets about a dozen. The same cost.

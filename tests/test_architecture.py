@@ -658,6 +658,35 @@ def test_the_points_of_the_mask_loss_around_each_object():
     assert on["loss_mask"] > 5 * off["loss_mask"] > 0 and torch.equal(on["loss_dice"], off["loss_dice"])
 
 
+@pytest.mark.parametrize("family", ["instance", "detect"])
+def test_class_scale_weighs_the_class_loss_and_not_the_matching(family):
+    """``class_scale``: the class loss of every prediction times that, with the same matching (``class_weight`` counts in
+    it too)."""
+    x = torch.randn(1, 3, IMGSZ, IMGSZ)
+    classes = [torch.tensor([0, 1])]
+    if family == "detect":
+        target = {"box_labels": [torch.tensor([[0.3, 0.3, 0.2, 0.2], [0.7, 0.6, 0.3, 0.1]])]}
+    else:
+        masks = torch.zeros(2, IMGSZ, IMGSZ)
+        masks[0, 10:40, 10:40] = masks[1, 60:90, 20:100] = 1
+        target = {"mask_labels": [masks]}
+
+    def run(scale):
+        torch.manual_seed(0)
+        m = build_model("s", nc=NC, imgsz=IMGSZ, family=family, loss_weights={"class_scale": scale}).train()
+        parts, get_loss = [], m.eomt.get_loss
+        m.eomt.get_loss = lambda d: (parts.append({k: v.detach() for k, v in d.items()}), get_loss(d))[1]
+        torch.manual_seed(1)  # the same points of the mask loss
+        return m(x, class_labels=classes, **target), parts
+
+    (one, parts), (four, scaled) = run(1.0), run(4.0)
+    assert len(parts) == len(scaled) > 1
+    for a, b in zip(parts, scaled):
+        assert set(a) == set(b) and all(torch.allclose(b[k], a[k] * (4 if "cross_entropy" in k else 1)) for k in a)
+    assert four["loss"] > one["loss"]
+    assert all(torch.equal(i, j) for p, q in zip(one["indices"], four["indices"]) for i, j in zip(p, q))
+
+
 # ------------------------------------------------------------------------------------------- denoising queries
 
 

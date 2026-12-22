@@ -231,6 +231,10 @@ HIDDEN_TO_SIZE = {cfg.hidden_size: code for code, cfg in EOMT_CONFIGS.items()}
 DEFAULT_LOSS_WEIGHTS: dict = {
     "no_object_weight": 0.1,
     "class_weight": 2.0,
+    # The class loss times this, with the matching as it is (class_weight counts in both). That loss is an average over
+    # all the queries, the mask losses one over the instances: with 1.5 instances per photo it counts against them a
+    # fifth of what it does with 10.
+    "class_scale": 1.0,
     "mask_weight": 5.0,
     "dice_weight": 5.0,
     # Class target of a matched query = (1 + mask IoU) / 2 instead of 1 (scores rank masks by quality).
@@ -249,11 +253,12 @@ DEFAULT_LOSS_WEIGHTS: dict = {
 }
 
 #: Detection (box-head) criterion weights. The shared ``no_object_weight`` /
-#: ``class_weight`` keep the same meaning as for masks; the mask/dice terms are
+#: ``class_weight`` / ``class_scale`` keep the same meaning as for masks; the mask/dice terms are
 #: replaced by DETR's box ``l1_weight`` and ``giou_weight`` (see :mod:`eomt.box_loss`).
 DETECT_LOSS_WEIGHTS: dict = {
     "no_object_weight": 0.1,
     "class_weight": 2.0,
+    "class_scale": 1.0,
     "l1_weight": 5.0,
     "giou_weight": 2.0,
 }

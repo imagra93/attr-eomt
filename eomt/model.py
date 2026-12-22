@@ -886,12 +886,13 @@ class EoMTEncoder(nn.Module):
         self.class_predictor = nn.Linear(config.hidden_size, config.num_labels + 1)
         self.grid_size = (config.image_size // config.patch_size, config.image_size // config.patch_size)
 
+        class_loss_weight = config.class_weight * float(getattr(config, "class_scale", 1.0))  # the matcher's: class_weight
         if family == "detect":
             # Box head only; no mask head / upscale block. ``l1_weight``/``giou_weight`` are stashed on the config by
             # ``EoMTModel`` (EomtConfig has no box-weight fields).
             self.box_head = BoxHead(config)
             self.weight_dict = {
-                "loss_cross_entropy": config.class_weight,
+                "loss_cross_entropy": class_loss_weight,
                 "loss_bbox": float(getattr(config, "l1_weight", 5.0)),
                 "loss_giou": float(getattr(config, "giou_weight", 2.0)),
             }
@@ -900,7 +901,7 @@ class EoMTEncoder(nn.Module):
             self.upscale_block = ScaleBlock(config)
             self.mask_head = MaskHead(config)
             self.weight_dict = {
-                "loss_cross_entropy": config.class_weight,
+                "loss_cross_entropy": class_loss_weight,
                 "loss_mask": config.mask_weight,
                 "loss_dice": config.dice_weight,
             }
@@ -1438,6 +1439,7 @@ class EoMTModel(nn.Module):
             **cfg_weights,
         )
         # Settings EomtConfig has no field for, stashed on it for the encoder (which only receives the config).
+        config.class_scale = float(self.loss_weights["class_scale"])
         if family == "detect":
             config.l1_weight = float(self.loss_weights["l1_weight"])
             config.giou_weight = float(self.loss_weights["giou_weight"])
