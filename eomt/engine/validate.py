@@ -18,6 +18,9 @@ import contextlib
 import copy
 import io
 import math
+import multiprocessing
+import os
+import sys
 import warnings
 
 import numpy as np
@@ -253,20 +256,62 @@ def _count_attrs(res, rles, val_ds, img_id, specs, iou_gate, hits, tot, reg) -> 
                 tot[s.name] += 1
 
 
-def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool) -> dict:
+#: Detections from which :func:`_cocoeval` shares its categories over processes (below, starting them costs more).
+_PARALLEL_FROM = 20_000
+
+
+def _coco_curves(coco_gt, results: list[dict], img_ids, iou_type: str, cat_ids: list | None = None):
+    """The evaluated ``COCOeval`` of ``results`` (all of its categories, or ``cat_ids``), not summarized."""
     from pycocotools.cocoeval import COCOeval
+
+    ev = COCOeval(coco_gt, coco_gt.loadRes(results), iouType=iou_type)
+    ev.params.imgIds = img_ids
+    if cat_ids is not None:
+        ev.params.catIds = cat_ids
+    ev.evaluate()
+    ev.accumulate()
+    return ev
+
+
+#: What the processes of a shared evaluation inherit when they are forked (nothing is pickled to them).
+_shared_eval: tuple = ()
+
+
+def _category_curves(cat_id):
+    """One category's precision and recall arrays, in a process of :func:`_cocoeval`."""
+    coco_gt, by_category, img_ids, iou_type = _shared_eval
+    results = by_category.get(cat_id) or next(iter(by_category.values()))[:1]  # none of it: loadRes wants one, of any
+    with contextlib.redirect_stdout(io.StringIO()):
+        ev = _coco_curves(coco_gt, results, img_ids, iou_type, [cat_id])
+    return ev.eval["precision"], ev.eval["recall"]
+
+
+def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool) -> dict:
+    """pycocotools' COCO metrics of ``results``. A category is evaluated on its own, so with many detections the
+    categories are shared over the CPU's cores (forked processes, where the platform has them): the same numbers."""
+    global _shared_eval
 
     if not results:
         return {f"{iou_type}/{k}": 0.0 for k in _SEGM_KEYS}
 
-    buf = io.StringIO()
-    ctx = contextlib.nullcontext() if verbose else contextlib.redirect_stdout(buf)
-    with ctx:
-        coco_dt = coco_gt.loadRes(results)
-        ev = COCOeval(coco_gt, coco_dt, iouType=iou_type)
-        ev.params.imgIds = img_ids
-        ev.evaluate()
-        ev.accumulate()
+    with contextlib.nullcontext() if verbose else contextlib.redirect_stdout(io.StringIO()):
+        cats = sorted(coco_gt.getCatIds())
+        workers = min(16, os.cpu_count() or 1, len(cats))
+        if len(results) < _PARALLEL_FROM or workers < 2 or not sys.platform.startswith("linux"):
+            ev = _coco_curves(coco_gt, results, img_ids, iou_type)
+        else:
+            by_category: dict[int, list] = {}
+            for r in results:
+                by_category.setdefault(r["category_id"], []).append(r)
+            _shared_eval = (coco_gt, by_category, img_ids, iou_type)
+            try:
+                with multiprocessing.get_context("fork").Pool(workers, init_worker) as pool:
+                    parts = pool.map(_category_curves, cats, chunksize=1)
+            finally:
+                _shared_eval = ()
+            ev = _coco_curves(coco_gt, results[:1], img_ids[:1], iou_type)  # the whole evaluation's frame, filled in
+            ev.eval.update(precision=np.concatenate([p for p, _ in parts], axis=2),
+                           recall=np.concatenate([r for _, r in parts], axis=1))
         ev.summarize()
     return {f"{iou_type}/{k}": float(v) if v >= 0 else float("nan") for k, v in zip(_SEGM_KEYS, ev.stats)}  # -1: no GT
 

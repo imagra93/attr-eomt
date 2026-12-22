@@ -60,6 +60,8 @@ it did):
   workers' collections leave the inherited objects alone (`eomt.data.init_worker`, for a data loader of your own too):
   8 MB each. A spawned worker (macOS, Windows, Python 3.14) gets the dataset without its index (`dataset.coco` is
   `None` there).
+- **COCO evaluation on every core**: with 20,000 detections or more, the categories are shared over up to 16 processes
+  (Linux). The same numbers in a quarter of the time: 35 -> 8 s for 340,000 detections (boxes and masks) of 27 classes.
 - **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
 - **Fix**: a `model.mal_gamma` between 0 and 1 gave infinite gradients once "no object" was certain for a query.
