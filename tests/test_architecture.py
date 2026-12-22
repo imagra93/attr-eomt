@@ -551,6 +551,11 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
     assert out["optim"]["lr0"] == 5e-5 and out["val"]["interval"] == 2 and out["init_weights"] is None
     assert out["imgsz"] == 644  # resolved as train() would: the default size
     assert not (tmp_path / "runs").exists()                                  # nothing written
+    # the `model` section, as train() takes it (the start first, or as `model` when it is a size or a checkpoint)
+    assert check_train(path, "s", model={"class_weight": 3.0})["model"]["class_weight"] == 3.0
+    assert check_train(path)["size"] == "l"
+    with pytest.raises(ValueError, match="unknown keys"):
+        check_train(path, "s", model={"class_wait": 3.0})
     with pytest.raises(ValueError, match="unknown keys"):
         check_train(_run_yaml(tmp_path / "a", optim={"lr00": 1}), model="s")
     with pytest.raises(ValueError, match="cannot set"):

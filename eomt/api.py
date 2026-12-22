@@ -136,20 +136,23 @@ def _train_kwargs(data: str | Path, kw: dict, *, ckpt: str | None, resume: bool,
             "val_json": cfg["val_json"], "size": size, "device": device, **hp}
 
 
-def check_train(data: str | Path = "coco", *, model: str | Path = "l", resume: bool = False, **kw) -> dict:
-    """Check a training run as ``EoMT(model).train(data, resume=resume, **kw)`` would start it, without training,
+def check_train(data: str | Path = "coco", start: str | Path = "l", *, resume: bool = False, **kw) -> dict:
+    """Check a training run as ``EoMT(start).train(data, resume=resume, **kw)`` would start it, without training,
     without a GPU and without loading the model: the run config (its sections, their keys and values), the keywords,
     and the files the run reads (the data, the checkpoint it starts from, the fixed validation sets). Nothing is
     downloaded. Raises on the first problem, else returns the run's settings
-    (:func:`eomt.engine.train.check_train`)."""
+    (:func:`eomt.engine.train.check_train`). ``model="s"`` (a size or a checkpoint) says the start too; ``model`` as a
+    mapping is the settings section of that name, as in ``train``."""
     from .engine.train import check_train as _check
 
-    ckpt = str(model) if isinstance(model, (str, Path)) and _looks_like_checkpoint(model) else None
-    if ckpt is None and str(model) not in SIZES:
-        raise ValueError(f"{model!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
+    if isinstance(kw.get("model"), (str, Path)):
+        start = kw.pop("model")
+    ckpt = str(start) if _looks_like_checkpoint(start) else None
+    if ckpt is None and str(start) not in SIZES:
+        raise ValueError(f"{start!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
     if resume and ckpt is None:
-        raise ValueError("resume=True continues the run of a checkpoint: check_train(data, model='<run>/weights/last.pt')")
-    kwargs = _train_kwargs(data, kw, ckpt=ckpt, resume=resume, size="l" if ckpt else str(model), device="cpu",
+        raise ValueError("resume=True continues the run of a checkpoint: check_train(data, '<run>/weights/last.pt')")
+    kwargs = _train_kwargs(data, kw, ckpt=ckpt, resume=resume, size="l" if ckpt else str(start), device="cpu",
                            pretrained=True, autodownload=False)
     kwargs.pop("device")
     if ckpt is not None:

@@ -87,6 +87,8 @@ it did):
   photo's annotations with `targets="masks"` or `"boxes"`).
 - **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
+- **Fix**: `check_train` and `scripts/train.py --check` take the settings of the `model` section (`--set model.…`), as the
+  training does. The start (a size or a checkpoint) is `check_train`'s second argument, and `model="s"` still says it.
 - **Fix**: with more than two input sizes (`imgsz_mix`), some of the compiled blocks' graphs went past PyTorch's limit and
   ran uncompiled, in silence.
 - **Fix**: a `model.mal_gamma` between 0 and 1 gave infinite gradients once "no object" was certain for a query.

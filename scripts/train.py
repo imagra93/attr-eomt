@@ -77,8 +77,7 @@ def main(argv: list[str] | None = None) -> None:
                                  "name": args.name}.items() if v is not None})
     if args.check:
         try:
-            settings = check_train(args.data, model=args.weights or args.resume or args.size, resume=bool(args.resume),
-                                   **kw)
+            settings = check_train(args.data, args.weights or args.resume or args.size, resume=bool(args.resume), **kw)
         except Exception as e:  # noqa: BLE001  (any problem of the run: say it, exit 1)
             raise SystemExit(f"[check] {args.data}: {type(e).__name__}: {e}") from None
         print(yaml.safe_dump(settings, sort_keys=False), end="")
