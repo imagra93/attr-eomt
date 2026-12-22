@@ -247,6 +247,7 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     * the masked-attention probability buffer (``eomt.attn_mask_probs``) is dropped: checkpoints are saved mask-free;
     * the auxiliary box head is dropped with a warning (it only added boxes to the outputs);
     * link records of older versions (``reid_thres``, ``link_embed``, ``link_f1``) are dropped;
+    * a set matcher from before its relative positions (3.2.0) is one without them;
     * multi-view post-trainings before 3.1 (cross-view sublayers with a null token, an embedding matching head) and
       int8-compressed and pixel-detail checkpoints are refused.
     """
@@ -277,6 +278,8 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
         ck["loss_weights"] = {"iou_aware_cls": False, "quality_weight": 0.0, **(ck.get("loss_weights") or {})}
     if ck["task"] != "detect" and isinstance(ck.get("loss_weights"), dict):
         ck["loss_weights"].setdefault("mal_gamma", 0.0)  # the MAL class loss is an option added after 3.2.0: off before
+    if ck.get("matcher"):  # so are the set matcher's relative positions: it links as it was trained
+        ck["matcher"] = {"rel_pos": False, **ck["matcher"]}
     state.pop("eomt.attn_mask_probs", None)
     if ck.get("xview") and any(k.startswith("eomt.xview.") and k.endswith(".null_logit") for k in state) or \
             ck.get("match_dim") or any(k.startswith(("match_head.", "match_skip.")) for k in state):

@@ -1281,9 +1281,10 @@ class EoMTModel(nn.Module):
         compiles each input shape apart (for several input sizes: the pyramid's graph for any size does not compile)."""
         e = self.eomt
         parts = [*e.layers, *(getattr(e, "cross_blocks", None) or [])]
+        names = ["fpn", "detail_branch"]
         if not e.recompute_masks:  # the recomputation could pick another compiled graph than the forward: an error
-            parts += [e.upscale_block, e.mask_head]
-        parts += [m for m in (getattr(e, "fpn", None), getattr(e, "detail_branch", None)) if m is not None]
+            names += ["upscale_block", "mask_head", "box_head"]  # the masks' or, in the detect family, the boxes'
+        parts += [m for m in (getattr(e, name, None) for name in names) if m is not None]
         for m in parts:
             m.compile(dynamic=dynamic)
 

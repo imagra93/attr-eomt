@@ -837,6 +837,16 @@ def _inference_numerics():
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def _compile_error(dev: torch.device) -> str | None:
+    """Why ``torch.compile`` cannot build on this machine (a Python it does not support, no Triton, no folder for its
+    cache...), found on a function of one line; ``None`` when it can."""
+    try:
+        torch.compile(lambda x: x * 2 + 1)(torch.ones(8, device=dev))
+    except Exception as e:  # noqa: BLE001 - whatever it is, the training can go on without the compilation
+        return f"{type(e).__name__}: {(str(e).splitlines() or [''])[0][:200]}"
+    return None
+
+
 def _save_epoch_set(save_epochs, epochs: int) -> set[int]:
     """``train(save_epochs=...)`` as the epochs (numbered from 0) whose weights are kept: ``k`` -> every ``k``-th."""
     if save_epochs is None:
@@ -1375,8 +1385,13 @@ def train(
         LOG.info(f"[resume] restored EMA ({ema_model.updates} updates)")
     net.eomt.recompute_masks = bool(recompute_masks)
     if compile and dev.type == "cuda":  # after the EMA's copy: the averaged model stays plain
-        net.compile_blocks(dynamic=False if imgsz_mix else None)
-        LOG.info("[compile] the repeated blocks go through torch.compile: the first steps of each input shape are slower")
+        error = _compile_error(dev)
+        if error is None:
+            net.compile_blocks(dynamic=False if imgsz_mix else None)
+            LOG.info("[compile] the repeated blocks go through torch.compile: the first steps of each input shape are "
+                     "slower")
+        else:
+            LOG.info(f"[compile] torch.compile does not work here ({error}): training without it, slower")
 
     if len(train_loader) == 0:
         raise ValueError(f"the train data gives no batch: {len(train_ds)} items for batch {batch} x {world} process(es)")

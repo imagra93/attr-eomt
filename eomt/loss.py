@@ -300,7 +300,8 @@ class EoMTLoss(nn.Module):
         if negatives is not None:
             kept = torch.where(unmatched, weight * negatives.to(weight), weight)
         if self.mal_gamma > 0:  # the negatives weighted by their objectness, with its gradient (DEIM detaches it)
-            objectness = (1 - log_p[..., -1].exp()).clamp(min=0) ** self.mal_gamma
+            # not down to 0, where p("no object") rounds to 1: the slope of a power under 1 is infinite there
+            objectness = (1 - log_p[..., -1].exp()).clamp(min=1e-6) ** self.mal_gamma
             kept = torch.where(unmatched, kept * objectness, kept)
         loss = -(target * log_p).sum(-1)
         return {"loss_cross_entropy": (kept * loss).sum() / weight.sum()}

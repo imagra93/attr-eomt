@@ -60,6 +60,10 @@ it did):
   workers' collections leave the inherited objects alone (`eomt.data.init_worker`, for a data loader of your own too):
   8 MB each. A spawned worker (macOS, Windows, Python 3.14) gets the dataset without its index (`dataset.coco` is
   `None` there).
+- **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
+- **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
+- **Fix**: a `model.mal_gamma` between 0 and 1 gave infinite gradients once "no object" was certain for a query.
+- Where `torch.compile` cannot build, a training says so and goes on without it, instead of stopping at its first step.
 
 - **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %
   for S; 8 % for L with 50 instances per photo), 6 % in a multi-view post-training, and slightly less memory. Inference is
