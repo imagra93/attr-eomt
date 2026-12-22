@@ -372,6 +372,7 @@ def _category_curves(cat_id):
     """One category's precision and recall arrays, in a process of :func:`_cocoeval`."""
     coco_gt, by_category, img_ids, iou_type = _shared_eval
     results = by_category.get(cat_id) or next(iter(by_category.values()))[:1]  # none of it: loadRes wants one, of any
+    results = [dict(r) for r in results]  # loadRes writes into them, and a process may meet that one again
     with contextlib.redirect_stdout(io.StringIO()):
         ev = _coco_curves(coco_gt, results, img_ids, iou_type, [cat_id])
     return ev.eval["precision"], ev.eval["recall"]
