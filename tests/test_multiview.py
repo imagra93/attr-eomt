@@ -380,11 +380,11 @@ def _init_checkpoint(tmp_path, img_dir, jf, **meta):
     return start, init
 
 
-def _post_train(tmp_path, img_dir, jf, init, name, inference=None, **multiview):
+def _post_train(tmp_path, img_dir, jf, init, name, inference=None, imgsz=112, **multiview):
     from eomt.engine.train import train
 
     return train(train_images=str(img_dir), train_json=str(jf), val_images=str(img_dir), val_json=str(jf), size="s",
-                 imgsz=112, epochs=1, batch=2, nominal_batch=2, workers=0, device="cpu", amp=False, seed=0,
+                 imgsz=imgsz, epochs=1, batch=2, nominal_batch=2, workers=0, device="cpu", amp=False, seed=0,
                  project=str(tmp_path / "runs"), name=name, init_weights=str(init), optim={"ema": False}, inference=inference,
                  multiview={"sets": {"max_views": 3, "sizes": {2: 1.0, 3: 1.0}}, **multiview})
 
@@ -513,10 +513,11 @@ def test_post_training_with_loss_weights_of_its_own(tmp_path):
         _post_train(tmp_path, img_dir, jf, init, "noq", xview=False, loss_weights={"quality_weight": 0.0})
 
 
-def test_matching_without_cross_view(tmp_path):
+def test_matching_without_cross_view(tmp_path, capsys):
     img_dir, jf = _subject_coco(tmp_path)
     _, init = _init_checkpoint(tmp_path, img_dir, jf)
-    res = _post_train(tmp_path, img_dir, jf, init, "m", xview=False)
+    res = _post_train(tmp_path, img_dir, jf, init, "m", imgsz=224, xview=False)
+    assert "imgsz=224 is not read: a post-training keeps its checkpoint's, 112" in capsys.readouterr().out
     post = load_model(res["best"], device="cpu")
     assert post.eomt.xview is None and post.matcher is not None and res["best_key"] == "sets/match/f1"
     with pytest.raises(ValueError, match="nothing to train"):

@@ -1152,10 +1152,13 @@ def train(
     if src is not None:
         # a warm start trains at the imgsz given (its position embeddings resized); a resume or a multi-view
         # post-training, and a warm start without one, at its checkpoint's
-        size, family = src["size"], src["task"]
+        size, family, given = src["size"], src["task"], imgsz
         imgsz = int(src["imgsz"]) if resume or multiview is not None or not imgsz else int(imgsz)
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
+        if main and given and int(given) != imgsz:
+            LOG.info(f"[{'resume' if resume else 'multiview'}] imgsz={given} is not read: "
+                     f"{'a resume' if resume else 'a post-training'} keeps its checkpoint's, {imgsz}")
     imgsz = int(imgsz or DEFAULT_IMAGE_SIZE)
     patch_size = int((src or {}).get("patch_size") or PATCH_SIZE)
     if not resume and multiview is None and mcfg.patch_size:  # a new model, or a warm start with another

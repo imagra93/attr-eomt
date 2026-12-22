@@ -30,7 +30,7 @@ it did):
   checkpoint's, as before): the keys given replace the checkpoint's in a new post-training, e.g.
   `{iou_aware_cls: false}` for a class target without the mask overlap. They act on what `multiview.trainable` trains,
   and `quality_weight` cannot go to or from 0 (the quality head is the checkpoint's). The run's log now says when the
-  `model` section's loss weights differ from the checkpoint's: a post-training does not read them.
+  `model` section's loss weights, or `imgsz`, differ from the checkpoint's: a post-training does not read them.
 - **Rectangular inputs for new models** (`train(rect=...)`; `rect=False`: the squares of before): each photo in its own
   shape, `imgsz` along its long side and 9/16, 3/4 or 1 of it along the other, not in a padded square. 30 % fewer patches
   with 4:3 and 16:9 photos, 30 % less time per training step (L, 644 px, RTX 3090, without `compile`) and the same mAP or
