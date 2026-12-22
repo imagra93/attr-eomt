@@ -163,12 +163,18 @@ class Attention(nn.Module):
         bias = torch.cat([proj.bias for proj in projections])
         return F.linear(hidden_states, weight, bias).chunk(3, dim=-1)
 
+    def _attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None = None):
+        """The op HF's sdpa path runs. Dropout only in training."""
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scale,
+                                              dropout_p=self.dropout if self.training else 0.0)
+
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
                 query_span: tuple[int, int] | None = None, unseen: int = 0):
-        """With ``query_span`` ``(nq, start)``, also returns where the first ``nq`` tokens (the queries) look: their
-        attention over the tokens from ``start`` on (the patches), softmax per head then averaged ``(B, nq, P)``. The
-        first ``unseen`` tokens attend to the others and none attends to them (:class:`DenoisingQueries`): the others'
-        output, and ``attention_mask``, are as if they were not there."""
+        """``attention_mask`` (True: may attend) has the rows of the first tokens (the queries); the others attend to
+        every token. With ``query_span`` ``(nq, start)``, also returns where the first ``nq`` tokens (the queries) look:
+        their attention over the tokens from ``start`` on (the patches), softmax per head then averaged ``(B, nq, P)``.
+        The first ``unseen`` tokens attend to the others and none attends to them (:class:`DenoisingQueries`): the
+        others' output, and ``attention_mask``, are as if they were not there."""
         b, n, _ = hidden_states.shape
         shape = (b, n, self.num_heads, self.head_dim)
         q, k, v = (x.view(shape).transpose(1, 2) for x in self.qkv(hidden_states))
@@ -178,21 +184,16 @@ class Attention(nn.Module):
             with torch.no_grad():
                 scores = torch.matmul(q[:, :, :nq], k[:, :, start:].transpose(-1, -2)).float() * self.scale
                 looks = scores.softmax(-1).mean(1)
+        parts = []
         if unseen:
-            first = q[:, :, :unseen]
-            q, k, v = q[:, :, unseen:], k[:, :, unseen:], v[:, :, unseen:]
-            first = F.scaled_dot_product_attention(first, k, v, scale=self.scale)
-        # Same op HF's sdpa path runs: an additive float mask (or None) is added to
-        # the scaled QK^T scores. dropout only in training.
-        attn = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=attention_mask,
-            scale=self.scale,
-            is_causal=False,
-            dropout_p=self.dropout if self.training else 0.0,
-        )
-        if unseen:
-            attn = torch.cat((first, attn), dim=2)
+            first, q, k, v = q[:, :, :unseen], q[:, :, unseen:], k[:, :, unseen:], v[:, :, unseen:]
+            parts.append(self._attend(first, k, v))
+        if attention_mask is not None:  # the masked rows apart: a mask takes the slower kernel, with every row in it
+            rows = attention_mask.shape[-2]
+            parts.append(self._attend(q[:, :, :rows], k, v, attention_mask))
+            q = q[:, :, rows:]
+        parts.append(self._attend(q, k, v))
+        attn = torch.cat(parts, dim=2) if len(parts) > 1 else parts[0]
         attn = attn.transpose(1, 2).reshape(b, n, self.embed_dim)
         if query_span is not None:
             return self.out_proj(attn), looks
@@ -984,26 +985,26 @@ class EoMTEncoder(nn.Module):
         self.mask_probs = probs
 
     def _build_attention_mask(self, hidden_states, masks_queries_logits, prob, grid_size=None):
-        """Masked attention as a boolean ``[B, 1, N, N]`` mask (True = may attend), broadcast over heads.
+        """Masked attention as the queries' rows of a boolean mask, ``[B, 1, Q, N]`` (True = may attend), over all heads.
 
-        Each query may attend to the patches its current mask prediction touches; every other token pair is
-        unrestricted. A patch is touched when any of its mask-logit cells is positive (max-pool). The reference
-        EoMT downsamples bilinearly, which reads only the centre of each patch and drops most masks smaller than a
-        patch, and leaves a query whose mask touches no patch unable to see any: the queries of small objects were
-        blind through most of the masked phase. Here such a query attends to every patch instead, as in Mask2Former.
+        Each query may attend to the patches its current mask prediction touches and to every other token; the other
+        tokens (without rows: :class:`Attention`) attend to everything. A patch is touched when any of its mask-logit
+        cells is positive (max-pool). The reference EoMT downsamples bilinearly, which reads only the centre of each
+        patch and drops most masks smaller than a patch, and leaves a query whose mask touches no patch unable to see
+        any: the queries of small objects were blind through most of the masked phase. Here such a query attends to
+        every patch instead, as in Mask2Former.
         With probability ``1 - prob`` a query is unmasked (full attention), which is how the masking is annealed away.
         """
         grid_size = grid_size or self.grid_size
         num_query_tokens = self.config.num_queries
         encoder_start_tokens = num_query_tokens + self.embeddings.num_prefix_tokens
-        b, n = hidden_states.shape[:2]
+        b = hidden_states.shape[0]
         allowed = F.adaptive_max_pool2d(masks_queries_logits, grid_size).flatten(2) > 0  # [B, Q, patches]
         allowed |= ~allowed.any(-1, keepdim=True)
         if prob < 1:
             allowed |= torch.rand(b, num_query_tokens, 1, device=hidden_states.device) > prob
-        attention_mask = torch.ones(b, n, n, device=hidden_states.device, dtype=torch.bool)
-        attention_mask[:, :num_query_tokens, encoder_start_tokens:] = allowed
-        return attention_mask[:, None]
+        others = torch.ones(b, num_query_tokens, encoder_start_tokens, device=hidden_states.device, dtype=torch.bool)
+        return torch.cat([others, allowed], dim=-1)[:, None]
 
     def forward(
         self,

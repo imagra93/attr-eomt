@@ -47,11 +47,11 @@ def test_compact_attention_mask_semantics():
     logits = torch.full((2, nq, 20, 20), -1.0)
     logits[:, 3, :10] = 1.0  # query 3 predicts the top half of the image
     mask = enc._build_attention_mask(hidden, logits, 1.0, grid_size=(10, 10))
-    assert mask.shape == (2, 1, n, n) and mask.dtype == torch.bool  # broadcast over heads, no dense fp32 bias
+    assert mask.shape == (2, 1, nq, n) and mask.dtype == torch.bool  # the queries' rows, broadcast over heads
     q3 = mask[0, 0, 3, start:].view(10, 10)
     assert q3[:5].all() and not q3[5:].any()        # may only attend to the patches inside its predicted mask
     assert mask[0, 0, 0, start:].all()              # an empty prediction attends to every patch (Mask2Former), not none
-    assert mask[:, 0, nq:, :].all() and mask[:, 0, :nq, :start].all()  # everything else is unrestricted
+    assert mask[:, 0, :, :start].all()              # the other tokens are unrestricted
     # probability 0 unmasks every query
     assert enc._build_attention_mask(hidden, logits, 0.0, grid_size=(10, 10)).all()
 

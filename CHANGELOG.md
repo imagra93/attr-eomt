@@ -122,6 +122,7 @@ it did):
 - **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %
   for S; 8 % for L with 50 instances per photo), 6 % in a multi-view post-training, and slightly less memory. Inference is
   unchanged. A checkpoint gives the same metrics with this version and the previous one, and the same TensorRT engines:
+  - While attention is masked, only the queries' rows go through the masked kernel: 2 % per step on L (RTX 3090).
   - The GT masks are prepared once per step for every supervised prediction (`eomt.loss.MaskTargets`), and all their
     Hungarian assignments are solved with one wait for the GPU (`match_predictions`), not one per prediction.
   - The matcher's BCE cost takes one matrix product instead of two; in training, the attention's three projections are
