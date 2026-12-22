@@ -15,7 +15,8 @@ Pipeline order (per training sample)::
     blur, JPEG                         (source resolution: they emulate the camera, then get resized with the photo;
                                         a blur that no JPEG follows is applied after an LSJ shrink, as the same blur
                                         of the shrunk photo: sigma x the scale, at a fraction of the cost)
-    scale jitter (LSJ)                 (antialiased image; masks AREA-averaged -> soft, mass preserving)
+    scale jitter (LSJ)                 (antialiased image; masks AREA-averaged -> soft, mass preserving; an enlargement
+                                        is not made: the crop below samples the photo's own pixels at that scale)
     choose crop window                 (random, or instance-aware)
     rotate / shear / perspective + crop  (ONE bilinear resampling of image and soft masks / box corners)
     [mosaic | mixup | copy-paste]      (optional, instance family only)
@@ -36,7 +37,7 @@ import io
 import math
 from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import numpy as np
 import torch
@@ -370,6 +371,13 @@ def _mass(masks: torch.Tensor) -> torch.Tensor:
     return masks.flatten(1).sum(1)
 
 
+def _pixels(masks: torch.Tensor) -> torch.Tensor:
+    """The pixels of each mask of ``(N, H, W)``: a uint8 mask's nonzero ones (the datasets decode masks to 0 / 1), a
+    soft one's above half."""
+    on = masks if masks.dtype == torch.uint8 else masks > 0.5
+    return torch.tensor([np.count_nonzero(m) for m in on.numpy()], dtype=torch.float32)
+
+
 def _as_mask(t: torch.Tensor) -> torch.Tensor:
     """Instance masks as uint8 (kept at one byte a pixel until they are resized) or float32 (soft masks)."""
     if t.dtype == torch.bool:
@@ -439,6 +447,55 @@ def _cat_signals(parts: list[Mapping[str, torch.Tensor]]) -> dict[str, torch.Ten
 
 def _translate(tx: float, ty: float) -> np.ndarray:
     return np.array([[1, 0, tx], [0, 1, ty], [0, 0, 1]], dtype=np.float64)
+
+
+def _map_pixels(h: np.ndarray, cols: range, rows: range) -> tuple[np.ndarray, np.ndarray]:
+    """Where the homography ``h`` takes the centres of the pixels ``rows`` x ``cols``: their x and y, ``(rows, cols)``
+    each. Elementwise on purpose: a matrix product this large wakes every thread of numpy's BLAS in each data worker,
+    which then spin and take the CPU from the other workers."""
+    x = np.arange(cols.start, cols.stop, dtype=np.float64) + 0.5
+    y = np.arange(rows.start, rows.stop, dtype=np.float64)[:, None] + 0.5
+    u, v = h[0, 0] * x + (h[0, 1] * y + h[0, 2]), h[1, 0] * x + (h[1, 1] * y + h[1, 2])
+    if h[2, 0] == 0.0 and h[2, 1] == 0.0:  # no perspective
+        return u / h[2, 2], v / h[2, 2]
+    w = h[2, 0] * x + (h[2, 1] * y + h[2, 2])
+    return u / w, v / w
+
+
+def _warp_masks(masks: torch.Tensor, grid: torch.Tensor, fwd: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(N, H, W)`` masks sampled (bilinear, 0 outside) at the ``grid_sample`` grid ``(Ho, Wo, 2)``, and the share of
+    each one's mass whose pixel centres ``fwd`` (mask px -> output px, the grid's inverse) takes inside the output:
+    exact, so an instance the window does not cut keeps exactly 1 (the resampled mass is off by a few per cent). Each
+    mask is sampled only where its own box lands: a photo's instances cover a small part of it."""
+    n, (Ho, Wo) = masks.shape[0], grid.shape[:2]
+    out, share = torch.zeros(n, Ho, Wo), torch.zeros(n)
+    for k in range(n):
+        box = _nonzero_box(masks[k])
+        if box is None:
+            continue
+        r0, r1, c0, c1 = box
+        # a bilinear sample reads the pixels up to 1 px away: the box grown by one, where it lands, and a pixel more
+        corners = np.array([[c0 - 1, r0 - 1], [c1 + 1, r0 - 1], [c1 + 1, r1 + 1], [c0 - 1, r1 + 1]], dtype=np.float64)
+        w = corners @ fwd[2, :2] + fwd[2, 2]
+        if (w <= 1e-6).any():  # beyond the horizon of a strong perspective: the corners bound nothing
+            x0, y0, x1, y1 = 0, 0, Wo, Ho
+        else:
+            quad = _apply_h(fwd, corners)
+            (x0, y0), (x1, y1) = np.floor(quad.min(0)).astype(int) - 1, np.ceil(quad.max(0)).astype(int) + 1
+            x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, Wo), min(y1, Ho)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        m = masks[k].to(torch.float32)
+        out[k, y0:y1, x0:x1] = F.grid_sample(m[None, None], grid[None, y0:y1, x0:x1], mode="bilinear",
+                                             padding_mode="zeros", align_corners=False)[0, 0].clamp_(0.0, 1.0)
+        px, py = _map_pixels(fwd, range(c0, c1), range(r0, r1))
+        inside = (px >= 0) & (px < Wo) & (py >= 0) & (py < Ho)
+        if inside.all():
+            share[k] = 1.0
+        elif inside.any():
+            part = m[r0:r1, c0:c1]
+            share[k] = _fraction((part * torch.from_numpy(inside)).sum(), part.sum())
+    return out, share
 
 
 def _origin_axis(lo: int, hi: int, length: int, out: int) -> int:
@@ -641,9 +698,7 @@ class TrainAugment:
                 img_f, tgt, labels_o, attrs_o, signals = self._mixup(img_f, tgt, labels, attrs, signals, sampler)
         self.last_info.update(signals)
 
-        occupied = None
-        if c.erasing_prob > 0 and c.erasing_avoid_instances:
-            occupied = self._occupied(tgt, is_boxes, img_f.shape[-2:])
+        occupied = partial(self._occupied, tgt, is_boxes, img_f.shape[-2:]) if c.erasing_avoid_instances else None
         img_out = self._finalize(img_f, occupied)
         if not full:
             return img_out, tgt
@@ -751,12 +806,7 @@ class TrainAugment:
         if c.zoom_small_px > 0:  # small instances only: area at the whole-image view under zoom_small_px^2
             H, W = tgt.shape[-2:]
             fit = min(self.imgsz / H, self.imgsz / W)
-            thr = 127 if tgt.dtype == torch.uint8 else 0.5
-            area = (tgt[:, ::4, ::4] > thr).flatten(1).sum(1).float() * 16.0  # every 4th pixel: x16 the area
-            missed = area == 0  # thinner than the rows / columns read (a 1-3 px line between them): every pixel then
-            if bool(missed.any()):
-                area[missed] = (tgt[missed] > thr).flatten(1).sum(1).float()
-            area = area * fit * fit
+            area = _pixels(tgt) * fit * fit
             ok = ok & (area > 0) & (area < c.zoom_small_px ** 2)
         return ok if bool(ok.any()) else None
 
@@ -800,18 +850,27 @@ class TrainAugment:
         Hs, Ws = max(1, round(H * r)), max(1, round(W * r))  # as inference letterboxes (int() gave 643 for 644)
         if blur and Hs * Ws >= H * W:  # no shrink: the source is the smaller image, blurred as ever
             img, blur = _blur_u8(img, _gauss_taps(blur)), 0.0
-        if (Hs, Ws) != (H, W):
+        # an enlargement (a close-up) resizes nothing: the crop samples the photo's own pixels, in the window only
+        # ("nearest" masks keep their resize)
+        enlarged = not is_boxes and Hs * Ws > H * W and c.mask_resize == "area"
+        if (Hs, Ws) != (H, W) and not enlarged:
             img = TF.resize(img, [Hs, Ws], antialias=True)
         if blur * r >= _MIN_BLUR_PX:  # a shrink: the source's blur of `blur` px as it is in the shrunk photo
             img = _blur_u8(img, _resized_blur_taps(blur * r))
-        tgt = self._resize_target(tgt, is_boxes, (H, W), (Hs, Ws), mask_flips)
+        if enlarged:
+            tgt = tgt.flip(mask_flips) if mask_flips else tgt
+        else:
+            tgt = self._resize_target(tgt, is_boxes, (H, W), (Hs, Ws), mask_flips)
 
         # window origin
         mode = "random"
         if focus is not None:
-            ext = self._extents(tgt, is_boxes, focus)
+            ext = seen = self._extents(tgt, is_boxes, focus)
             if ext is None:
                 ext = (Ws // 2, Hs // 2, Ws // 2 + 1, Hs // 2 + 1)
+            elif enlarged:  # from the photo's pixels to the resized frame
+                fx, fy = Ws / W, Hs / H
+                ext = seen = (math.floor(ext[0] * fx), math.floor(ext[1] * fy), math.ceil(ext[2] * fx), math.ceil(ext[3] * fy))
             x0 = _origin_axis(ext[0], ext[2], Ws, Wo)
             y0 = _origin_axis(ext[1], ext[3], Hs, Ho)
             mode = "zoom" if zoom else "focus"
@@ -833,7 +892,7 @@ class TrainAugment:
             cand = self._sample_warp((Ho, Wo), (x0 + Wo / 2.0, y0 + Ho / 2.0))
             if cand is None:
                 break
-            if focus is None or self._focus_visible(cand, tgt, is_boxes, focus, (Ho, Wo)):
+            if focus is None or self._focus_visible(cand, seen, (Ho, Wo)):
                 fwd = cand
                 break
         out_img, out_tgt, visible = self._crop(img, tgt, is_boxes, (Hs, Ws), (Ho, Wo), (y0, x0), fwd)
@@ -866,7 +925,7 @@ class TrainAugment:
         if tgt.shape[0] == 0:
             return torch.zeros(H, W, dtype=torch.bool)
         if not is_boxes:
-            return (tgt > 0.05).any(0)
+            return tgt.amax(0) > 0.05
         occ = torch.zeros(H, W, dtype=torch.bool)
         for x0, y0, x1, y1 in tgt.tolist():
             occ[max(int(y0), 0):max(int(math.ceil(y1)), 0), max(int(x0), 0):max(int(math.ceil(x1)), 0)] = True
@@ -894,8 +953,10 @@ class TrainAugment:
             m = _homography(start, end) @ m
         return m
 
-    def _focus_visible(self, fwd, tgt, is_boxes, focus, out_hw) -> bool:
-        ext = self._extents(tgt, is_boxes, focus)
+    @staticmethod
+    def _focus_visible(fwd, ext, out_hw) -> bool:
+        """Does the focus instance (its extents ``ext`` in the resized frame; None: it vanished) stay inside the window
+        after the warp ``fwd``?"""
         if ext is None:
             return True
         Ho, Wo = out_hw
@@ -905,14 +966,17 @@ class TrainAugment:
         return bool((pts[:, 0] >= 0).all() and (pts[:, 1] >= 0).all() and (pts[:, 0] <= Wo).all() and (pts[:, 1] <= Ho).all())
 
     def _crop(self, img, tgt, is_boxes, hw, out_hw, origin, fwd):
-        """Crop (and warp) image + target to ``out_hw``. Returns float image in [0, 1], the target and the fraction of
-        each instance still in view (mask mass, or box area)."""
+        """Crop (and warp) image + target to ``out_hw``. ``hw`` is the resized frame ``origin`` and ``fwd`` are in; the
+        image and the masks may still be the photo's own size (an enlargement), and are then sampled once, straight
+        into the window. Returns float image in [0, 1], the target and the fraction of each instance still in view
+        (mask mass, or box area)."""
         Hs, Ws = hw
         Ho, Wo = out_hw
         y0, x0 = origin
+        H, W = img.shape[-2:]
         mean = self._mean
         imgf = img.to(torch.float32) / 255.0
-        if fwd is None:  # pure crop / pad: exact, no resampling
+        if fwd is None and (H, W) == (Hs, Ws):  # pure crop / pad: exact, no resampling
             out = mean.expand(3, Ho, Wo).clone()
             ya, xa = max(y0, 0), max(x0, 0)
             yb, xb = min(y0 + Ho, Hs), min(x0 + Wo, Ws)
@@ -929,14 +993,11 @@ class TrainAugment:
                 m[:, ya - y0:yb - y0, xa - x0:xb - x0] = tgt[:, ya:yb, xa:xb]
             return out, m, _fraction(_mass(m), _mass(tgt))
 
-        inv = np.linalg.inv(fwd)
-        jj, ii = np.meshgrid(np.arange(Wo, dtype=np.float64) + 0.5, np.arange(Ho, dtype=np.float64) + 0.5)
-        pts = np.stack([jj.ravel(), ii.ravel(), np.ones(jj.size)], 0)
-        src = inv @ pts
-        gx = (2.0 * (src[0] / src[2]) / Ws - 1.0).reshape(Ho, Wo)
-        gy = (2.0 * (src[1] / src[2]) / Hs - 1.0).reshape(Ho, Wo)
-        grid = torch.from_numpy(np.stack([gx, gy], -1)).to(torch.float32)[None]
-        out = F.grid_sample((imgf - mean)[None], grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0] + mean
+        frame_fwd = fwd if fwd is not None else _translate(-x0, -y0)  # resized frame -> output px
+        px_fwd = frame_fwd @ np.diag([Ws / W, Hs / H, 1.0])  # image px -> output px
+        gx, gy = _map_pixels(np.linalg.inv(px_fwd), range(Wo), range(Ho))
+        grid = torch.from_numpy(np.stack([2.0 * gx / W - 1.0, 2.0 * gy / H - 1.0], -1)).to(torch.float32)
+        out = F.grid_sample((imgf - mean)[None], grid[None], mode="bilinear", padding_mode="zeros", align_corners=False)[0] + mean
         out = out.clamp_(0.0, 1.0)
         if is_boxes:
             corners = np.stack(
@@ -945,27 +1006,19 @@ class TrainAugment:
             res = np.zeros((len(corners), 4), dtype=np.float32)
             whole = np.zeros((len(corners), 4), dtype=np.float32)
             for k, quad in enumerate(corners):
-                q = _apply_h(fwd, quad)
+                q = _apply_h(frame_fwd, quad)
                 res[k] = _clipped_aabb(q, Wo, Ho)
                 whole[k] = (*q.min(0), *q.max(0))
             res = torch.from_numpy(res)
             # ponytail: area ratio of the axis-aligned boxes; exact for a crop, approximate under rotation / shear.
             return out, res, _fraction(_box_area(res), _box_area(torch.from_numpy(whole)))
-        if tgt.shape[0] == 0:
-            return out, torch.zeros(0, Ho, Wo), torch.zeros(0)
-        m = F.grid_sample(tgt[None], grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0].clamp_(0.0, 1.0)
-        # the share of each instance's source mass whose pixel centre the warp lands inside the output window: exact, so
-        # an instance the window does not cut keeps exactly 1 (the resampled mass is off by a few per cent)
-        ys, xs = torch.nonzero(tgt.amax(0) > 0, as_tuple=True)
-        p = _apply_h(fwd, np.stack([xs.numpy() + 0.5, ys.numpy() + 0.5], 1).astype(np.float64))
-        inside = torch.zeros(Hs, Ws, dtype=tgt.dtype)
-        inside[ys, xs] = torch.from_numpy((p[:, 0] >= 0) & (p[:, 0] < Wo) & (p[:, 1] >= 0) & (p[:, 1] < Ho)).to(tgt.dtype)
-        return out, m, _fraction(_mass(tgt * inside), _mass(tgt))
+        return (out, *_warp_masks(tgt, grid, px_fwd))
 
     # ------------------------------------------------------------------------------------------------ image-only finish
 
-    def _finalize(self, img: torch.Tensor, occupied: torch.Tensor | None) -> torch.Tensor:
-        """Colour / sensor ops on the float crop, then ImageNet normalisation."""
+    def _finalize(self, img: torch.Tensor, occupied: Callable[[], torch.Tensor] | None) -> torch.Tensor:
+        """Colour / sensor ops on the float crop, then ImageNet normalisation. ``occupied()``: where the instances are,
+        which the erasing leaves alone (made only when it fires)."""
         c = self.cfg
         if self._cj is not None and _coin(c.color_jitter_prob):
             img = self._cj(img).clamp_(0.0, 1.0)
@@ -978,7 +1031,7 @@ class TrainAugment:
         if _coin(c.glare_prob):
             img = _glare(img, c.glare_strength)
         if _coin(c.erasing_prob):
-            img = _erase(img, occupied, c.erasing_scale)
+            img = _erase(img, occupied() if occupied is not None else None, c.erasing_scale)
         return (img - self._mean) / self._std
 
     # ------------------------------------------------------------------------------------------------ multi-image ops

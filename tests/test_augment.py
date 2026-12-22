@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F  # noqa: N812
 import yaml
 from PIL import Image
 from torchvision import tv_tensors
@@ -279,6 +281,50 @@ def test_uint8_masks_are_resized_bit_for_bit_as_float_masks(mode, tmp_path):
             outs.append(tf(tv_tensors.Image(img), tv_tensors.Mask(m)))
         for out in outs[1:]:
             assert torch.equal(out[0], outs[0][0]) and torch.equal(out[1], outs[0][1]), seed
+
+
+def test_an_enlargement_samples_the_photo_as_resizing_then_cropping_would():
+    """A close-up reads the photo's own pixels in the window only; the whole photo is not resized first. Same result."""
+    g = torch.Generator().manual_seed(0)
+    img = torch.randint(0, 256, (3, 90, 120), dtype=torch.uint8, generator=g)
+    masks = torch.zeros(3, 90, 120, dtype=torch.uint8)
+    masks[0, 10:60, 20:90], masks[1, 70:72, 5:110], masks[2, 40:44, 60:64] = 1, 1, 1
+    for seed in range(8):
+        torch.manual_seed(seed)
+        tf = TrainAugment(96, _cfg(min_scale=2.0, max_scale=4.0))  # r = 96 / 120 x U(2, 4): always larger
+        out, m = tf(tv_tensors.Image(img), tv_tensors.Mask(masks))
+        (y0, x0), r = tf.last_info["origin"], tf.last_info["eff_scale"]
+        size = (round(90 * r), round(120 * r))
+        want_m = F.interpolate(masks[None].float(), size=size, mode="bilinear", align_corners=False)[0]
+        want_i = F.interpolate(img[None].float() / 255, size=size, mode="bilinear", align_corners=False)[0]
+        want_i = (want_i - torch.tensor(_MEAN).view(3, 1, 1)) / torch.tensor(_STD).view(3, 1, 1)
+        # (a window over the photo's border differs in the outer half pixel of the photo: it fades to the padding there)
+        assert y0 >= 0 and x0 >= 0
+        ya, xa, yb, xb = max(y0, 3), max(x0, 3), min(y0 + 96, size[0] - 3), min(x0 + 96, size[1] - 3)
+        inner = (slice(None), slice(ya - y0, yb - y0), slice(xa - x0, xb - x0))
+        assert torch.allclose(m[inner], want_m[:, ya:yb, xa:xb], atol=1e-3), seed
+        assert torch.allclose(out[inner], want_i[:, ya:yb, xa:xb], atol=1e-2), seed
+
+
+def test_masks_warped_in_their_own_boxes_are_those_of_the_whole_grid():
+    from eomt.data.transforms import _apply_h, _homography, _map_pixels, _warp_masks
+
+    masks = torch.zeros(4, 60, 80, dtype=torch.uint8)
+    masks[0, 5:30, 10:50], masks[1, 58:60, 78:80], masks[2, 0:60, 33:34] = 1, 1, 1  # masks[3]: empty
+    rng = np.random.default_rng(0)
+    corners = np.array([[0, 0], [80, 0], [80, 60], [0, 60]], dtype=np.float64)
+    ys, xs = np.mgrid[0:60, 0:80] + 0.5
+    for k in range(20):
+        fwd = _homography(corners, corners * 0.9 + rng.uniform(-25, 25, (4, 2)))  # from mild to strong perspective
+        gx, gy = _map_pixels(np.linalg.inv(fwd), range(70), range(50))
+        grid = torch.from_numpy(np.stack([2 * gx / 80 - 1, 2 * gy / 60 - 1], -1)).float()
+        out, share = _warp_masks(masks, grid, fwd)
+        full = F.grid_sample(masks[None].float(), grid[None], padding_mode="zeros", align_corners=False)[0].clamp(0, 1)
+        assert torch.equal(out, full), k
+        p = _apply_h(fwd, np.stack([xs.ravel(), ys.ravel()], 1))
+        inside = torch.from_numpy((p[:, 0] >= 0) & (p[:, 0] < 70) & (p[:, 1] >= 0) & (p[:, 1] < 50)).view(60, 80)
+        want = [float((m * inside).sum() / m.sum()) if m.any() else 0.0 for m in masks.float()]
+        assert np.allclose(share.numpy(), want, atol=1e-6), k
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -586,6 +632,40 @@ def test_explicit_keywords_beat_the_aug_mapping_in_the_dataset(tmp_path):
     img_dir, jf = _mini_coco(tmp_path)
     ds = CocoInstanceSeg(img_dir, jf, imgsz=112, flip_prob=0.0, aug={"flip_prob": 1.0, "min_scale": 0.7})
     assert ds.aug.flip_prob == 0.0 and ds.aug.min_scale == 0.7
+
+
+def test_close_ups_of_small_instances_happen_in_the_dataset(tmp_path):
+    """``zoom_small_px`` on the masks the dataset itself decodes: the close-up fires, and on the small instance."""
+    img_dir, jf = _mini_coco(tmp_path)  # per photo an instance of 38 px (the root of its area) at 96 px and one of 16
+    off = CocoInstanceSeg(img_dir, jf, 96, aug=_cfg(zoom_prob=1.0, zoom_scale=(2.0, 3.0), zoom_small_px=2.0))
+    on = CocoInstanceSeg(img_dir, jf, 96, aug=_cfg(zoom_prob=1.0, zoom_scale=(2.0, 3.0), zoom_small_px=32.0))
+    for i in range(len(on)):
+        off[i], on[i]
+        assert off.transform.last_info["mode"] == "random"  # nothing under 2 px in it
+        assert (on.transform.last_info["mode"], on.transform.last_info["focus"]) == ("zoom", 1)
+
+
+class _Threads(torch.utils.data.Dataset):
+    """The threads of the process that made each item of ``ds``."""
+
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        self.ds[i]
+        return len(os.listdir("/proc/self/task"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="counts threads in /proc")
+def test_a_data_worker_wakes_no_blas_threads(tmp_path):
+    """numpy's BLAS splits a large product over every CPU, in every worker, and its threads keep spinning after it."""
+    img_dir, jf = _mini_coco(tmp_path)
+    ds = CocoInstanceSeg(img_dir, jf, 644, aug={"rotate_prob": 1.0, "perspective_prob": 1.0})
+    loader = torch.utils.data.DataLoader(_Threads(ds), batch_size=1, num_workers=1, multiprocessing_context="fork")
+    assert max(int(n) for n in loader) <= 4  # the worker's own, its queue's
 
 
 def test_custom_transform_is_still_honoured(tmp_path):

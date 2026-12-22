@@ -216,24 +216,27 @@ def test_the_branch_is_on_by_default_where_it_fits_and_a_warm_start_keeps_a_chec
 # ----------------------------------------------------------------------------------------- close-ups of small ones
 
 
-def test_close_ups_focus_on_small_instances_only():
+@pytest.mark.parametrize("on", [1, 255])  # 1: what the datasets decode their masks to
+def test_close_ups_focus_on_small_instances_only(on):
     big = torch.zeros(1, 400, 400, dtype=torch.uint8)
-    big[0, 50:350, 50:350] = 255
+    big[0, 50:350, 50:350] = on
     small = torch.zeros(1, 400, 400, dtype=torch.uint8)
-    small[0, 200:210, 200:240] = 255  # 10 x 40 px of a 400 px photo: ~4 x 16 px at 160
+    small[0, 200:210, 200:240] = on  # 10 x 40 px of a 400 px photo: ~4 x 16 px at 160
     aug = TrainAugment(160, AugConfig(zoom_prob=1.0, zoom_scale=(3.0, 3.0), zoom_small_px=32.0))
     assert aug._zoom_ok(big, None, False) is None  # only a large instance: no close-up
     ok = aug._zoom_ok(torch.cat([big, small]), None, False)
     assert ok.tolist() == [False, True]
+    assert aug._zoom_ok(torch.cat([big, small]).float() / on, None, False).tolist() == [False, True]  # soft masks
     with pytest.raises(ValueError, match="zoom_small_px"):
         AugConfig(zoom_small_px=-1.0)
 
 
-def test_a_thin_instance_is_small_wherever_it_lies():
+@pytest.mark.parametrize("on", [1, 255])
+def test_a_thin_instance_is_small_wherever_it_lies(on):
     aug = TrainAugment(160, AugConfig(zoom_prob=1.0, zoom_scale=(3.0, 3.0), zoom_small_px=32.0))
-    for offset in range(4):  # a 1 px line, on the pixels the area's sample reads or between them
+    for offset in range(4):  # a 1 px line at any column
         thin = torch.zeros(1, 400, 400, dtype=torch.uint8)
-        thin[0, 50:350, 100 + offset] = 255
+        thin[0, 50:350, 100 + offset] = on
         assert aug._zoom_ok(thin, None, False).tolist() == [True]
 
 

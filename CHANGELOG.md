@@ -44,6 +44,16 @@ it did):
   and the detections are ranked by, also across the views of `augment` / `tiles`; saved in the checkpoint with the
   other inference settings. A training run validates, and trains and calibrates its links, with `quality`.
 - **Fix**: the attribute gate's class check (`aux.class_gate`) reads the most likely real class, not "no object".
+- **Fix**: close-ups of small instances (`aug.zoom_small_px`) never happened. The instances' size was measured on masks
+  taken as 0 / 255, and the datasets decode them to 0 / 1: every instance measured 0 px, so none was small. A run of
+  3.2.0 with it trained without close-ups.
+- **Data workers take a fraction of the CPU, for the same samples** (rotated and sheared ones bit for bit too):
+  - The warp of a crop was a matrix product large enough to wake every thread of numpy's BLAS in every worker, and
+    those keep spinning: 5 times the CPU time of the sample itself, taken from the other workers. A worker runs on its
+    own thread now.
+  - Each mask is warped only where it lands, and an enlargement (a close-up) samples the photo's own pixels in the
+    window, once: it no longer enlarges the whole photo and every mask first. 257 -> 78 ms per close-up, 106 -> 83 ms
+    for any other sample (644 px, 14 instances per photo, one core of an i9-14900KF).
 
 - **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %
   for S; 8 % for L with 50 instances per photo), 6 % in a multi-view post-training, and slightly less memory. Inference is
