@@ -90,6 +90,11 @@ it did):
   and the detections are ranked by, also across the views of `augment` / `tiles`; saved in the checkpoint with the
   other inference settings. A multi-view post-training trains and calibrates its links on the detections they keep; the
   mAP of a training run is that of `quality`.
+- **The average of several checkpoints' weights** (`scripts/average.py OUT WEIGHTS:SHARE ...`,
+  `eomt.average_checkpoints`): of a fine-tuned model and the one it started from (WiSE-FT), or of several trainings from
+  one start (a model soup), at the cost of one model. A multi-view post-training averages with its start too: it keeps
+  its cross-view attention and its set matcher, and `--calibrate` finds the threshold of its links again. The checkpoint
+  records whose average it is.
 - **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and `metrics.csv`;
   instance family): the different labels of a photo's instances (the class and every categorical attribute) found
   whatever their masks, at the `presence` threshold of the best F1 (`photo/conf`). It is what an application that lists

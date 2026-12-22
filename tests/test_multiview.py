@@ -450,6 +450,26 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
     assert linked["num_images"] == 5 and linked["config"]["sim_thres"] == pytest.approx(link_defaults(post)[0])
 
 
+def test_a_post_training_averaged_with_its_start_keeps_its_modules_and_gets_a_threshold_of_its_own(tmp_path, capsys):
+    from scripts.average import main as average
+
+    img_dir, jf = _subject_coco(tmp_path, n_s2=5)
+    start, init = _init_checkpoint(tmp_path, img_dir, jf, names=["blob", "line"])
+    res = _post_train(tmp_path, img_dir, jf, init, "xv", trainable="query_blocks")
+    out = tmp_path / "mixed.pt"
+    average([str(out), f"{init}:0.5", f"{res['final']}:0.5", "--calibrate", "--device", "cpu", "--workers", "0"])
+    post, mixed = load_model(res["final"], device="cpu"), load_model(out, device="cpu")
+    a, b = start.state_dict(), post.state_dict()
+    for name, v in mixed.state_dict().items():
+        assert torch.allclose(v, (a[name] + b[name]) / 2 if name in a else b[name], atol=1e-5), name
+    assert any(name not in a for name in b) and any(not torch.equal(a[name], b[name]) for name in a)
+    said = dict(line.split(": ") for line in capsys.readouterr().out.splitlines() if line.startswith("sets/"))
+    thres = float(said["sets/match/thres"])                         # what the average's own validation gives
+    assert mixed.match_thres == (pytest.approx(thres, abs=1e-4) if math.isfinite(thres) else post.match_thres)
+    with pytest.raises(SystemExit, match="no multi-view post-training"):
+        average([str(out), str(init), str(init), "--calibrate"])
+
+
 def test_post_training_with_lora_and_attention_supervision(tmp_path):
     img_dir, jf = _subject_coco(tmp_path, n_s2=5)
     start, init = _init_checkpoint(tmp_path, img_dir, jf)

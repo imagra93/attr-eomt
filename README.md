@@ -375,6 +375,15 @@ in its own, and reads the others in the cross-view attention.
 A **short fine-tune** wants its own recipe: a lower `optim.lr0`, a shorter `optim.warmup_steps`, a lower
 `optim.ema_decay`, and `optim.mask_anneal: false` for a model deployed mask-free.
 
+**The average of a fine-tune and its start**: a model fine-tuned on other data, or on sets of photos, forgets some of what
+its start knew. The average of the two models' weights can keep most of both, at the cost of running one
+([WiSE-FT](https://arxiv.org/abs/2109.01903)); several trainings from one start average as well
+([model soups](https://arxiv.org/abs/2203.05482)). Compare a few shares on validation data of each kind:
+
+```bash
+python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5 --calibrate   # --calibrate: the links of a multi-view model
+```
+
 **Frozen blocks**: on a ViT-L, the patch embedding and the first 8 ViT blocks stay frozen by default
 (`optim.freeze_blocks`, `0` trains them all): +9-18 % steps/s and 2.8 GiB less, with the same or a slightly better mAP
 in our runs. 12 blocks lost 0.007 mAP on one dataset. S / B models train every block (not measured there). A resumed run
@@ -516,6 +525,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | `scripts/predict.py` | predict and render images (`--subject`, `--tiles`, `--batch`) |
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`) |
 | `scripts/export.py` | a bf16 copy of a checkpoint |
+| `scripts/average.py` | the average of several checkpoints' weights (`WEIGHTS:SHARE`, `--calibrate`) |
 | `scripts/info.py` | a checkpoint's metadata |
 | `scripts/bench.py` | time and GPU memory of training and inference by photos per batch or set (`step`, `infer`, `views`) |
 

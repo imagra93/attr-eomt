@@ -31,9 +31,9 @@ SCHEMA_VERSION = "2.0"
 #: Checkpoint metadata about where the weights come from, kept on a loaded model (``model.meta``) so that a re-save
 #: (:meth:`eomt.EoMT.save`) carries it over: the run that made them, the epoch and the metrics row it was saved at, and
 #: the key ``best.pt`` was chosen on, how these weights were chosen (``selection``), what they are (``weights``: ``ema``
-#: or ``raw``) and the EMA's memory then.
+#: or ``raw``) and the EMA's memory then; of an average (:func:`average_checkpoints`), whose it is.
 CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric", "dtype", "selection", "weights",
-                "ema_memory")
+                "ema_memory", "averaged")
 
 
 def module_counts(keys) -> str:
@@ -301,6 +301,42 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     return ck
 
 
+def average_checkpoints(paths, shares=None) -> dict[str, Any]:
+    """One checkpoint with the average of the weights of several, each with its share (``shares``; default: alike): a
+    fine-tuned model and the one it started from (WiSE-FT), or several trainings from one start (a model soup). It costs
+    no more to run than one of them. Models that do not come from one start have nothing to average.
+
+    ``paths``: checkpoints or run folders, of one size, input size, classes and attribute heads. The last one gives all
+    a checkpoint records but the weights (the inference settings, the links' calibration, the run), without its metrics,
+    which are not of these weights; what only it has, as the cross-view attention and the set matcher of a multi-view
+    post-training, stays as it is. The links' threshold is of that model too: :meth:`eomt.EoMT.val` with
+    ``multiview=True`` gives the one of the average (``scripts/average.py --calibrate``)."""
+    paths = [resolve_checkpoint(p) for p in paths]
+    shares = [1 / len(paths)] * len(paths) if shares is None else [float(x) for x in shares]
+    if len(paths) < 2 or len(shares) != len(paths) or min(shares) < 0 or abs(sum(shares) - 1) > 1e-6:
+        raise ValueError(f"average_checkpoints: two checkpoints or more, with shares that sum to 1 (got {shares})")
+    cks = [migrate_checkpoint(load_raw(p, mmap=True)) for p in paths]
+    last, state = cks[-1], {}
+    for path, ck in zip(paths, cks):
+        if "optimizer" in ck:
+            raise ValueError(f"{path} is a trainer state: average best.pt or final.pt")
+        for key in ("size", "task", "imgsz", "patch_size", "names", "aux_heads"):
+            a, b = (aux_specs_from_meta(c.get(key)) if key == "aux_heads" else c.get(key) for c in (ck, last))
+            if a != b:
+                raise ValueError(f"{path} and {paths[-1]} differ in {key}: {a} / {b}")
+        for name, v in ck["model"].items():
+            if name not in last["model"] or last["model"][name].shape != v.shape:
+                raise ValueError(f"{name} of {path} is not in {paths[-1]} with that shape: the last checkpoint has every "
+                                 "weight of the others (a multi-view post-training goes last)")
+    for name, v in last["model"].items():
+        have = [(ck["model"][name], x) for ck, x in zip(cks, shares) if name in ck["model"]]
+        whole = len(have) == len(cks) and v.is_floating_point()
+        state[name] = sum(t.double() * x for t, x in have).to(v.dtype) if whole else v.clone()
+    drop = ("epoch", "metrics", "best_metric", "best_key", "selection", "weights", "ema_memory")
+    return {**{k: v for k, v in last.items() if k not in drop}, "model": state,
+            "averaged": [[str(p), x] for p, x in zip(paths, shares)]}
+
+
 def without_training_parts(state: dict) -> dict:
     """``state`` without the weights only a training uses (:class:`~eomt.model.DenoisingQueries`)."""
     return {k: v for k, v in state.items() if not k.startswith("eomt.denoise.")}
@@ -456,6 +492,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "selection": ckpt.get("selection"),
         "weights": ckpt.get("weights"),
         "ema_memory": ckpt.get("ema_memory"),
+        "averaged": ckpt.get("averaged"),
         "metrics": ckpt.get("metrics"),
         "provenance": (ckpt.get("run_config") or {}).get("provenance"),
         "has_optimizer": "optimizer" in ckpt,
@@ -526,6 +563,8 @@ def format_summary(summary: dict[str, Any]) -> str:
     shown = [k for k in _HEADLINE if isinstance(metrics.get(k), (int, float)) and metrics[k] == metrics[k]]
     if shown:
         lines.append("  metrics  : " + ", ".join(f"{k[4:] if k.startswith('val/') else k}={metrics[k]:.4f}" for k in shown))
+    if summary.get("averaged"):
+        lines.append("  averaged : " + ", ".join(f"{x:.3g} x {path}" for path, x in summary["averaged"]))
     prov = summary.get("provenance") or {}
     if prov.get("init_weights"):
         lines.append(f"  started  : {prov['init_weights']} (sha256 {str(prov.get('init_sha256'))[:12]})")

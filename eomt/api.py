@@ -53,9 +53,10 @@ _PRIVATE_RUN_KEYS = ("train_images", "train_json", "val_images", "val_json", "pr
 
 
 def _public_meta(meta: dict | None) -> dict:
-    """``model.meta`` without the run's local paths and provenance, and without the metrics per value of an image field
-    (their names hold the field's values): what a checkpoint published on the Hub carries."""
-    meta = dict(meta or {})
+    """``model.meta`` without the run's local paths and provenance (nor those of an average's checkpoints), and without the
+    metrics per value of an image field (their names hold the field's values): what a checkpoint published on the Hub
+    carries."""
+    meta = {k: v for k, v in (meta or {}).items() if k != "averaged"}
     rc = meta.get("run_config")
     if isinstance(rc, dict):
         rc = {k: v for k, v in rc.items() if k not in _PRIVATE_RUN_KEYS}
