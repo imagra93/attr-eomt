@@ -828,10 +828,31 @@ def test_cli_set_parsing():
     spec.loader.exec_module(mod)
     out = mod.parse_sets(["aug.rotate_prob=0.5", "aug.blur_sigma=[0.3,1.0]", "optim.mask_anneal=false", "epochs=3"])
     assert out == {"aug": {"rotate_prob": 0.5, "blur_sigma": [0.3, 1.0]}, "optim": {"mask_anneal": False}, "epochs": 3}
+    # YAML 1.1 takes a number without a dot before its exponent for text
+    out = mod.parse_sets(["optim.lr0=5e-5", "balance=2E-1", "aug.blur_sigma=[3e-1,1]", "name=v1e5", "imgsz_mix={966: 3e-1}"])
+    assert out == {"optim": {"lr0": 5e-5}, "balance": 0.2, "aug": {"blur_sigma": [0.3, 1]}, "name": "v1e5", "imgsz_mix": {966: 0.3}}
     with pytest.raises(SystemExit):
         mod.parse_sets(["oops"])
     with pytest.raises(SystemExit):
         mod.parse_sets(["optimizer.lr0=1"])
+
+
+def test_a_number_that_yaml_takes_for_text_is_read_and_any_other_text_stops_the_run(tmp_path):
+    from eomt.data import load_data_config
+    from eomt.engine.train import check_train
+
+    img_dir, jf = _mini_coco(tmp_path)
+    (tmp_path / "run.yaml").write_text(f"path: {tmp_path}\ntrain_images: images\ntrain_json: {jf.name}\ntrain: {{balance: 2e-1}}\n"
+                                       "optim: {lr0: 5e-5}\naug: {noise_std: [5e-3, 3e-2]}\n")
+    cfg = load_data_config(tmp_path / "run.yaml")
+    assert cfg["optim"] == {"lr0": 5e-5} and cfg["train"] == {"balance": 0.2} and cfg["aug"] == {"noise_std": [5e-3, 3e-2]}
+    kw = dict(train_images=str(img_dir), train_json=str(jf))
+    got = check_train(**kw, optim={"lr0": "5e-5"}, aug={"noise_std": ["5e-3", 0.03]}, aux={"per_head": {"kind": "1e-1"}})
+    assert got["optim"]["lr0"] == 5e-5 and got["aug"]["noise_std"] == [5e-3, 0.03] and got["aux"]["per_head"] == {"kind": 0.1}
+    for bad, msg in (({"optim": {"lr0": "fast"}}, "optim.lr0='fast': text"), ({"aug": {"zoom_prob": "30 %"}}, "aug.zoom_prob"),
+                     ({"model": {"iou_aware_cls": "no thanks"}}, "model.iou_aware_cls")):
+        with pytest.raises(ValueError, match=msg):
+            check_train(**kw, **bad)
 
 
 # ------------------------------------------------------------------------------------------- regions to leave out

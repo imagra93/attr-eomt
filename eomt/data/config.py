@@ -44,6 +44,7 @@ from typing import Any
 
 import yaml
 
+from ..config import read_numbers
 from .download import ensure_coco
 
 #: Path-valued keys of the ``train`` section, resolved against the YAML.
@@ -59,7 +60,7 @@ _KEYS = {"path", "train_images", "train_json", "val_images", "val_json", "downlo
 def _read_config(yaml_path: Path) -> dict:
     """The YAML with its sections checked and its relative paths made absolute against its folder."""
     with open(yaml_path) as f:
-        cfg = yaml.safe_load(f) or {}
+        cfg = read_numbers(yaml.safe_load(f) or {})
     here = yaml_path.parent
     for key in _SECTIONS:
         if cfg.get(key) is not None and not isinstance(cfg[key], dict):

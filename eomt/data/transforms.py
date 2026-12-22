@@ -47,6 +47,7 @@ from torchvision import tv_tensors
 from torchvision.transforms import v2
 from torchvision.transforms.v2 import functional as TF  # noqa: N812
 
+from ..config import read_settings
 from ..preprocess import IMAGENET_MEAN, IMAGENET_STD
 
 _MEAN = IMAGENET_MEAN.tolist()
@@ -254,6 +255,7 @@ class AugConfig:
         unknown = set(d) - valid
         if unknown:
             raise ValueError(f"unknown augmentation keys {sorted(unknown)}; valid keys: {sorted(valid)} (+ 'preset')")
+        d = read_settings(cls, d, "aug")
         for k in _RANGE_FIELDS:
             if k in d:
                 d[k] = tuple(d[k])

@@ -31,6 +31,7 @@ import argparse
 import yaml
 
 from eomt import EoMT, check_train
+from eomt.config import read_numbers
 
 _SECTIONS = ("model", "optim", "aux", "aug", "val", "multiview", "inference", "attributes")
 
@@ -46,9 +47,9 @@ def parse_sets(items: list[str]) -> dict:
         if dot:
             if section not in _SECTIONS:
                 raise SystemExit(f"--set {key}: unknown section {section!r} (one of {', '.join(_SECTIONS)})")
-            out.setdefault(section, {})[field] = yaml.safe_load(value)
+            out.setdefault(section, {})[field] = read_numbers(yaml.safe_load(value))
         else:
-            out[section] = yaml.safe_load(value)
+            out[section] = read_numbers(yaml.safe_load(value))
     return out
 
 

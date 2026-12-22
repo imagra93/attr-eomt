@@ -50,6 +50,7 @@ from ..config import (
     aux_specs_from_meta,
     check_score,
     normalize_loss_weights,
+    read_settings,
 )
 from ..data import (CocoDetection, CocoInstanceSeg, CocoSubjectSets, CocoValImages, collate_sets, collate_train,
                     init_worker)
@@ -369,7 +370,7 @@ def _section(cls, value, name: str):
     unknown = set(value) - names
     if unknown:
         raise ValueError(f"{name}: unknown keys {sorted(unknown)} (valid: {', '.join(sorted(names))})")
-    return cls(**value)
+    return cls(**read_settings(cls, value, name))
 
 
 def _record(cfg):

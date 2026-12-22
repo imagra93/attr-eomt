@@ -118,6 +118,9 @@ it did):
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
 - **Fix**: `check_train` and `scripts/train.py --check` take the settings of the `model` section (`--set model.…`), as the
   training does. The start (a size or a checkpoint) is `check_train`'s second argument, and `model="s"` still says it.
+- **Fix**: `5e-5` in a run config or in `--set` is a number: YAML takes it for text for want of a dot (`5.0e-5`), and the
+  training stopped when it built the optimizer, once the data and the model were loaded. `check_train` names any other
+  text given where a setting takes a number.
 - **Fix**: with more than two input sizes (`imgsz_mix`), some of the compiled blocks' graphs went past PyTorch's limit and
   ran uncompiled, in silence.
 - **Fix**: a `model.mal_gamma` between 0 and 1 gave infinite gradients once "no object" was certain for a query.

@@ -20,7 +20,9 @@ DINOv2-with-registers patch grid loads 1:1 with no kernel interpolation
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 
 #: Default square input size (patch-14 aligned: 644 = 14 x 46).
 DEFAULT_IMAGE_SIZE = 644
@@ -37,6 +39,26 @@ SCORES = ("quality", "class", "presence")
 #: The inference settings a run config may save in a checkpoint (``inference:``), with the defaults of predict() /
 #: match() for a checkpoint that saves none.
 INFERENCE_DEFAULTS = {"conf_thres": 0.3, "max_det": 100, "mask_thresh": 0.5, "score": "quality"}
+
+
+def read_numbers(value):
+    """``value`` (a setting as YAML gives it) with the numbers YAML takes for text as numbers, also inside lists and
+    mappings: ``5e-5``, to which YAML 1.1 wants a dot (``5.0e-5``)."""
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+\.?\d*[eE][+-]?\d+", value.strip()):
+        return float(value)
+    if isinstance(value, Mapping):
+        return {k: read_numbers(v) for k, v in value.items()}
+    return type(value)(map(read_numbers, value)) if isinstance(value, (list, tuple)) else value
+
+
+def read_settings(cls, values: Mapping, name: str) -> dict:
+    """The ``values`` of the settings dataclass ``cls``, its numbers read (:func:`read_numbers`); text where the field
+    takes none raises here, not hours or minutes into a run."""
+    values, types = read_numbers(values), {f.name: str(f.type) for f in fields(cls)}
+    for k, v in values.items():
+        if isinstance(v, str) and "str" not in types.get(k, "str"):
+            raise ValueError(f"{name}.{k}={v!r}: text, where it takes {types[k]}")
+    return values
 
 
 def check_score(score: str) -> str:
