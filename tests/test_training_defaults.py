@@ -206,6 +206,11 @@ def test_each_batch_has_one_size_and_every_photo_is_seen_once():
     assert [[i for _, i, _ in b] for b in s] == first  # the same draws on every process
     s.epoch = 1
     assert [[i for _, i, _ in b] for b in s] != first
+    for epoch in range(4):  # it begins by a step at the largest size
+        s = Batches(n, 2, seed=0, drop_last=False, shares=[0.3, 0.7], sizes=[168, 112])
+        s.epoch = epoch
+        assert all(i < n for _, i, _ in next(iter(s)))
+    s.epoch = 1
     whole = list(s)
     s.start = 150
     assert list(s) == whole[150:] and len(s) == 200 and {e for b in whole for e, *_ in b} == {1}
@@ -256,9 +261,9 @@ def test_training_at_two_sizes(tmp_path, monkeypatch):
     seen, forward = [], T._Forward.forward
     monkeypatch.setattr(T._Forward, "forward",
                         lambda self, x, *a: seen.append(tuple(x.shape[-2:])) or forward(self, x, *a))
-    # every photo once per epoch; the shares at 50 % with this seed give both sizes
+    # every photo once per epoch; the shares at 50 % with this seed give both sizes, each photo (4:3) in its own shape
     res = T.train(**kw, imgsz_mix={IMGSZ + 56: 0.5}, name="mix")
-    assert set(seen) == {(IMGSZ, IMGSZ), (IMGSZ + 56, IMGSZ + 56)}
+    assert set(seen) == {(84, IMGSZ), (140, IMGSZ + 56)} and seen[0] == (140, IMGSZ + 56)  # the largest first
     assert torch.load(res["final"], weights_only=False)["imgsz"] == IMGSZ  # the checkpoint's size stays
     for bad in ({100: 0.5}, {IMGSZ: 1.0}, {IMGSZ: 0.5, 2 * IMGSZ: 0.5}):
         with pytest.raises(ValueError, match="imgsz_mix"):

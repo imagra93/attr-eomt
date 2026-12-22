@@ -134,6 +134,8 @@ def test_the_batches_hold_photos_of_one_shape(data, monkeypatch):
     assert len(seen) == len(set(seen)) == 8 * len(a)  # each photo once, the last incomplete step dropped
     shapes = [{tuple(canvas[i]) for i in x + y} for x, y in zip(a, b)]  # of a step, on both GPUs
     assert sum(len(s) > 1 for s in shapes) <= len({tuple(c) for c in canvas.tolist()})
+    area = [max(h for h, _ in s) * max(w for _, w in s) for s in shapes]
+    assert area[0] == max(area) > min(area)  # the largest first: what does not fit in memory says so at once
     monkeypatch.setattr(engine_batches, "rank", lambda: 0)
     assert [[i for _, i, _ in x] for x in ranks[0]] == a  # the same epoch again (a resume)
     ranks[0].epoch = 1
@@ -165,12 +167,15 @@ def test_a_training_keeps_its_shape_in_the_checkpoint_and_the_evaluation(data, t
     kw = dict(train_images=str(data[0]), train_json=str(data[1]), val_images=str(data[0]), val_json=str(data[1]), size="s",
               imgsz=IMGSZ, batch=2, nominal_batch=2, workers=0, device="cpu", amp=False, pretrained=False, seed=0,
               optim={"warmup_steps": (1, 1)}, project=str(tmp_path), name="r")
-    res = train(**kw, rect=True, epochs=2, stop_after_epochs=1)
+    res = train(**kw, epochs=2, stop_after_epochs=1)  # a new model: on by itself
     first = load_model(res["last"], device="cpu")
     assert first.rect and summarize_checkpoint(res["last"])["rect"]
-    res = train(**{**kw, "epochs": 2}, resume=res["last"])  # it says nothing of rect: the run's own
+    res = train(**{**kw, "epochs": 2}, resume=res["last"], rect=False)  # a resume keeps the run's own
     m = load_model(res["final"], device="cpu")
-    assert m.rect and not load_model(train(**{**kw, "name": "s"}, epochs=1)["final"], device="cpu").rect
+    square = train(**{**kw, "name": "s"}, epochs=1, rect=False)["final"]
+    assert m.rect and not load_model(square, device="cpu").rect
+    for start in (res["final"], square):  # a warm start, as its checkpoint was trained
+        assert load_model(train(**{**kw, "name": "w"}, epochs=1, init_weights=start)["final"], device="cpu").rect is (start != square)
     api = EoMT(res["final"], device="cpu")
     api.save(tmp_path / "again.pt")
     assert load_model(tmp_path / "again.pt", device="cpu").rect
@@ -183,8 +188,10 @@ def test_a_training_keeps_its_shape_in_the_checkpoint_and_the_evaluation(data, t
 
 
 def test_what_takes_square_inputs_says_so(data):
-    kw = dict(train_images=str(data[0]), train_json=str(data[1]), rect=True)
-    assert check_train(**kw)["rect"] is True
+    kw = dict(train_images=str(data[0]), train_json=str(data[1]))
+    assert check_train(**kw)["rect"] is True and check_train(**kw, rect=False)["rect"] is False
+    for own in ({"family": "detect"}, {"train_transform": lambda *a: a}):
+        assert check_train(**kw, **own)["rect"] is False  # square by itself
     for bad in ({"family": "detect"}, {"train_transform": lambda *a: a}, {"multiview": {}, "init_weights": "x.pt"}):
         with pytest.raises(ValueError, match="rect"):
-            check_train(**kw, **bad)
+            check_train(**kw, **bad, rect=True)

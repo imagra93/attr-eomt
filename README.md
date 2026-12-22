@@ -193,7 +193,7 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
-| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
+| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
 | `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `iou_aware_cls`, `quality_weight`, the attribute heads' shape |
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
@@ -363,6 +363,12 @@ The EMA's memory grows with the run (`ema_decay` is ramped over `ema_tau` steps)
 the end, and how much of it the masked-attention steps weigh: with the defaults, about `exp(-T / 60,000)` for a run of
 `T` optimizer steps, over half below ~40,000. When that share is large, `optim.mask_anneal_span` (default `[1/6, 5/6]` of training, split evenly between the query blocks) can end
 the annealing earlier, e.g. `[0.1667, 0.6667]`, or a lower `ema_decay` can shorten the memory.
+
+**Input shape** (`rect`): a new instance model takes each photo in its own shape, `imgsz` along its long side and 9/16, 3/4
+or 1 of it along the other, not in a padded square: 30 % fewer patches with 4:3 and 16:9 photos, 30 % less time per step,
+and the same mAP or slightly better in our runs. The checkpoint keeps it, so its model is validated and predicts so too. A
+checkpoint trained on squares (every one before 3.3) keeps them, and a training that starts from it as well, unless
+`rect: true`.
 
 A **short fine-tune** wants its own recipe: a lower `optim.lr0`, a shorter `optim.warmup_steps`, a lower
 `optim.ema_decay`, and `optim.mask_anneal: false` for a model deployed mask-free.

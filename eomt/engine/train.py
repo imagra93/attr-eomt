@@ -901,6 +901,18 @@ def _check_sizes(patch: int, imgsz: int, val_imgsz: int | None, imgsz_mix: dict 
                              f"{f'{low} or ' if low else ''}{low + patch}")
 
 
+def _rect(rect: bool | None, family: str, train_transform, multiview, src: dict | None = None) -> bool:
+    """``rect`` as the run uses it. Not given: as the checkpoint it starts from (``src``) was trained, or, a new model,
+    on wherever a training can take each photo in its own shape."""
+    can = family != "detect" and train_transform is None and multiview is None
+    if rect and not can:
+        raise ValueError("rect: the instance family photo by photo, with the built-in augmentation, only (the photos of a "
+                         "multi-view set, the detect family and a train_transform of your own take square inputs)")
+    if rect is None:
+        rect = True if src is None else src.get("rect")
+    return bool(rect) and can
+
+
 def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
               inference, resume, init_weights, pretrained, save_epochs, balance):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
@@ -917,9 +929,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
                              "than 1 (the rest trains at imgsz)")
         if family == "detect" or train_transform is not None:
             raise ValueError("imgsz_mix: instance family and built-in augmentation only")
-    if rect and (family == "detect" or train_transform is not None or mv is not None):
-        raise ValueError("rect: the instance family photo by photo, with the built-in augmentation, only (the photos of a "
-                         "multi-view set, the detect family and a train_transform of your own take square inputs)")
+    _rect(rect, family, train_transform, mv)
     if aug_cfg.ignore_px and (family == "detect" or train_transform is not None or mv is not None):
         raise ValueError("aug.ignore_px: the instance family photo by photo, with the built-in augmentation, only")
     if mcfg.denoising_queries and (family == "detect" or mv is not None):
@@ -945,8 +955,8 @@ def check_train(**kw) -> dict:
     section as :func:`train` checks it (unknown keys, bad values, conflicts), and the files it reads (the data, the
     checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded). Raises on the first
     problem, else returns the run's settings as :func:`train` would record them (``args.yaml``) before the data:
-    ``size``, ``family``, ``imgsz`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start (a checkpoint, or
-    a new model's ``pretrained``) and each section."""
+    ``size``, ``family``, ``imgsz`` and ``rect`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start (a
+    checkpoint, or a new model's ``pretrained``) and each section."""
     params = inspect.signature(train).parameters
     unknown = sorted(set(kw) - set(params))
     if unknown:
@@ -990,7 +1000,10 @@ def check_train(**kw) -> dict:
     # warm start without one given)
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
              None if a["resume"] or mv is not None or not a["imgsz"] else int(a["imgsz"]))
-    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"], "rect": a["rect"],
+    rect = _rect(a["rect"], a["family"], a["train_transform"], mv)
+    if a["resume"] or (rect and start is not None and a["rect"] is None):
+        rect = None
+    return {"size": a["size"], "family": a["family"], "imgsz": imgsz, "imgsz_mix": a["imgsz_mix"], "rect": rect,
             "balance": a["balance"], "epochs": a["epochs"], "save_epochs": sorted(keep_epochs) or None,
             "resume" if a["resume"] else "init_weights": start, "pretrained": a["pretrained"] if start is None else None,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
@@ -1056,8 +1069,9 @@ def train(
     and the checkpoints keep ``imgsz``. Instance family, with the built-in augmentation.
     ``rect`` trains each photo in its own shape, ``imgsz`` along its long side and 9/16, 3/4 or 1 of it along the other
     (:func:`eomt.preprocess.rect_canvas`), not in a padded square: about 30 % fewer patches for 4:3 and 16:9 photos. The
-    batches take photos of one shape, and the checkpoint keeps it: its model is validated and predicts so too. Default:
-    off; a resume keeps its run's.
+    batches take photos of one shape, and the checkpoint keeps it: its model is validated and predicts so too. Default: on
+    for a new model of the instance family with the built-in augmentation, and as its checkpoint for a warm start (one
+    trained on squares keeps them); a resume keeps its run's, and the sets of a multi-view post-training are square.
 
     ``epochs`` sets the schedule: the LR decay and the masked-attention annealing span it (12 is the official COCO
     instance recipe); ``stop_after_epochs`` ends the run earlier on the same schedule (truncated A/B runs). ``batch`` is
@@ -1138,7 +1152,7 @@ def train(
         patch_size = mcfg.patch_size
     _check_sizes(patch_size, imgsz, vcfg.imgsz, imgsz_mix)
     is_detect = family == "detect"
-    rect = bool(resume_ckpt.get("rect") if resume_ckpt is not None else rect)
+    rect = bool(resume_ckpt.get("rect")) if resume_ckpt is not None else _rect(rect, family, train_transform, multiview, src)
     if name is None and resume_path is not None and Path(resume_path).parent.name == "weights":
         run_dir = Path(resume_path).parent.parent  # a resume continues in the run's own folder
     else:
@@ -1234,7 +1248,7 @@ def train(
         LOG.info(f"[data] balance {balance:g}: the photos of {', '.join(f'{n} x{f:.1f}' for n, f in rare.items())}; the "
                  f"others {len(weights) / sum(weights):.2f} times an epoch")
     batches = Batches(len(train_ds), batch, seed=data_seed, drop_last=drop_last, shares=shares, weights=weights,
-                      shapes=train_ds.canvas.tolist() if rect else None)
+                      sizes=(imgsz, *imgsz_mix) if imgsz_mix else (), shapes=train_ds.canvas.tolist() if rect else None)
     seen = train_ds if not imgsz_mix else ConcatDataset([train_ds, *(train_ds.at_imgsz(s) for s in imgsz_mix)])
     train_loader = DataLoader(
         Seeded(seen, data_seed), batch_sampler=batches, num_workers=workers,

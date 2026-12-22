@@ -31,12 +31,15 @@ it did):
   `{iou_aware_cls: false}` for a class target without the mask overlap. They act on what `multiview.trainable` trains,
   and `quality_weight` cannot go to or from 0 (the quality head is the checkpoint's). The run's log now says when the
   `model` section's loss weights differ from the checkpoint's: a post-training does not read them.
-- **Rectangular inputs, as an option** (`train(rect=True)`, default off): each photo in its own shape, `imgsz` along its
-  long side and 9/16, 3/4 or 1 of it along the other, not in a padded square. 30 % fewer patches with 4:3 and 16:9
-  photos, and 30 % less time per training step (L, 644 px, RTX 3090, without `compile`).
-  - A batch takes photos of one shape, the same on every GPU; the few left over at the end of an epoch are padded.
+- **Rectangular inputs for new models** (`train(rect=...)`; `rect=False`: the squares of before): each photo in its own
+  shape, `imgsz` along its long side and 9/16, 3/4 or 1 of it along the other, not in a padded square. 30 % fewer patches
+  with 4:3 and 16:9 photos, 30 % less time per training step (L, 644 px, RTX 3090, without `compile`) and the same mAP or
+  slightly better (S trained both ways on one dataset, one seed: 17.9 against 17.5 %).
+  - A batch takes photos of one shape, the same on every GPU; the few left over at the end of an epoch are padded. An
+    epoch begins by its largest input, so a batch that does not fit in memory stops the run at its first step.
   - The checkpoint keeps it: its model is validated and predicts so too, and a photo's result does not depend on the
-    photos beside it. A checkpoint trained on squares keeps them: without their padding it loses mAP.
+    photos beside it. A checkpoint trained on squares keeps them, and so does a training that starts from it unless
+    `rect=True`: without their padding it loses mAP.
   - TensorRT: an engine for 4:3, 16:9, 3:4 and square inputs, instead of one (each holds its own weights); a photo of
     another shape goes in the smallest that holds it.
   - Instance family, photo by photo, with the built-in augmentation; sets of photos keep square inputs.

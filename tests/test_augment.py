@@ -921,7 +921,7 @@ def test_a_training_leaves_the_crowds_out_of_the_no_object_loss(tmp_path, monkey
           aug={"min_scale": 0.9, "max_scale": 1.0}, project=str(tmp_path / "runs"), name="c")
     given = [ig is not None for ig in seen]
     assert 0 < sum(given) < len(given)  # the photos with one in view, at each supervised prediction
-    assert all(m.shape == (112, 112) and set(m.unique().tolist()) == {0.0, 1.0} for ig in seen if ig for m in ig)
+    assert all(m.shape == (84, 112) and set(m.unique().tolist()) == {0.0, 1.0} for ig in seen if ig for m in ig)
 
 
 def test_an_instance_too_small_to_learn_from_is_left_out(tmp_path):
