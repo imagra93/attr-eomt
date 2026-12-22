@@ -58,8 +58,8 @@ from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig
 from ..device import compile_error, gpu_ids, resolve_device
 from ..ema import ModelEMA
-from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, build_model, check_detail_branch,
-                     check_pretrained, load_pretrained)
+from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, DenoisingQueries, _interp_pos_grid, build_model,
+                     check_detail_branch, check_pretrained, load_pretrained)
 from ..plotting import plot_aux_per_class, plot_metrics_csv
 from ..postprocess import query_scores
 from ..progress import progress
@@ -70,6 +70,7 @@ from ..serialization import (
     module_counts,
     resolve_checkpoint,
     save_checkpoint,
+    without_training_parts,
     wrap_checkpoint,
 )
 from .batches import Batches, Seeded
@@ -117,6 +118,9 @@ class ModelConfig:
     scores come out lower: a threshold tuned on a model without it does not carry over. ``near_points`` (0 to 1) is the
     share of the mask BCE's points drawn around each object instead of over the whole photo, where a small object gets
     a handful of the 12,544. ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
+    ``denoising_queries`` > 0 trains with that many more queries per photo, made from its own instances with their class
+    and box altered (:class:`~eomt.model.DenoisingQueries`; instance family, photo by photo). Only the training has them:
+    the checkpoints and what they predict are a model's without them.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
     """
@@ -131,6 +135,7 @@ class ModelConfig:
     quality_weight: float = 2.0
     mal_gamma: float = 0.0
     near_points: float = 0.0
+    denoising_queries: int = 0
     l1_weight: float = 5.0
     giou_weight: float = 2.0
     aux_head_layers: int = 2
@@ -145,6 +150,8 @@ class ModelConfig:
         self.fpn_scales = tuple(float(s) for s in self.fpn_scales) if self.fpn_scales else None
         if not 0 <= self.near_points <= 1:
             raise ValueError(f"model.near_points={self.near_points}: a share of the points, 0 to 1")
+        if self.denoising_queries < 0:
+            raise ValueError(f"model.denoising_queries={self.denoising_queries}: queries per photo, 0 (off) or more")
 
     def detail_branch(self, fpn_scales: tuple[float, ...] | None = None,
                       num_upscale_blocks: int | None = None) -> dict | None:
@@ -897,6 +904,8 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
                          "multi-view set, the detect family and a train_transform of your own take square inputs)")
     if aug_cfg.ignore_px and (family == "detect" or train_transform is not None or mv is not None):
         raise ValueError("aug.ignore_px: the instance family photo by photo, with the built-in augmentation, only")
+    if mcfg.denoising_queries and (family == "detect" or mv is not None):
+        raise ValueError("model.denoising_queries: the instance family photo by photo only")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
@@ -1138,6 +1147,7 @@ def train(
                              "section is not read; multiview.loss_weights changes them")
     if not own_branch and not is_detect:  # the branch is the instance family's
         detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
+    denoising = mcfg.denoising_queries if resume_ckpt is None else int(resume_ckpt["model"].get("eomt.denoise.slots", 0))
     mask_anneal = ocfg.mask_anneal and not is_detect and mv is None
     if mv is not None:
         if src is None or is_detect:
@@ -1313,6 +1323,9 @@ def train(
         net.to(dev)
     if mv is not None and mv.lora:  # after the weights (a resumed run's come with its factors): they start at 0
         lora_cfg = add_lora(net, **mv.lora)
+    if denoising:
+        net.eomt.denoise = DenoisingQueries(net.config, denoising).to(dev)
+        LOG.info(f"[model] {denoising} denoising queries per photo, in the training only")
 
     if ocfg.freeze_blocks:
         below = net.config.num_hidden_layers - net.config.num_blocks
@@ -1462,6 +1475,8 @@ def train(
                               **({"cuda": torch.cuda.get_rng_state(dev)} if dev.type == "cuda" else {})})
         elif lora_cfg:  # an exported checkpoint: the LoRA factors merged into the weights
             state_dict = merge_state(state_dict, scale=lora_cfg["alpha"] / lora_cfg["rank"])
+        if not trainer_state:
+            state_dict = without_training_parts(state_dict)
         save_checkpoint(wrap_checkpoint(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,

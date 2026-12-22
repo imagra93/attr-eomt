@@ -301,6 +301,11 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     return ck
 
 
+def without_training_parts(state: dict) -> dict:
+    """``state`` without the weights only a training uses (:class:`~eomt.model.DenoisingQueries`)."""
+    return {k: v for k, v in state.items() if not k.startswith("eomt.denoise.")}
+
+
 def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> EoMTModel:
     """Rebuild an :class:`EoMTModel` from a checkpoint and load its weights (strictly: every weight must fit).
 
@@ -336,7 +341,7 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
     if has_lora(state):  # a trainer state (last.pt) of a post-training with LoRA: its factors merged
         lora = ckpt.get("lora") or {}
         state = merge_state(state, scale=float(lora.get("alpha", 1)) / float(lora.get("rank", 1)))
-    model.load_state_dict(state)
+    model.load_state_dict(without_training_parts(state))
     model.eomt.set_attn_mask_probs([0.0] * model.config.num_blocks)  # checkpoints are saved and run mask-free
     model.match_thres = ckpt.get("match_thres")  # the links' calibration (eomt.engine.predict.link_defaults)
     model.link_group_by = tuple(ckpt["link_group_by"]) if ckpt.get("link_group_by") else None

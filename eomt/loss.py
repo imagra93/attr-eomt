@@ -109,18 +109,22 @@ class GtMasks:
         return self.binary.sum(1)
 
     @cached_property
+    def extent(self) -> tuple[Tensor, Tensor]:
+        """The first column and row of each mask and the ones past its last, ``(N, 2)`` (x, y) each, in pixels."""
+        lo, hi = [], []
+        for axis, size in ((1, self.masks.shape[-1]), (2, self.masks.shape[-2])):
+            at, here = torch.arange(size, device=self.masks.device), (self.masks > 0).any(axis)
+            lo.append(torch.where(here, at, size).amin(1))
+            hi.append(torch.where(here, at + 1, 0).amax(1))
+        return torch.stack(lo, 1), torch.stack(hi, 1)
+
+    @cached_property
     def around(self) -> Tensor:
         """``(N, 4)`` xyxy in [0, 1]: the box of each mask at twice its size, and 4 px or more past it."""
-        h, w = self.masks.shape[-2:]
-        sides = []
-        for axis, size in ((1, w), (2, h)):
-            at, here = torch.arange(size, device=self.masks.device), (self.masks > 0).any(axis)
-            lo = torch.where(here, at, size).amin(1)
-            hi = torch.where(here, at + 1, 0).amax(1)
-            margin = ((hi - lo) / 2).clamp(min=4)
-            sides.append(((lo - margin).clamp(min=0) / size, (hi + margin).clamp(max=size) / size))
-        (x0, x1), (y0, y1) = sides
-        return torch.stack([x0, y0, x1, y1], 1)
+        lo, hi = self.extent
+        size = lo.new_tensor([self.masks.shape[-1], self.masks.shape[-2]])
+        margin = ((hi - lo) / 2).clamp(min=4)
+        return torch.cat([(lo - margin).clamp(min=0) / size, torch.minimum(hi + margin, size) / size], 1)
 
     @torch.no_grad()
     def iou(self, pred: Tensor) -> Tensor:

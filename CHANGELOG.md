@@ -58,6 +58,11 @@ it did):
 - **More of the mask loss for small objects, as an option** (`model.near_points`, default 0: off): that share of the
   12,544 points of the mask BCE is drawn around each object (its box at twice its size) instead of over the whole
   photo, where a 16 px object gets about a dozen. The same cost.
+- **Denoising queries, as an option** (`model.denoising_queries`, default 0: off): that many more queries per photo in the
+  training, made from its own instances with their class and box altered, each to give its instance back without a
+  matching (DN-DETR, Mask DINO, MP-Former). The model's own queries and the patches do not see them; `best.pt` and
+  `final.pt` do not carry them, and a model trained with them predicts at the same cost. With 32: 7 % more time per step
+  on L and 23 % on S (RTX 3090). Instance family, photo by photo.
 - **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
   recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
   of 4 photos at 770 px, about 10 % slower.

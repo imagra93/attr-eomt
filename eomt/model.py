@@ -164,9 +164,11 @@ class Attention(nn.Module):
         return F.linear(hidden_states, weight, bias).chunk(3, dim=-1)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
-                query_span: tuple[int, int] | None = None):
+                query_span: tuple[int, int] | None = None, unseen: int = 0):
         """With ``query_span`` ``(nq, start)``, also returns where the first ``nq`` tokens (the queries) look: their
-        attention over the tokens from ``start`` on (the patches), softmax per head then averaged ``(B, nq, P)``."""
+        attention over the tokens from ``start`` on (the patches), softmax per head then averaged ``(B, nq, P)``. The
+        first ``unseen`` tokens attend to the others and none attends to them (:class:`DenoisingQueries`): the others'
+        output, and ``attention_mask``, are as if they were not there."""
         b, n, _ = hidden_states.shape
         shape = (b, n, self.num_heads, self.head_dim)
         q, k, v = (x.view(shape).transpose(1, 2) for x in self.qkv(hidden_states))
@@ -176,6 +178,10 @@ class Attention(nn.Module):
             with torch.no_grad():
                 scores = torch.matmul(q[:, :, :nq], k[:, :, start:].transpose(-1, -2)).float() * self.scale
                 looks = scores.softmax(-1).mean(1)
+        if unseen:
+            first = q[:, :, :unseen]
+            q, k, v = q[:, :, unseen:], k[:, :, unseen:], v[:, :, unseen:]
+            first = F.scaled_dot_product_attention(first, k, v, scale=self.scale)
         # Same op HF's sdpa path runs: an additive float mask (or None) is added to
         # the scaled QK^T scores. dropout only in training.
         attn = F.scaled_dot_product_attention(
@@ -185,6 +191,8 @@ class Attention(nn.Module):
             is_causal=False,
             dropout_p=self.dropout if self.training else 0.0,
         )
+        if unseen:
+            attn = torch.cat((first, attn), dim=2)
         attn = attn.transpose(1, 2).reshape(b, n, self.embed_dim)
         if query_span is not None:
             return self.out_proj(attn), looks
@@ -226,9 +234,10 @@ class Layer(nn.Module):
         self.layer_scale2 = LayerScale(config)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
-                query_span: tuple[int, int] | None = None):
-        """``query_span``: also return where the queries look (:class:`Attention`)."""
-        attn = self.attention(self.norm1(hidden_states), attention_mask, query_span)
+                query_span: tuple[int, int] | None = None, unseen: int = 0):
+        """``query_span``: also return where the queries look; ``unseen``: the first tokens, which the others do not
+        see (:class:`Attention`)."""
+        attn = self.attention(self.norm1(hidden_states), attention_mask, query_span, unseen)
         looks = None
         if query_span is not None:
             attn, looks = attn
@@ -444,6 +453,55 @@ class DetailBranch(nn.Module):
             mask_logits = _resize(mask_logits, fine.shape[-2:])
             mask_logits = mask_logits + torch.einsum("bqc, bchw -> bqhw", self.q2(mask_embed), fine)
         return mask_logits
+
+
+class DenoisingQueries(nn.Module):
+    """Training only: queries made from the photo's own instances, each one's class and box altered, that are taught to
+    give the instance back (DN-DETR; with masks, Mask DINO). They see the photo and the model's queries and are seen by
+    nothing (:class:`Attention`, ``unseen``), so they leak no answer and the model's own predictions are the same with
+    and without them: no checkpoint to predict with keeps them.
+
+    ``slots`` places per photo, always as many (one input shape for ``torch.compile``): a place without an instance is an
+    "empty" query, taught "no object"; of a photo with more instances, some are drawn at random. The box moves by up to
+    ``box_noise`` of half its size and changes size by up to that share; the class is another, drawn at random, with
+    probability ``class_noise``."""
+
+    #: Sines and cosines of each box coordinate, from half a wave over the photo to one every 5 px at 644 px.
+    waves = 32
+
+    def __init__(self, config, slots: int, box_noise: float = 0.4, class_noise: float = 0.2):
+        super().__init__()
+        self.count, self.box_noise, self.class_noise, self.nc = int(slots), box_noise, class_noise, config.num_labels
+        self.register_buffer("slots", torch.tensor(self.count))  # a resumed run reads them here
+        self.classes = nn.Embedding(config.num_labels + 1, config.hidden_size)  # the last: an empty place
+        self.box = nn.Sequential(nn.Linear(4 * 2 * self.waves, config.hidden_size), _act(config.hidden_act),
+                                 nn.Linear(config.hidden_size, config.hidden_size))
+
+    def forward(self, targets: MaskTargets, class_labels: list[torch.Tensor]):
+        """``(queries (B, slots, hidden), pairs)``: ``pairs`` as a matching of the queries to ``targets``."""
+        dev, b = self.classes.weight.device, len(class_labels)
+        with torch.no_grad():
+            lo, hi = (x.float() for x in targets.all.extent)
+            size = lo.new_tensor([targets.all.masks.shape[-1], targets.all.masks.shape[-2]])
+            centre, side = (lo + hi) / 2 / size, (hi - lo) / size
+            centre = centre + (2 * torch.rand_like(centre) - 1) * side / 2 * self.box_noise
+            side = side * (1 + (2 * torch.rand_like(side) - 1) * self.box_noise)
+            of_all = torch.cat([centre, side], 1).clamp(0, 1)
+            classes = torch.full((b, self.count), self.nc, device=dev)
+            boxes, real, pairs, at = torch.zeros(b, self.count, 4, device=dev), torch.zeros(b, self.count, 1, device=dev), [], 0
+            for i, labels in enumerate(class_labels):
+                n = len(labels)
+                which = torch.arange(n) if n <= self.count else torch.randperm(n)[:self.count].sort().values
+                which = which.to(dev, non_blocking=True)
+                m = len(which)
+                other = torch.rand(m, device=dev) < self.class_noise
+                classes[i, :m] = torch.where(other, torch.randint(0, self.nc, (m,), device=dev), labels[which])
+                boxes[i, :m], real[i, :m] = of_all[at:at + n][which], 1
+                pairs.append((torch.arange(m, device=dev), which))
+                at += n
+            angle = boxes[..., None] * (math.pi * 2.0 ** torch.linspace(0, 8, self.waves, device=dev))
+            waves = torch.cat([angle.sin(), angle.cos()], -1).flatten(2)
+        return self.classes(classes) + self.box(waves) * real, pairs
 
 
 class MaskHead(nn.Module):
@@ -792,6 +850,8 @@ class EoMTEncoder(nn.Module):
         self.mask_probs: list[float] = [0.0] * config.num_blocks
         #: Training: recompute each prediction (:meth:`predict`) in the backward pass instead of keeping what it needs.
         self.recompute_masks = False
+        #: Training: :class:`DenoisingQueries`, which :func:`eomt.engine.train.train` adds.
+        self.denoise: DenoisingQueries | None = None
 
         # Optional mask-quality head (instance family): per query, the IoU of its mask with its matched GT (Mask Scoring
         # R-CNN), trained on the final prediction; postprocess then scores class prob x predicted IoU. Off unless
@@ -881,16 +941,17 @@ class EoMTEncoder(nn.Module):
     # --- prediction heads (mirrors HF predict) ------------------------------
 
     def predict(self, logits: torch.Tensor, grid_size: tuple[int, int] | None = None,
-                upscale_steps: int | None = None, detail: dict | None = None):
+                upscale_steps: int | None = None, detail: dict | None = None, num_queries: int | None = None):
         """Per-query heads. Returns ``(geometry, class_logits)``: mask logits
         ``(B, Q, h, w)`` for the instance family, box preds ``(B, Q, 4)`` for detect.
 
         ``grid_size`` is the actual patch grid of the current input (default: the trained one). ``upscale_steps``
         limits the mask resolution (``None`` = the full head). ``detail``: the pixel-detail branch's features of this
-        input (:class:`DetailBranch`), when the model has one.
+        input (:class:`DetailBranch`), when the model has one. ``num_queries``: the queries ``logits`` starts with (the
+        model's own by default).
         """
         grid_size = grid_size or self.grid_size
-        num_queries = self.config.num_queries
+        num_queries = num_queries or self.config.num_queries
         query_tokens = logits[:, :num_queries, :]
         class_logits = self.class_predictor(query_tokens)
 
@@ -986,7 +1047,12 @@ class EoMTEncoder(nn.Module):
         # The actual patch grid of this input (it may differ from the trained grid at another input size).
         ps = self.config.patch_size
         grid = (pixel_values.shape[-2] // ps, pixel_values.shape[-1] // ps)
-        nq = self.config.num_queries
+        targets = geom_labels if is_detect or not training else MaskTargets(geom_labels)
+        noisy, noisy_pairs, extra = None, None, 0
+        if self.denoise is not None and training and not groups:  # queries of its own instances, ahead of the model's
+            noisy, noisy_pairs = self.denoise(targets, class_labels)
+            extra = noisy.shape[1]
+        nq = self.config.num_queries + extra
         first_query_block = self.num_hidden_layers - self.config.num_blocks
         hidden_states = self.encode_trunk(pixel_values) if trunk is None else trunk
         bank_feats = bank_pos = None
@@ -1018,7 +1084,7 @@ class EoMTEncoder(nn.Module):
                 elif deform:
                     deform_values = self.detail_branch.deform_values(detail, None)
                 query = self.query.weight[None, :, :].expand(hidden_states.shape[0], -1, -1).to(hidden_states.device)
-                hidden_states = torch.cat((query, hidden_states), dim=1)
+                hidden_states = torch.cat((*([] if noisy is None else [noisy]), query, hidden_states), dim=1)
 
             block_idx = idx - first_query_block
             in_query_blocks = block_idx >= 0
@@ -1029,20 +1095,21 @@ class EoMTEncoder(nn.Module):
                     norm_hidden_states = self.layernorm(hidden_states)
                     if training:  # deep supervision: every query block's prediction
                         geom, cls = self._predict(norm_hidden_states, grid,
-                                                  None if is_detect else INTERMEDIATE_UPSCALE_STEPS, detail)
+                                                  None if is_detect else INTERMEDIATE_UPSCALE_STEPS, detail, nq)
                         geom_per_layer += (geom,)
                         class_per_layer += (cls,)
                     else:  # masked inference: only the attention mask needs this prediction
                         with torch.no_grad():
                             geom, _ = self.predict(norm_hidden_states, grid, INTERMEDIATE_UPSCALE_STEPS, detail)
                     if prob > 0:  # a block whose annealing probability reached 0 builds no mask at all
-                        attention_mask = self._build_attention_mask(hidden_states, geom.detach(), prob, grid)
+                        attention_mask = self._build_attention_mask(hidden_states[:, extra:], geom[:, extra:].detach(),
+                                                                    prob, grid)
 
             looks = None
             if deform and in_query_blocks:
-                hidden_states, looks = layer_module(hidden_states, attention_mask, query_span)
+                hidden_states, looks = layer_module(hidden_states, attention_mask, query_span, extra)
             else:
-                hidden_states = layer_module(hidden_states, attention_mask)
+                hidden_states = layer_module(hidden_states, attention_mask, None, extra)
             if self.fpn_scales and in_query_blocks:  # the queries gather fine / coarse context from the bank
                 refined = self.cross_blocks[block_idx](hidden_states[:, :nq], bank_feats, bank_pos)
                 hidden_states = torch.cat((refined, hidden_states[:, nq:]), dim=1)
@@ -1055,25 +1122,35 @@ class EoMTEncoder(nn.Module):
                                                       grid, xview_cache)
 
         sequence_output = self.layernorm(hidden_states)
-        geom_final, class_queries_logits = self._predict(sequence_output, grid, None, detail)
+        geom_final, class_queries_logits = self._predict(sequence_output, grid, None, detail, nq)
         quality_logits = None
         if self.quality_head is not None:
             quality_logits = self.quality_head(sequence_output[:, :nq])[..., 0]
         geom_per_layer += (geom_final,)
         class_per_layer += (class_queries_logits,)
+        noisy_predictions = ()
+        if extra:  # the queries made from the instances: their predictions apart, with a loss of their own below
+            noisy_predictions = [(g[:, :extra], c[:, :extra], None) for g, c in zip(geom_per_layer, class_per_layer)]
+            if quality_logits is not None:
+                noisy_predictions[-1] = (*noisy_predictions[-1][:2], quality_logits[:, :extra])
+                quality_logits = quality_logits[:, extra:]
+            geom_per_layer, class_per_layer = (tuple(x[:, extra:] for x in y) for y in (geom_per_layer, class_per_layer))
+            geom_final, class_queries_logits = geom_per_layer[-1], class_per_layer[-1]
+            sequence_output = sequence_output[:, extra:]
 
         loss = indices = None
         if training and class_labels is not None:
             loss = 0.0
             last = len(geom_per_layer) - 1
             # the targets prepared once for every prediction, and all their matchings solved together
-            targets = geom_labels if is_detect else MaskTargets(geom_labels)
             predictions = list(zip(geom_per_layer, class_per_layer))
             matchings = match_predictions(self.criterion.matcher, predictions, targets, class_labels)
             for i, ((g, c), indices) in enumerate(zip(predictions, matchings)):
                 loss_dict, _ = self.get_loss_dict(g, c, targets, class_labels, quality_logits if i == last else None,
                                                   ignore_masks, neg_weight, indices)
                 loss = loss + self.get_loss(loss_dict)
+            for g, c, q in noisy_predictions:  # each with the instance it was made from, no matching
+                loss = loss + self.get_loss(self.get_loss_dict(g, c, targets, class_labels, q, indices=noisy_pairs)[0])
 
         return EoMTOutput(
             loss=loss,

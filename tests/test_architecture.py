@@ -621,3 +621,68 @@ def test_the_points_of_the_mask_loss_around_each_object():
 
     off, on = bce(0.0), bce(0.25)
     assert on["loss_mask"] > 5 * off["loss_mask"] > 0 and torch.equal(on["loss_dice"], off["loss_dice"])
+
+
+# ------------------------------------------------------------------------------------------- denoising queries
+
+
+@pytest.mark.parametrize("kw", [{}, {"fpn_scales": (2.0, 1.0, 0.5), "num_upscale_blocks": 2,
+                                     "detail_branch": {"width": 16, "fine": True, "upscale": True, "deform": True}}])
+def test_denoising_queries_learn_and_nothing_sees_them(kw):
+    """The model's own predictions and loss are those it has without them, masked attention included; theirs is each
+    instance back, whatever the photo's number of instances."""
+    from eomt.model import DenoisingQueries
+
+    m = _model(**kw).train()
+    x = torch.randn(3, 3, IMGSZ, IMGSZ)
+    masks = [torch.zeros(3, IMGSZ, IMGSZ), torch.zeros(1, IMGSZ, IMGSZ), torch.zeros(0, IMGSZ, IMGSZ)]
+    for i in range(3):
+        masks[0][i, 10 + 20 * i:25 + 20 * i, 20:40] = 1
+    masks[1][0, 30:50, 10:50] = 1
+    labels = [torch.tensor([0, 1, 1]), torch.tensor([2]), torch.zeros(0, dtype=torch.long)]
+    m.eomt.set_attn_mask_probs([1.0] * m.config.num_blocks)
+
+    def run():
+        torch.manual_seed(1)
+        with torch.no_grad():
+            return m(x, mask_labels=masks, class_labels=labels)
+
+    plain, calls = run(), []
+    own = m.eomt.get_loss_dict
+    m.eomt.get_loss_dict = lambda g, *a, **k: calls.append((g.shape[1], k.get("indices"))) or own(g, *a, **k)
+    m.eomt.denoise = DenoisingQueries(m.config, 2)  # fewer than the first photo's instances
+    noisy = run()
+    for k in ("masks_queries_logits", "class_queries_logits", "query_embed", "photo_embed", "quality_logits"):
+        assert noisy[k].shape == plain[k].shape
+        torch.testing.assert_close(noisy[k], plain[k], atol=2e-5, rtol=2e-5)
+    layers = m.config.num_blocks + 1
+    assert [n for n, _ in calls] == [m.config.num_queries] * layers + [2] * layers  # each prediction, theirs apart
+    pairs = calls[-1][1]
+    assert [len(src) for src, _ in pairs] == [2, 1, 0] and len(set(pairs[0][1].tolist())) == 2
+    assert noisy["loss"] > plain["loss"]
+    m(x, mask_labels=masks, class_labels=labels)["loss"].backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in m.eomt.denoise.parameters())
+    assert "eomt.denoise.classes.weight" in m.state_dict()
+    alone = m.eval()(x)  # to predict: not used
+    m.eomt.denoise = None
+    assert torch.equal(m(x)["masks_queries_logits"], alone["masks_queries_logits"])
+
+
+def test_no_checkpoint_to_predict_with_keeps_the_denoising_queries(tmp_path):
+    from test_augment import _mini_coco
+
+    from eomt.engine.train import check_train, train
+    from eomt.serialization import load_model
+
+    img_dir, jf = _mini_coco(tmp_path)
+    kw = dict(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, pretrained=False)
+    run = train(**kw, val_images=str(img_dir), val_json=str(jf), batch=2, nominal_batch=2, workers=0, device="cpu", amp=False,
+                seed=0, optim={"warmup_steps": (1, 1)}, model={"denoising_queries": 4}, project=str(tmp_path), name="d")
+    keys = {n: set(torch.load(run[n], weights_only=True)["model"]) for n in ("last", "best", "final")}
+    extra = {k for k in keys["last"] if k.startswith("eomt.denoise.")}
+    assert len(extra) == 6 and keys["last"] - extra == keys["best"] == keys["final"]
+    for ema in (False, True):
+        assert load_model(run["last"], device="cpu", ema=ema).eomt.denoise is None
+    for bad in ({"family": "detect"}, {"multiview": {}, "init_weights": run["best"]}):
+        with pytest.raises(ValueError, match="denoising_queries"):
+            check_train(**kw, model={"denoising_queries": 4}, **bad)

@@ -55,7 +55,8 @@ def _rows(run):
         return [{k: v for k, v in r.items() if k.startswith("val/")} for r in csv.DictReader(f)]
 
 
-@pytest.mark.parametrize("how", [{"workers": 2, "seed": 3}, {"workers": 0, "seed": 0, "rect": True}])
+@pytest.mark.parametrize("how", [{"workers": 2, "seed": 3, "model": {"denoising_queries": 3}},
+                                 {"workers": 0, "seed": 0, "rect": True}])
 def test_a_run_cut_in_the_middle_of_an_epoch_ends_as_one_that_was_not(kw, tmp_path, monkeypatch, how):
     whole = T.train(**{**kw, "save_minutes": None}, **how, name="whole")
     save = T.save_checkpoint
