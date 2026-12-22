@@ -13,7 +13,8 @@ import yaml
 from PIL import Image
 from torchvision import tv_tensors
 
-from eomt.data import AugConfig, CocoDetection, CocoInstanceSeg, TrainAugment, build_train_transform
+from eomt.data import (AugConfig, CocoDetection, CocoInstanceSeg, CocoValImages, TrainAugment, build_train_transform,
+                       init_worker)
 from eomt.data.transforms import _MEAN, _STD, build_val_transform
 
 # every photometric / sensor op off: geometry tests then compare pure colours
@@ -645,8 +646,8 @@ def test_close_ups_of_small_instances_happen_in_the_dataset(tmp_path):
         assert (on.transform.last_info["mode"], on.transform.last_info["focus"]) == ("zoom", 1)
 
 
-class _Threads(torch.utils.data.Dataset):
-    """The threads of the process that made each item of ``ds``."""
+class _Worker(torch.utils.data.Dataset):
+    """What each item of ``ds`` leaves the process that made it with: its threads and its private memory (MB)."""
 
     def __init__(self, ds):
         self.ds = ds
@@ -656,16 +657,70 @@ class _Threads(torch.utils.data.Dataset):
 
     def __getitem__(self, i):
         self.ds[i]
-        return len(os.listdir("/proc/self/task"))
+        with open("/proc/self/smaps_rollup") as f:
+            private = next(int(line.split()[1]) for line in f if line.startswith("Private_Dirty"))
+        return len(os.listdir("/proc/self/task")), private / 1024
+
+    def run(self):
+        loader = torch.utils.data.DataLoader(self, batch_size=None, num_workers=1, multiprocessing_context="fork",
+                                             worker_init_fn=init_worker)
+        return [(int(n), float(mb)) for n, mb in loader]
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="counts threads in /proc")
+linux_only = pytest.mark.skipif(not os.path.exists("/proc/self/smaps_rollup"), reason="reads /proc")
+
+
+@linux_only
 def test_a_data_worker_wakes_no_blas_threads(tmp_path):
     """numpy's BLAS splits a large product over every CPU, in every worker, and its threads keep spinning after it."""
     img_dir, jf = _mini_coco(tmp_path)
     ds = CocoInstanceSeg(img_dir, jf, 644, aug={"rotate_prob": 1.0, "perspective_prob": 1.0})
-    loader = torch.utils.data.DataLoader(_Threads(ds), batch_size=1, num_workers=1, multiprocessing_context="fork")
-    assert max(int(n) for n in loader) <= 4  # the worker's own, its queue's
+    assert max(threads for threads, _ in _Worker(ds).run()) <= 4  # the worker's own, its queue's
+
+
+@linux_only
+def test_a_data_worker_does_not_copy_the_annotations(tmp_path):
+    """Reading the photos of an epoch leaves the worker's own memory where it was: the annotations stay shared, also
+    through its garbage collections (unpickling the photos' annotations sets off a full one here)."""
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    for i in range(200):
+        Image.new("RGB", (16, 16), (i, 80, 80)).save(img_dir / f"{i}.png")
+    square = [[2, 2, 12, 2, 12, 12, 2, 12]]
+    note = {"text": "x" * 40, "tags": list(range(300, 330))}  # an annotation's own fields, read by nobody
+    anns = [{"id": k + 1, "image_id": k % 200, "category_id": 1, "iscrowd": int(k % 200 != k), "bbox": [2, 2, 10, 10],
+             "area": 100, "segmentation": square, "note": note} for k in range(40_000)]
+    jf = tmp_path / "many.json"
+    jf.write_text(json.dumps({"images": [{"id": i, "file_name": f"{i}.png", "width": 16, "height": 16} for i in range(200)],
+                              "categories": [{"id": 1, "name": "object"}], "annotations": anns}))
+    ds = CocoInstanceSeg(img_dir, jf, 28, aug=_cfg())
+    private = [mb for _, mb in _Worker(ds).run()]
+    # 20 MB of its own from the first photo to the last; 100 with a full collection of the index's 40,000 annotations
+    assert private[-1] - private[0] < 45, private[::20]
+
+
+def test_a_dataset_goes_to_a_spawned_worker_without_its_index(tmp_path):
+    import copy
+    import pickle
+    from multiprocessing import context
+
+    img_dir, jf = _mini_coco(tmp_path)
+    for ds in (CocoInstanceSeg(img_dir, jf, 64, aug=_cfg()), CocoDetection(img_dir, jf, 64, aug=_cfg()),
+               CocoValImages(img_dir, jf, 64)):
+        assert copy.copy(ds).coco is ds.coco and pickle.loads(pickle.dumps(ds)).coco is not None
+        context.set_spawning_popen(object())  # what multiprocessing does while it starts a process
+        try:
+            there = pickle.loads(pickle.dumps(ds))
+        finally:
+            context.set_spawning_popen(None)
+        assert there.coco is None and ds.coco is not None
+        for i in (0, -1):
+            torch.manual_seed(0)
+            here = ds[i]
+            torch.manual_seed(0)
+            assert all(torch.equal(a, b) for a, b in zip(here, there[i]) if torch.is_tensor(a))
+        with pytest.raises(IndexError):
+            there[len(there)]
 
 
 def test_custom_transform_is_still_honoured(tmp_path):

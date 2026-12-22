@@ -50,7 +50,8 @@ from ..config import (
     check_score,
     normalize_loss_weights,
 )
-from ..data import CocoDetection, CocoInstanceSeg, CocoSubjectSets, CocoValImages, collate_sets, collate_train
+from ..data import (CocoDetection, CocoInstanceSeg, CocoSubjectSets, CocoValImages, collate_sets, collate_train,
+                    init_worker)
 from ..data.coco import _attr_label
 from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig, build_val_transform
@@ -1167,7 +1168,7 @@ def train(
         **loader_kw, num_workers=workers, generator=loader_rng,
         collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda",
         persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None,
-        timeout=LOADER_TIMEOUT if workers > 0 else 0,
+        timeout=LOADER_TIMEOUT if workers > 0 else 0, worker_init_fn=init_worker,
     )
     val_size = vcfg.imgsz or imgsz
     fixed = CocoSubjectSets.read_sets(mv.val_sets) if mv is not None and mv.val_sets else None

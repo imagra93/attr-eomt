@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import gc
 import io
 import math
+import multiprocessing
+import pickle
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -394,11 +397,67 @@ def _build_attribute_maps(coco, only: list[str] | dict | None = None, *, cat2con
     return specs, id_maps
 
 
-def _nonempty_rles(coco, anns: list) -> tuple[list, list]:
-    """The annotations whose mask has a pixel, and their RLEs (the pixel count is read from the RLE: nothing decoded)."""
+class PhotoRecords:
+    """One record per photo, pickled one after the other into one byte array: what the data workers read.
+
+    A forked worker shares its parent's memory until either writes to it, and reading a Python object writes to it (its
+    reference count). So an index of Python objects, as pycocotools' is, ends up copied into every worker, page by page,
+    as the photos go by: gigabytes each with a large annotation file. An array has one reference count for all its bytes:
+    they stay shared, and a worker unpickles the photo it needs (some 0.1 ms)."""
+
+    def __init__(self, records):
+        buf, ends = bytearray(), [0]
+        for record in records:
+            buf += pickle.dumps(record, protocol=pickle.HIGHEST_PROTOCOL)
+            ends.append(len(buf))
+        self._bytes, self._ends = np.frombuffer(buf, np.uint8), np.array(ends)
+
+    def __len__(self) -> int:
+        return len(self._ends) - 1
+
+    def __getitem__(self, i: int):
+        i = range(len(self))[i]  # a negative index too; IndexError past the end
+        return pickle.loads(self._bytes[self._ends[i]:self._ends[i + 1]])
+
+
+def init_worker(_worker_id: int = 0) -> None:
+    """``worker_init_fn`` of every data loader here: the objects a forked worker inherits stay out of its garbage
+    collections. One full collection visits, and so copies, all of them (see :class:`PhotoRecords`)."""
+    gc.freeze()
+
+
+class _FromRecords:
+    """A dataset whose items are read from :class:`PhotoRecords` (``self._records``: per photo, its image entry and its
+    annotations) and not from its COCO index (``self.coco``), which only the main process uses: a worker that is started
+    afresh (macOS, Windows, Python 3.14) gets the dataset without it."""
+
+    def _pack(self, annotations: bool = True) -> None:
+        self._records = PhotoRecords((self.coco.imgs[i], self.coco.imgToAnns.get(i, []) if annotations else [])
+                                     for i in self.ids)
+
+    def __getstate__(self) -> dict:
+        starting_a_process = multiprocessing.context.get_spawning_popen() is not None  # and not a copy, or a file
+        return {**self.__dict__, "coco": None} if starting_a_process else self.__dict__
+
+
+def _ann_rle(ann: dict, info: dict) -> dict:
+    """The RLE of an annotation of the photo ``info`` (pycocotools' ``annToRLE``, without its index)."""
     from pycocotools import mask as mask_utils
 
-    rles = [coco.annToRLE(a) for a in anns]
+    seg = ann["segmentation"]
+    if isinstance(seg, list):  # polygons: the parts of one instance
+        return mask_utils.merge(mask_utils.frPyObjects(seg, info["height"], info["width"]))
+    if isinstance(seg["counts"], list):  # an uncompressed RLE
+        return mask_utils.frPyObjects(seg, info["height"], info["width"])
+    return seg
+
+
+def _nonempty_rles(anns: list, info: dict) -> tuple[list, list]:
+    """The annotations of the photo ``info`` whose mask has a pixel, and their RLEs (the pixel count is read from the
+    RLE: nothing decoded)."""
+    from pycocotools import mask as mask_utils
+
+    rles = [_ann_rle(a, info) for a in anns]
     area = mask_utils.area(rles) if rles else []
     keep = [i for i, a in enumerate(area) if a > 0]
     return [anns[i] for i in keep], [rles[i] for i in keep]
@@ -462,7 +521,7 @@ class _InstanceWeights:
         return np.array([freq.get(k, common) ** (-power) for k in keys], dtype=np.float64)
 
 
-class CocoInstanceSeg(_InstanceWeights, Dataset):
+class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
     """COCO instance segmentation -> ``(pixel_values, masks, class_labels)``.
 
     Each item is an augmented, ImageNet-normalized square tensor plus a stack of
@@ -526,6 +585,7 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
             for i in self.coco.getImgIds()
             if keep_empty or len(self.coco.getAnnIds(imgIds=i, iscrowd=False)) > 0
         ]
+        self._pack()
         self._init_weights()
         # ``transform`` replaces the built-in pipeline (any ``(image, masks) -> (image, masks)`` callable, e.g. a
         # torchvision v2 ``Compose``); by default :class:`TrainAugment` built from ``self.aug``.
@@ -556,11 +616,10 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
         """Decode one sample *before* augmentation: ``(image_tv, masks_tv, class_t, attr_t, rarity_keys)``."""
         from torchvision import tv_tensors
 
-        img_id = self.ids[idx]
-        info = self.coco.loadImgs(img_id)[0]
+        info, anns = self._records[idx]
         img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
 
-        anns, rles = _nonempty_rles(self.coco, self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id, iscrowd=False)))
+        anns, rles = _nonempty_rles([a for a in anns if not a["iscrowd"]], info)
         masks = _decode_into(rles, rles[0]["size"]) if rles else None  # (N, H, W) uint8 at original resolution
         classes, keys = [], []
         attrs: dict[str, list] = {s.name: [] for s in self.aux_specs}
@@ -660,7 +719,7 @@ class CocoInstanceSeg(_InstanceWeights, Dataset):
         return image_t, masks_t.float(), class_t, attr_t
 
 
-class CocoDetection(_InstanceWeights, Dataset):
+class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
     """COCO object detection -> ``(pixel_values, boxes, class_labels, attrs)``.
 
     The detection counterpart to :class:`CocoInstanceSeg` for ``family="detect"``.
@@ -709,6 +768,7 @@ class CocoDetection(_InstanceWeights, Dataset):
             for i in self.coco.getImgIds()
             if len(self.coco.getAnnIds(imgIds=i, iscrowd=False)) > 0
         ]
+        self._pack()
         self._init_weights()
         self.transform = transform or TrainAugment(imgsz, self.aug)
         self._fallback_transform = build_val_transform(imgsz)
@@ -728,11 +788,10 @@ class CocoDetection(_InstanceWeights, Dataset):
     def __getitem__(self, idx: int):
         from torchvision import tv_tensors
 
-        img_id = self.ids[idx]
-        info = self.coco.loadImgs(img_id)[0]
+        info, anns = self._records[idx]
+        anns = [a for a in anns if not a["iscrowd"]]
         img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
 
-        anns = self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id, iscrowd=False))
         boxes, classes, keys = [], [], []
         attrs: dict[str, list] = {s.name: [] for s in self.aux_specs}
         rarity_spec = self._rarity[0] if self._rarity is not None else None
@@ -801,7 +860,7 @@ class CocoDetection(_InstanceWeights, Dataset):
         return image_t, self._norm_cxcywh(boxes_t), class_t, attr_t
 
 
-class CocoValImages(Dataset):
+class CocoValImages(_FromRecords, Dataset):
     """COCO images for evaluation -> ``(pixel_values, image_id, orig_w, orig_h, meta)``.
 
     Ground-truth annotations are read from the JSON by ``COCOeval`` directly, so
@@ -847,13 +906,13 @@ class CocoValImages(Dataset):
                 )
             )
         self.ids = sorted(self.coco.getImgIds())
+        self._pack(annotations=False)
 
     def __len__(self) -> int:
         return len(self.ids)
 
     def __getitem__(self, idx: int):
-        img_id = self.ids[idx]
-        info = self.coco.loadImgs(img_id)[0]
+        img_id, (info, _) = self.ids[idx], self._records[idx]
         img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         orig_w, orig_h = img.size
         if self.raw:

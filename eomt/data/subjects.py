@@ -47,7 +47,8 @@ import torch
 from PIL import Image
 
 from ..preprocess import open_image
-from .coco import CocoInstanceSeg, _attr_ignored, _attr_label, _attr_tensor, _decode_into, _follow_aug, _nonempty_rles
+from .coco import (CocoInstanceSeg, PhotoRecords, _attr_ignored, _attr_label, _attr_tensor, _decode_into, _follow_aug,
+                   _nonempty_rles)
 from .transforms import _MEAN, _PROB_FIELDS, _STD, AugConfig, TrainAugment, _coin, _fraction, _mass, _rand, _randint, _uniform
 
 #: ``supervision`` of an image -> the weight of its unmatched queries' "no object" loss
@@ -119,7 +120,7 @@ class SubjectSetConfig:
 
 class _Occluder:
     """Lays a band cut from another photo of the dataset across part of an instance (the ``occluded`` case). Needs
-    ``coco``, ``ids``, ``img_dir`` and the normalisation ``_mean`` / ``_std`` of the dataset it is mixed into."""
+    ``_records``, ``img_dir`` and the normalisation ``_mean`` / ``_std`` of the dataset it is mixed into."""
 
     def _occlude(self, img: torch.Tensor, masks: torch.Tensor, tf: TrainAugment, cover=(0.3, 0.7), n_inst=None):
         """Lay a band cut from another photo across part of one instance (a pole, an arm): its pixels and
@@ -151,7 +152,7 @@ class _Occluder:
 
     def _patch(self, h: int, w: int) -> torch.Tensor:
         """A normalized ``(3, h, w)`` patch cut from another photo of the dataset, at a random scale."""
-        info = self.coco.loadImgs(self.ids[_randint(0, len(self.ids) - 1)])[0]
+        info = self._records[_randint(0, len(self._records) - 1)][0]
         photo = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         pw, ph = photo.size
         k = min(pw / w, ph / h) * _uniform((0.3, 1.0))
@@ -198,7 +199,10 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
         self._members: dict = {}
         self._linked: dict[int, set] = {}
         self._supervision: dict[int, str] = {}
-        self._inst_code: dict = {}  # (subject, instance_id as text) -> int id
+        # the instance ids as non-negative ints: (subject, instance_id as text) -> code, and per photo the codes of its own
+        # (the data workers read those: see PhotoRecords)
+        codes: dict[tuple, int] = {}
+        photo_codes: list[dict[str, int]] = [{} for _ in self.ids]
         for i, img_id in enumerate(self.ids):
             info = self.coco.loadImgs(img_id)[0]
             sup = info.get("supervision", "full")
@@ -210,8 +214,12 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
                 continue
             self._members.setdefault(subject, []).append(i)
             anns = self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id, iscrowd=False))
-            self._linked[i] = {self._instance_code(subject, a["instance_id"]) for a in anns
-                               if a.get("instance_id") is not None}
+            for a in anns:
+                if a.get("instance_id") is not None:  # a JSON number or string: 7 and "7" are the same id
+                    text = str(a["instance_id"])
+                    photo_codes[i][text] = codes.setdefault((subject, text), len(codes))
+            self._linked[i] = set(photo_codes[i].values())
+        self._codes = PhotoRecords(photo_codes)
         self._subject_of = {i: s for s, m in self._members.items() for i in m}
         self.anchors = [i for i in sorted(self._subject_of) if self._supervision[i] != "none"]
         if not self.anchors:
@@ -300,10 +308,6 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
             return [self.ids[g[0]] for g in self._groups]
         return [self.ids[a] for a in self.anchors]
 
-    def _instance_code(self, subject, instance_id) -> int:
-        """The ``instance_id`` of an annotation of ``subject`` as a non-negative int (a JSON number or string)."""
-        return self._inst_code.setdefault((subject, str(instance_id)), len(self._inst_code))
-
     def __getitem__(self, i: int) -> dict:
         if self.seed is None:
             return self._make_set(i)
@@ -366,11 +370,10 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
         from pycocotools import mask as mask_utils
         from torchvision import tv_tensors
 
-        img_id = self.ids[idx]
-        info = self.coco.loadImgs(img_id)[0]
+        info, anns = self._records[idx]
         img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
         w, h = img.size
-        anns, rles = _nonempty_rles(self.coco, self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id)))
+        anns, rles = _nonempty_rles(anns, info)
         crowd = [r for a, r in zip(anns, rles) if a.get("iscrowd")]
         if self._supervision[idx] == "none":
             anns, rles = [], []
@@ -379,13 +382,12 @@ class CocoSubjectSets(_Occluder, CocoInstanceSeg):
         masks = _decode_into(rles, (h, w), extra=1)
         if crowd:
             masks[-1] = torch.from_numpy(mask_utils.decode(mask_utils.merge(crowd, intersect=False)))
-        classes, ids = [], []
+        classes, ids, codes = [], [], self._codes[idx]
         attrs: dict[str, list] = {s.name: [] for s in self.aux_specs}
         for ann in anns:
             cls = self.cat2contig[ann["category_id"]]
             classes.append(cls)
-            ids.append(-1 if ann.get("instance_id") is None
-                       else self._instance_code(info["subject_id"], ann["instance_id"]))
+            ids.append(-1 if ann.get("instance_id") is None else codes[str(ann["instance_id"])])
             for spec in self.aux_specs:
                 attrs[spec.name].append(_attr_label(spec, self._attr_id_maps, ann.get("attributes") or {}, cls))
         image_tv = tv_tensors.Image(torch.from_numpy(np.array(img)).permute(2, 0, 1))

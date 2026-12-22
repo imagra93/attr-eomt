@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch.utils.data import DataLoader
 
-from ..data import collate_val
+from ..data import collate_val, init_worker
 from ..matcher import link_probabilities, mask_boxes
 from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
 from ..progress import progress
@@ -39,7 +39,8 @@ LOADER_TIMEOUT = 900
 
 def _loader(ds, batch_size: int, num_workers: int, collate_fn) -> DataLoader:
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_fn,
-                      pin_memory=torch.cuda.is_available(), timeout=LOADER_TIMEOUT if num_workers > 0 else 0)
+                      pin_memory=torch.cuda.is_available(), timeout=LOADER_TIMEOUT if num_workers > 0 else 0,
+                      worker_init_fn=init_worker)
 
 
 def amp_dtype(device, amp: bool):
@@ -931,7 +932,7 @@ def evaluate_sets(
     indexed = _Indexed(sets_ds)
     mine = shard_groups(indexed, [sets_ds.subject_of_set(i) for i in range(len(sets_ds))])
     loader = DataLoader(mine, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=_only,
-                        timeout=LOADER_TIMEOUT if num_workers > 0 else 0)
+                        timeout=LOADER_TIMEOUT if num_workers > 0 else 0, worker_init_fn=init_worker)
     max_views = sets_ds.sets.max_views
     images, anns, img_group = [], [], {}
     dets: dict[str, list] = {m: [] for m in _MODES}

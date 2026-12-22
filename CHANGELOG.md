@@ -54,6 +54,12 @@ it did):
   - Each mask is warped only where it lands, and an enlargement (a close-up) samples the photo's own pixels in the
     window, once: it no longer enlarges the whole photo and every mask first. 257 -> 78 ms per close-up, 106 -> 83 ms
     for any other sample (644 px, 14 instances per photo, one core of an i9-14900KF).
+- **Data workers no longer copy the annotations**: a forked worker copied the whole index of the annotation file, page by
+  page, as it read it (2.2 GB each over an epoch with 1.5 M instances), and all at once in a full garbage collection.
+  The photos' annotations are packed in one array of bytes that stays shared (`eomt.data.coco.PhotoRecords`), and the
+  workers' collections leave the inherited objects alone (`eomt.data.init_worker`, for a data loader of your own too):
+  8 MB each. A spawned worker (macOS, Windows, Python 3.14) gets the dataset without its index (`dataset.coco` is
+  `None` there).
 
 - **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %
   for S; 8 % for L with 50 instances per photo), 6 % in a multi-view post-training, and slightly less memory. Inference is
