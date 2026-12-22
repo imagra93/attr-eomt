@@ -209,3 +209,36 @@ def test_save_in_bf16_halves_the_weights_and_keeps_what_the_checkpoint_records(t
     w = loaded.model.state_dict()["eomt.class_predictor.weight"]
     assert back.state_dict()["eomt.class_predictor.weight"].dtype == torch.float32
     assert torch.allclose(back.state_dict()["eomt.class_predictor.weight"], w, rtol=1e-2, atol=1e-3)
+
+
+def test_compile_with_torch_builds_the_passes_a_use_makes_and_uncompile_takes_it_back(tmp_path, monkeypatch, capsys):
+    """``compile("torch")``: the same predictions through torch.compile (here its CPU graph capture alone), a warm-up on
+    the inputs asked for, plain PyTorch again after ``uncompile`` and where nothing can be compiled."""
+    from eomt import api
+
+    torch.manual_seed(0)
+    m = EoMT("s", pretrained=False, nc=3, imgsz=112, device="cpu")
+    m.model.rect = True
+    x = torch.randn(3, 3, 84, 112)
+    built = []
+    real = torch.compile
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: built.append(fn) or real(fn, **{**kw, "backend": "eager"}))
+    with torch.no_grad():
+        before = m.model(x)
+        report = m.compile("torch", batch=4)
+        compiled = m.model(x)
+        n = len(built)
+        assert n > len(m.model.eomt.layers) and all(b._compiled_call_impl is not None for b in m.model.eomt.layers)
+        # one photo, and the largest and smallest batch, in each shape of a model of rectangular inputs
+        assert report["passes"] == [(b, *hw) for bs in ((1,), (4, 2)) for hw in ((84, 112), (112, 84), (112, 112)) for b in bs]
+        m.uncompile()
+        assert all(b._compiled_call_impl is None for b in m.model.modules())
+        after = m.model(x)
+    for k in ("class_queries_logits", "masks_queries_logits"):
+        torch.testing.assert_close(compiled[k], before[k])
+        assert torch.equal(after[k], before[k])
+    monkeypatch.setattr(api, "compile_error", lambda dev: "RuntimeError: no Triton here")
+    assert m.compile("torch") == {"passes": [], "build_s": 0.0} and "no Triton here" in capsys.readouterr().out
+    assert len(built) == n and all(b._compiled_call_impl is None for b in m.model.modules())
+    with pytest.raises(ValueError, match="backend"):
+        m.compile("onnx")

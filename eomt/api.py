@@ -22,7 +22,7 @@ from pathlib import Path
 from ._log import LOG
 from .config import INFERENCE_DEFAULTS, SIZES, check_score
 from .data import CocoValImages, load_data_config
-from .device import resolve_device
+from .device import compile_error, resolve_device
 from .model import build_model, check_pretrained, load_pretrained
 from .serialization import (
     download_from_hub,
@@ -494,11 +494,16 @@ class EoMT:
         torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
 
         A service gives the same arguments from its config or environment instead: ``EoMT(path, tensorrt=...)`` or
-        ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model."""
-        if backend != "tensorrt":
-            raise ValueError(f"backend {backend!r}: only 'tensorrt'")
-        from .engine.predict import max_views
-        from .engine.tensorrt import MAX_GAP, MAX_MASK_GAP, install, plan
+        ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model.
+
+        ``backend="torch"`` puts the model's blocks through ``torch.compile`` instead
+        (:meth:`~eomt.model.EoMTModel.compile_blocks`): nothing to install, a smaller gain, the precision of before.
+        It runs those passes once, so the compilation (seconds for each kind) is done here and not at the first photos;
+        any other pass compiles when it comes. Returns the passes run and the seconds they took."""
+        if backend not in ("tensorrt", "torch"):
+            raise ValueError(f"backend {backend!r}: 'tensorrt' or 'torch'")
+        from .engine.predict import max_views, warm_up
+        from .engine.tensorrt import MAX_GAP, MAX_MASK_GAP, EngineShape, install, plan
         from .tta import TTAConfig
 
         m = self.model
@@ -507,16 +512,26 @@ class EoMT:
         set_sizes = tuple(range(2, max_views(m) + 1)) if sets is True else tuple(sets or ())
         if not getattr(m, "xview_cfg", None):  # a single-photo model: no sets to build for
             set_sizes = ()
+        if backend == "torch":
+            self.uncompile()
+            error = compile_error(next(m.parameters()).device)
+            if error is not None:
+                LOG.warning(f"[compile] torch.compile does not work here ({error}): the model runs as before")
+                return {"passes": [], "build_s": 0.0}
+            m.compile_blocks()
+            return warm_up(m, [*plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side),
+                               *(EngineShape(size // m.patch_size * m.patch_size, set_size=k) for k in set_sizes)])
         return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
                        cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
                        max_mask_gap=MAX_MASK_GAP if max_mask_gap is None else max_mask_gap)
 
     def uncompile(self) -> None:
-        """Back to PyTorch for every pass (the engines are released)."""
+        """Back to plain PyTorch for every pass (the engines are released)."""
         from .engine.tensorrt import uninstall
 
         if self._model is not None:
             uninstall(self._model)
+            self._model.uncompile_blocks()
 
     # ------------------------------------------------------------------- info
     def info(self, *, verbose: bool = True) -> dict:

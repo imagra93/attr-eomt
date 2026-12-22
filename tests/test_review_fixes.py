@@ -166,7 +166,7 @@ def test_mal_has_finite_gradients_where_no_object_is_certain(gamma):
 
 
 def test_a_machine_where_torch_compile_cannot_build_is_told_apart(monkeypatch):
-    from eomt.engine.train import _compile_error
+    from eomt.device import compile_error
 
     def compile(fn):  # noqa: A001 - torch.compile's name
         def run(*_):
@@ -174,6 +174,6 @@ def test_a_machine_where_torch_compile_cannot_build_is_told_apart(monkeypatch):
         return run
 
     monkeypatch.setattr(torch, "compile", compile)
-    assert _compile_error(torch.device("cpu")) == "RuntimeError: no Triton here"
+    assert compile_error(torch.device("cpu")) == "RuntimeError: no Triton here"
     monkeypatch.setattr(torch, "compile", lambda fn: fn)
-    assert _compile_error(torch.device("cpu")) is None
+    assert compile_error(torch.device("cpu")) is None

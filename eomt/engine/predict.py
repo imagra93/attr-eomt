@@ -155,6 +155,22 @@ def _forward(model, x, device, amp, **kw):
         return model(x, **kw)
 
 
+@torch.no_grad()
+def warm_up(model, shapes) -> dict:
+    """Run ``model`` on the smallest and largest batch of each of ``shapes`` (:class:`eomt.engine.tensorrt.EngineShape`)
+    in :func:`predict`'s precision, for ``torch.compile`` to build its graphs now. Returns the ``passes`` (photos, height,
+    width) and ``build_s``, the seconds they took."""
+    dev, passes, started = next(model.parameters()).device, [], time.perf_counter()
+    for shape in shapes:
+        for n in sorted(set(shape.batches), reverse=True):
+            sets = {"set_ids": torch.zeros(n, dtype=torch.long)} if shape.set_size else {}
+            _forward(model, torch.zeros(n, 3, *shape.hw, device=dev), dev, "auto", **sets)
+            passes.append((n, *shape.hw))
+    took = round(time.perf_counter() - started, 1)
+    LOG.info(f"[compile] the blocks go through torch.compile: {len(passes)} kinds of pass built in {took:.0f} s")
+    return {"passes": passes, "build_s": took}
+
+
 def _aux_scopes(model) -> dict:
     """The primary-class scope of each class-scoped attribute head: postprocess reports ``ids = -1`` outside it."""
     return {s.name: s.applies_to for s in getattr(model, "aux_specs", []) if s.applies_to is not None}

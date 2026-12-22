@@ -55,6 +55,9 @@ it did):
 - **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
   recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
   of 4 photos at 770 px, about 10 % slower.
+- **`torch.compile` for inference too** (`EoMT.compile("torch")`): the blocks compiled in place, warmed up on the passes
+  the arguments describe (as `compile()` builds TensorRT engines for them). About 15 % less time per photo for L and 25 %
+  for S (batches of 8, 644 px, bf16, RTX 3090), the same precision, nothing to install; `uncompile()` takes it back.
 - **The score of a detection, by name** (`inference.score`, `predict(score=...)`, `match(score=...)`,
   `val(score=...)`; default `quality`, as before: the class probability times the mask score): `class` is the class
   probability alone and `presence` how likely the object is there however good its mask (`2p / (1 + q)` for a model

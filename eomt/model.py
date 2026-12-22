@@ -1308,6 +1308,11 @@ class EoMTModel(nn.Module):
         for m in parts:
             m.compile(dynamic=dynamic)
 
+    def uncompile_blocks(self) -> None:
+        """Take :meth:`compile_blocks` back."""
+        for m in self.modules():
+            m.__dict__.pop("_compiled_call_impl", None)
+
     @torch.no_grad()
     def init_xview(self, loaded=()) -> None:
         """Start every cross-view sublayer as a copy of its block's attention (call after loading weights); those with a

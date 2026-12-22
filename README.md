@@ -410,6 +410,16 @@ not lose to a false one with a neat mask. A threshold tuned for one score does n
 saves it with the model (`inference: {score: presence, conf_thres: 0.5}`); validation and the training of the links
 score with `quality` (`val(score=...)` scores the photos with another).
 
+### `torch.compile`
+
+```python
+m.compile("torch")                       # the blocks through torch.compile; one photo and batches of 2-8 warmed up
+```
+
+About 15 % less time per photo for EoMT-L and 25 % for EoMT-S (batches of 8 at 644 px, bf16, RTX 3090), in the precision
+of before and with nothing to install. The compilation takes from half a minute to a minute, at the call and again in
+each process, so it is for a service or a large folder. TensorRT, next, gains more.
+
 ### TensorRT
 
 ```python
