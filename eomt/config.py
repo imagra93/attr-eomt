@@ -36,6 +36,10 @@ PATCH_SIZE = 14
 #: probability with the predicted IoU taken back out, ``2p / (1 + q)``; for any other model (trained without it, with
 #: the MAL class loss or without the quality head) the class probability.
 SCORES = ("quality", "class", "presence")
+#: ``inference.conf_thres`` of a run config: the threshold that lists what the validation photos have best, fitted at each
+#: validation and saved with the weights.
+AUTO = "auto"
+
 #: The inference settings a run config may save in a checkpoint (``inference:``), with the defaults of predict() /
 #: match() for a checkpoint that saves none.
 INFERENCE_DEFAULTS = {"conf_thres": 0.3, "max_det": 100, "mask_thresh": 0.5, "score": "quality"}

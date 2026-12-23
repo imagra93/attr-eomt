@@ -188,7 +188,7 @@ attributes:                              # which attributes get a head, and how 
 
 train: {epochs: 12, batch: 4, imgsz: 644}
 aug: {min_scale: 0.4, max_scale: 1.6}
-inference: {conf_thres: 0.3}             # saved with the model: the defaults of predict() / match() (also `score`)
+inference: {conf_thres: 0.3}             # saved with the model: the defaults of predict() / match() (also `score`; `auto`: below)
 ```
 
 | section | what it holds (`eomt.engine.train`) |
@@ -381,7 +381,7 @@ its start knew. The average of the two models' weights can keep most of both, at
 ([model soups](https://arxiv.org/abs/2203.05482)). Compare a few shares on validation data of each kind:
 
 ```bash
-python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5 --calibrate   # --calibrate: the links of a multi-view model
+python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5 --calibrate   # --calibrate: fit its thresholds again
 ```
 
 **Frozen blocks**: on a ViT-L, the patch embedding and the first 8 ViT blocks stay frozen by default
@@ -429,7 +429,10 @@ calibrates its links on the detections those settings keep. The mAP ranks by `qu
 
 Every validation counts that decision too: `photo/{f1,precision,recall}` is how well the different labels of each photo
 (the class and the categorical attributes of its instances) are found, whatever their masks, at the `presence` threshold
-of the best F1, `photo/conf`: where to start for `conf_thres`. `val: {best_key: photo/f1}` keeps the best epoch by it.
+of the best F1, `photo/conf`. `val: {best_key: photo/f1}` keeps the best epoch by it, and
+`inference: {score: presence, conf_thres: auto}` saves that threshold with the weights of each epoch, so that `predict()`
+uses it (`subject/conf` when `best_key` is `subject/f1`): the best one depends on the model and its loss, from 0.65 to 0.86
+for five models of the same objects.
 When the validation photos say their subject (`subject_id`), `subject/{f1,precision,recall,conf}` is the same of each
 subject with its photos predicted one by one: every label once, at the score of the photo that shows it best. It is the
 number for an application that lists what a subject has (`best_key: subject/f1`).

@@ -20,7 +20,7 @@ import warnings
 from pathlib import Path
 
 from ._log import LOG
-from .config import INFERENCE_DEFAULTS, SIZES, check_score
+from .config import AUTO, INFERENCE_DEFAULTS, SIZES, check_score
 from .data import CocoValImages, load_data_config
 from .device import compile_error, resolve_device
 from .model import build_model, check_pretrained, load_pretrained
@@ -378,7 +378,8 @@ class EoMT:
                                 fixed=CocoSubjectSets.read_sets(fixed) if fixed else None,
                                 rect=model.rect, patch_size=model.patch_size)
         aux = rc.get("aux") or {}
-        link = {**_inference_kw(model), **{k: v for k, v in (rc.get("inference") or {}).items() if v is not None}}
+        link = {**_inference_kw(model),
+                **{k: v for k, v in (rc.get("inference") or {}).items() if v not in (None, AUTO)}}
         metrics, _ = validate_parts(
             model, parts, device=next(model.parameters()).device, batch=batch, workers=workers, conf_thres=conf_thres,
             max_det=max_det, amp=True, aux_iou_gate=float(aux.get("iou_gate", 0.5)),

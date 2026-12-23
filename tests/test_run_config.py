@@ -74,6 +74,47 @@ def test_the_run_config_picks_the_attributes_that_train_and_how(tmp_path):
         CocoInstanceSeg(img_dir, jf, imgsz=112, attributes={"side": {"flipaware": {"left": "right"}}})
 
 
+def test_conf_thres_auto_is_fitted_on_the_validation_photos(tmp_path):
+    from eomt.engine.train import check_train, train
+    from eomt.serialization import load_raw
+
+    img_dir, jf = _mini_coco(tmp_path)
+    kw = {"train_images": str(img_dir), "train_json": str(jf), "val_images": str(img_dir), "val_json": str(jf), "size": "s",
+          "epochs": 2, "imgsz": 112, "batch": 1, "nominal_batch": 1, "workers": 0, "amp": False, "pretrained": False,
+          "seed": 0, "device": "cpu", "optim": {"ema": False, "warmup_steps": [1, 1], "mask_anneal": False},
+          "project": str(tmp_path / "runs"), "name": "a"}
+    auto = {"score": "presence", "conf_thres": "auto"}
+
+    def fitted(path):
+        ck = load_raw(path)
+        assert ck["run_config"]["inference"] == auto
+        assert ck["inference"] == {"score": "presence", "conf_thres": round(ck["metrics"]["val/photo/conf"], 4)}
+        return ck["inference"]["conf_thres"]
+
+    cut = train(**kw, inference=auto, stop_after_epochs=1)
+    fitted(cut["best"])
+    assert "conf_thres" not in load_raw(cut["last"])["inference"]  # written before the first validation: predict's own
+    res = train(**kw, resume=cut["last"])  # it keeps its run's settings
+    assert 0 < fitted(res["final"]) <= 1
+    assert EoMT(res["final"], device="cpu").model.inference["conf_thres"] == fitted(res["final"])
+
+    from scripts.average import main as average  # the mean of two models has a threshold of its own
+
+    out = str(tmp_path / "mean.pt")
+    average([out, cut["best"], res["final"], "--calibrate", "--device", "cpu", "--workers", "0"])
+    mean = EoMT(out, device="cpu")
+    assert mean.model.inference == {"score": "presence", "conf_thres": round(mean.val(workers=0)["photo/conf"], 4)}
+
+    check_train(**kw, inference=auto)
+    for bad in ({"inference": {"conf_thres": "auto"}}, {"inference": auto, "family": "detect"},
+                {"inference": auto, "val_json": None}):
+        with pytest.raises(ValueError, match="conf_thres: auto"):
+            check_train(**{**kw, **bad})
+    for bad in ("high", 1.5, True):
+        with pytest.raises(ValueError, match="a number from 0 to 1, or auto"):
+            check_train(**kw, inference={"conf_thres": bad})
+
+
 def test_a_run_from_its_yaml_records_it_and_predicts_with_its_inference_settings(tmp_path, monkeypatch):
     from eomt.engine.train import train
 

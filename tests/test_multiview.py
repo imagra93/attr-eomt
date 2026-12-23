@@ -380,11 +380,11 @@ def _init_checkpoint(tmp_path, img_dir, jf, **meta):
     return start, init
 
 
-def _post_train(tmp_path, img_dir, jf, init, name, inference=None, imgsz=112, **multiview):
+def _post_train(tmp_path, img_dir, jf, init, name, inference=None, imgsz=112, epochs=1, **multiview):
     from eomt.engine.train import train
 
     return train(train_images=str(img_dir), train_json=str(jf), val_images=str(img_dir), val_json=str(jf), size="s",
-                 imgsz=imgsz, epochs=1, batch=2, nominal_batch=2, workers=0, device="cpu", amp=False, seed=0,
+                 imgsz=imgsz, epochs=epochs, batch=2, nominal_batch=2, workers=0, device="cpu", amp=False, seed=0,
                  project=str(tmp_path / "runs"), name=name, init_weights=str(init), optim={"ema": False}, inference=inference,
                  multiview={"sets": {"max_views": 3, "sizes": {2: 1.0, 3: 1.0}}, **multiview})
 
@@ -400,6 +400,12 @@ def test_the_links_are_made_of_the_detections_inference_keeps(tmp_path, monkeypa
     res = _post_train(tmp_path, img_dir, jf, init, "kept", inference={"conf_thres": 0.01, "score": "presence"})
     EoMT(res["best"], device="cpu").val(multiview=True, workers=0)
     assert trained and set(trained) == {(0.01, "presence")} and scored == [(0.01, "presence")] * 2
+    # a threshold fitted at each validation: the links of the next epoch are made at it
+    trained.clear(), scored.clear()
+    res = _post_train(tmp_path, img_dir, jf, init, "auto", {"conf_thres": "auto", "score": "presence"}, epochs=2)
+    first, last = (round(float(r["val/photo/conf"]), 4) for r in csv.DictReader(open(tmp_path / "runs/auto/metrics.csv")))
+    assert {c for c, _ in trained} == {0.3, first} and [c for c, _ in scored] == [0.3, first]
+    assert load_model(res["final"], device="cpu").inference == {"conf_thres": last, "score": "presence"}
 
 
 @pytest.mark.parametrize("rect", [False, True])

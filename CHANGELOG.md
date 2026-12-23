@@ -98,14 +98,22 @@ it did):
 - **The average of several checkpoints' weights** (`scripts/average.py OUT WEIGHTS:SHARE ...`,
   `eomt.average_checkpoints`): of a fine-tuned model and the one it started from (WiSE-FT), or of several trainings from
   one start (a model soup), at the cost of one model. A multi-view post-training averages with its start too: it keeps
-  its cross-view attention and its set matcher, and `--calibrate` finds the threshold of its links again. The checkpoint
-  records whose average it is.
+  its cross-view attention and its set matcher. `--calibrate` fits the average's own thresholds on the validation data:
+  its links', and its detections' when its run fits it (`conf_thres: auto`, below). The checkpoint records whose average
+  it is.
 - **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and `metrics.csv`;
   instance family): the different labels of a photo's instances (the class and every categorical attribute) found
   whatever their masks, at the `presence` threshold of the best F1 (`photo/conf`). It is what an application that lists
   the objects of a photo reports, and the mAP of a model can go one way and this the other. `val.best_key: photo/f1`
   keeps the best epoch by it. A validation of sets adds `sets/photo/*` and `sets/subject/*` (what a whole set has), of
   the photos alone and with their set. A label with an attribute nobody annotated is right with any value of it.
+- **The threshold of the best F1, saved with the weights, as an option** (`inference: {score: presence, conf_thres: auto}`):
+  each validation fits it on what its photos have (`photo/conf`, or `subject/conf` when that is the `best_key`), and
+  `best.pt`, `final.pt` and the kept epochs carry it as the default of `predict()`. A fixed one suits one model: the best of
+  five models of the same objects went from 0.65 to 0.86, and four of them, at 0.5, list what a photo has with an F1 4 to
+  5 points lower than at their own. A multi-view post-training starts from its checkpoint's, and its links follow it.
+- **Fix**: `train(resume=...)` without the `inference` section of its run keeps it. The checkpoints written after the resume
+  lost it.
 - **What each subject has, its photos predicted one by one** (`subject/{f1,precision,recall,conf}`; validation photos with
   their `subject_id`, some subject with two): each label once, at the score of the photo that shows it best, against
   those its photos have between them. It is the number of an application that predicts each photo alone and lists what

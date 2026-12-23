@@ -46,6 +46,7 @@ from ..aux_cls import aux_loss, gate_indices, xview_attention_loss
 from ..lora import add_lora, has_lora, merge_state
 from ..matcher import DEFAULT_MATCHER, set_match_loss
 from ..config import (
+    AUTO,
     DEFAULT_IMAGE_SIZE,
     INFERENCE_DEFAULTS,
     PATCH_SIZE,
@@ -705,6 +706,13 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
     return keys
 
 
+def fitted_conf(metrics: Mapping, best_key: str | None = None) -> float | None:
+    """What ``inference.conf_thres: auto`` stands for, from the ``metrics`` of a validation: the ``presence`` of the best F1
+    of what each subject has when that chooses the best epoch (``best_key``), else of what each photo has."""
+    conf = metrics.get("subject/conf" if (best_key or "").startswith("subject/") else "photo/conf", math.nan)
+    return round(conf, 4) if math.isfinite(conf) else None
+
+
 def _check_best_key(key: str, keys: list[str]) -> None:
     """Raise unless ``val.best_key`` is one of ``keys``, the metrics of the run's validation (none: no validation data)."""
     if keys and key not in keys:
@@ -941,7 +949,7 @@ def _rect(rect: bool | None, family: str, train_transform, src: dict | None = No
 
 
 def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect, family, train_transform, epochs,
-              inference, resume, init_weights, pretrained, save_epochs, balance):
+              inference, resume, init_weights, pretrained, save_epochs, balance, val_json):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
     is loaded (:func:`train` and :func:`check_train` alike)."""
     mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
@@ -964,8 +972,16 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
-    if inference and inference.get("score") is not None:
+    inference = inference or {}
+    if inference.get("score") is not None:
         check_score(inference["score"])
+    conf = inference.get("conf_thres")
+    if conf == AUTO:
+        if family == "detect" or inference.get("score") != "presence" or not val_json:
+            raise ValueError("inference.conf_thres: auto is the `presence` that lists what the validation photos have best: "
+                             "it needs `score: presence` and validation data, in the instance family")
+    elif conf is not None and (isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1):
+        raise ValueError(f"inference.conf_thres={conf!r}: a number from 0 to 1, or auto")
     if resume and init_weights:
         raise ValueError("pass either resume (continue a run) or init_weights (warm-start a new run), not both")
     check_pretrained(pretrained)
@@ -997,7 +1013,8 @@ def check_train(**kw) -> dict:
         model=a["model"], optim=a["optim"], aux=a["aux"], val=a["val"], multiview=a["multiview"], aug=a["aug"],
         imgsz=a["imgsz"], imgsz_mix=a["imgsz_mix"], rect=a["rect"], family=a["family"], train_transform=a["train_transform"],
         epochs=a["epochs"], inference=a["inference"], resume=a["resume"],
-        init_weights=a["init_weights"], pretrained=a["pretrained"], save_epochs=a["save_epochs"], balance=a["balance"])
+        init_weights=a["init_weights"], pretrained=a["pretrained"], save_epochs=a["save_epochs"], balance=a["balance"],
+        val_json=a["val_json"])
     if mv is not None and not (a["init_weights"] or a["resume"]):
         raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
     if not (a["init_weights"] or a["resume"]) and a["family"] != "detect":
@@ -1148,7 +1165,7 @@ def train(
     mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
         model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, imgsz=imgsz, imgsz_mix=imgsz_mix,
         rect=rect, family=family, train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
-        init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs, balance=balance)
+        init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs, balance=balance, val_json=val_json)
     world, main = world_size(), is_main()
     if seed is not None:
         _seed_everything(seed + rank())  # DDP copies process 0's initial weights to the others
@@ -1237,10 +1254,21 @@ def train(
             raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
         if train_transform is not None:
             raise ValueError("multiview uses the built-in augmentation: train_transform is not supported")
-        if inference is None:  # the predict defaults the checkpoint was saved with
-            inference = src.get("inference")
+    # the predict defaults saved with the weights: a resume keeps its run's, a multi-view post-training its checkpoint's
+    if inference is None and resume_ckpt is not None:
+        inference = (resume_ckpt.get("run_config") or {}).get("inference") or resume_ckpt.get("inference")
+    elif inference is None and mv is not None:
+        inference = src.get("inference")
+    # a threshold fitted at each validation; until the first one, that of the start (a resume's: its run's last)
+    fit_conf = (inference or {}).get("conf_thres") == AUTO
+    saved_inference = {k: v for k, v in inference.items() if v is not None} if inference else inference
+    if fit_conf:
+        start_inference = (src or {}).get("inference") or {}
+        saved_inference.pop("conf_thres")
+        if start_inference.get("score") == "presence" and start_inference.get("conf_thres") is not None:
+            saved_inference["conf_thres"] = start_inference["conf_thres"]
     # the detections whose links are trained against and scored: those inference keeps
-    link_conf = float((inference or {}).get("conf_thres", INFERENCE_DEFAULTS["conf_thres"]))
+    link_conf = float((saved_inference or {}).get("conf_thres", INFERENCE_DEFAULTS["conf_thres"]))
     link_score = check_score((inference or {}).get("score") or INFERENCE_DEFAULTS["score"])
 
     # --- data
@@ -1576,7 +1604,7 @@ def train(
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
             num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
             norm_mean=net.pixel_mean,
-            norm_std=net.pixel_std, patch_size=net.patch_size, inference=inference, run_config=run_cfg,
+            norm_std=net.pixel_std, patch_size=net.patch_size, inference=saved_inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, rect=net.rect or None, **link,
             **extra,
         ), path)
@@ -1772,6 +1800,13 @@ def train(
             gs = "_gated" if link["link_group_by"] else ""
             if main and math.isfinite(metrics.get(f"sets/match{gs}/thres", float("nan"))):
                 link["match_thres"] = metrics[f"sets/match{gs}/thres"]  # the links' calibration
+            conf = fitted_conf(metrics, best_key) if main and fit_conf else None
+            if conf is not None:
+                saved_inference["conf_thres"] = conf
+                LOG.info(f"[epoch {epoch}] conf_thres {conf}, the presence of the best F1 of what "
+                         f"{'each subject' if best_key.startswith('subject/') else 'each photo'} has, saved with the weights")
+            if fit_conf and mv is not None:  # the links follow it, on every GPU
+                link_conf = float(broadcast(saved_inference.get("conf_thres", link_conf)))
             if tb is not None:
                 tb.log({f"val/{k}": v for k, v in metrics.items()}, epoch)
             if dev.type == "cuda":  # validation's peak, then its cache back to training
