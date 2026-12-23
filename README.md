@@ -607,13 +607,22 @@ same one when it comes back (`max_gap`: for how many frames; by default, the who
 thing only one stays (`same_iou`).
 
 **What is shown** is what the frames say together. The score of an object is the mean of its last 8 (`window`), a frame that
-missed it counts as 0, and it is shown while that reaches `conf_thres`. A dip no longer hides an object, and a mark that one
-frame sees and the next ones do not, such as a reflection that slides over a surface, never shows. On two real models, not
-trained on video, and one real video of 230 frames at `conf_thres: 0.5`: with one of large objects, those that went and came
-back within 10 frames were 24 -> 7; with one of small marks, on a thing that has none, 6 false objects were 1, and none in
-`inventory()`, whose score is by all the frames of the object. On made-up clips with known objects, past their first 5 frames,
-the F1 of the second one was 37.6 -> 38.5 %. The price: a new object is shown a frame or more late. `window=1`: each frame
-by its own score.
+missed it counts as 0 (unless it had left, for half a window or more), and it is shown while that reaches `conf_thres`. A dip
+no longer hides an object, and a mark that one frame hardly sees and the next ones do not, such as a reflection that slides
+over a surface, never shows. On two real models, not trained on video, and one real video of 230 frames at `conf_thres: 0.5`:
+with one of large objects, those that went and came back within 10 frames were 24 -> 10; with one of small marks, on a thing
+that has none, 6 false objects were 1, and none in `inventory()`, whose score is by all the frames of the object. On made-up
+clips with known objects:
+
+| `window` 1 -> 8 | F1 by frame | flicker | F1 of `inventory()` |
+|---|---|---|---|
+| Small marks, a slow camera | 37.6 -> 38.5 | 7.1 -> 5.8 | 32.9 -> 38.9 |
+| Small marks, 4 frames a view | 40.4 -> 40.9 | 14.4 -> 11.7 | 31.3 -> 38.5 |
+| Large objects, a slow camera | 83.3 -> 83.2 | 3.0 -> 1.8 | 82.2 -> 83.3 |
+| Large objects, 4 frames a view | 86.4 -> 84.2 | 7.5 -> 8.2 | 78.6 -> 84.7 |
+
+The price: an object that the model is not sure of is shown some frames late, and with a few frames a second that is much of
+what they last (the last row): there, `window=4`, or 1: each frame by its own score.
 
 An attribute is of the object and not of the frame, so `aux` is what all the frames so far say of it (`average=False`: this
 frame's alone). Which side of its subject a part is on shows from afar and not in a close-up: past 4x of zoom, 27 % of those

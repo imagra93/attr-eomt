@@ -13,7 +13,8 @@ less. Everything else computes what it did.
     9 % by overlap). `max_gap`: for how many frames (default: the whole video).
   - Its attributes (`aux`) are what all the frames so far say of it (`average=False`: each frame's own).
   - What a frame shows is what the last ones say together: the score of an object is the mean of its last 8 (`window`; 1: each
-    frame's own). It blinks less, and what only a frame saw is not shown.
+    frame's own). It blinks less, and what only a frame saw, and was not sure of, is not shown. For a video of a few frames a
+    second, `window=4` or 1.
   - `.inventory()`, of what `track()` returns or of a tracker: the objects of the video, one row for each, with a score by all
     its frames, its attributes and the frames it was in.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.

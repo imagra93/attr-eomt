@@ -441,8 +441,8 @@ class EoMT:
         frames. ``plot=True`` also writes ``<save>/<name>.mp4`` as the results are read. ``max_gap``: the frames an object can
         be away and still be the same one (None: the whole video). ``same_iou``: two finds of a class with that IoU are one
         object, and only one stays (1: both do). ``window``: an object is shown while the mean of its scores in its last
-        ``window`` frames reaches ``conf_thres`` (1: by each frame's own), so that a dip does not hide it and what only a frame
-        saw is not shown. ``average``: the attributes (``aux``) are the object's, by all the frames it was seen in so far
+        ``window`` frames reaches ``conf_thres`` (1: by each frame's own), so that a dip does not hide it and what a frame
+        hardly saw and the next ones did not is not shown. ``average``: the attributes (``aux``) are the object's, by all the frames it was seen in so far
         (False: the frame's own). ``conf_thres`` / ``max_det`` / ``mask_thresh`` / ``score`` / ``imgsz`` as in
         :meth:`predict`; ``draw`` options: ``alpha``, ``show_scores``."""
         from .engine.video import track as _track

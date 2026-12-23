@@ -44,6 +44,8 @@ _ALIKE, _AGREE, _THERE, _RECENT, _KNOWN = 0.5, 0.5, 0.3, 30, 0.2
 _FADE = 0.9
 #: With a ``window``, the finds over this share of ``conf_thres`` count for the score of an object, though they show nothing.
 _LOW = 0.2
+#: How much of a score of 0 a new object starts with: at a ``conf_thres`` of 0.5, one frame at 0.75 shows it at once.
+_DOUBT = 0.5
 #: The overlaps are measured on masks of about this many pixels a side.
 _GRID = 320
 
@@ -69,9 +71,10 @@ class _Object:
     best: tuple[float, int] = (-1.0, -1)
 
     def add(self, frame: int, shape: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray], score: float, window: int) -> None:
-        """Seen again. The frames that missed it count as a score of 0, as far as half a window of them: it blinked, or it
-        is not there at all; one that left the frame and comes back has not to earn all of it again."""
-        missed = min(frame - self.last - 1, window // 2) if self.seen else 0
+        """Seen again. The frames that missed it count as a score of 0: it blinks, or it is not there at all. From half a
+        window of them on, it had left, and they say nothing of it."""
+        missed = frame - self.last - 1 if self.seen else 0
+        missed = missed if missed < window // 2 else 0
         self.scores = [*self.scores, *[0.0] * missed, score][-window:]
         self.total = self.total[0] + score, self.total[1] + missed + 1
         self.best = max(self.best, (score, frame), key=lambda b: b[0])
@@ -82,10 +85,10 @@ class _Object:
         self.seen, self.last, self.shape = self.seen + 1, frame, shape
 
     def score(self, window: int, whole: bool = False) -> float:
-        """How likely it is there: the mean of its last ``window`` scores (``whole``: of all of them), and while they are
-        fewer, with one more of 0, so that what one frame saw has to be seen again."""
+        """How likely it is there: the mean of its last ``window`` scores (``whole``: of all of them). While they are fewer,
+        ``_DOUBT`` of a 0 counts with them: what one frame was not sure of has to be seen again. A whole 0 for ``whole``."""
         total, n = self.total if whole else (sum(self.scores), len(self.scores))
-        return total / (n if n >= window else n + 1)
+        return total / (n if n >= window else n + (1.0 if whole else _DOUBT))
 
     def attribute(self, name: str, values: int) -> np.ndarray:
         """Its probabilities, by all the frames it was seen in: their geometric mean, so that a frame that is sure counts and
@@ -255,10 +258,11 @@ class Tracker:
     A model trained on video also remembers from one frame to the next, and flickers less; one of photos looks at each frame
     as at a photo, and its objects are told apart all the same.
 
-    ``window``: a frame shows an object if the mean of its scores in its last ``window`` frames (and one more of 0 while they
-    are fewer) reaches ``conf_thres``; ``scores`` is that mean. So a dip does not hide it, and what one frame took for an object and the next
-    ones do not, as a reflection that slides over a surface, is never shown; a new object waits for a frame or some (at 0.5,
-    two if it scores over 0.75). 1: each frame's own score. :meth:`inventory`: the objects of the video, once each.
+    ``window``: a frame shows an object if the mean of its scores in its last ``window`` frames (and half of a 0 while they
+    are fewer) reaches ``conf_thres``; ``scores`` is that mean. So a dip does not hide it, and what a frame hardly took for an
+    object and the next ones do not, as a reflection that slides over a surface, is never shown; a new object waits for
+    another frame if the first was not sure (at 0.5: it scored under 0.75). A frame that misses it counts as 0, but not once it
+    has been away for half a window. 1: each frame's own score. :meth:`inventory`: the objects of the video, once each.
 
     ``max_gap``: the frames an object can be away and still be the same one (None: the whole video). ``same_iou``: two finds of
     a class with that IoU are one object, and only one stays (1: both do). ``average``: the categorical attributes (``aux``)

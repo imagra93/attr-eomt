@@ -289,22 +289,24 @@ def test_an_object_is_shown_by_what_its_frames_say_together():
         _, who = objects.take(found, found, here[:n], mark[:n], scores=[score] * n, sure=0.5)
         return objects.show(who, 0.5)
 
-    assert frame(0.9) == ([], [], [])  # one frame alone: 0.9 / 2
-    assert frame(0.9) == ([0], [0], [pytest.approx(0.6)])
-    assert frame(0.3) == ([0], [0], [pytest.approx(2.1 / 4)])  # a dip does not hide it
+    assert frame(0.6) == ([], [], [])  # one frame that was not sure: 0.6 / 1.5
+    assert frame(0.9) == ([0], [0], [pytest.approx(1.5 / 2.5)])
+    assert frame(0.3) == ([0], [0], [pytest.approx(1.8 / 3.5)])  # a dip does not hide it
     assert frame(None) == ([], [], [])
     assert frame(0.9)[2] == [pytest.approx((0.9 + 0.3 + 0 + 0.9) / 4)]  # the frame that missed it counts, and the first is out
     for _ in range(50):
         frame(None)
-    assert frame(0.9)[2] == []  # away: half the window, no more
-    assert frame(0.9)[2] == [] and frame(0.9)[2] == [pytest.approx(2.7 / 4)]
+    assert frame(0.9)[2] == [pytest.approx((0.3 + 0 + 0.9 + 0.9) / 4)]  # it had left: what did not see it then says nothing
     o = objects.objects[0]
     assert (o.number, o.first, o.shown, o.best[0]) == (0, 1, 4, 0.9) and len(objects.objects) == 1
+    assert o.score(4) == pytest.approx(2.1 / 4) and o.score(4, whole=True) == pytest.approx((0.6 + 0.9 + 0.3 + 0 + 0.9 + 0.9) / 6)
     # what was never shown is forgotten, and so is the place of what left long ago; not who that was
     objects.take([1], [1], here, mark, scores=[0.2], sure=0.5)
     for _ in range(40):
         frame(None)
-    assert objects._known == [0] and objects.objects[0].shape is None and frame(0.9)[0] == []
+    assert objects._known == [0] and objects.objects[0].shape is None and frame(0.9)[1] == [0]
+    objects = _Objects(window=4)
+    assert frame(0.8) == ([0], [0], [pytest.approx(0.8 / 1.5)])  # one that was sure is enough
     # a find of a low score takes what the others leave
     one, two = _mask(2, 2, 8, 8), _mask(12, 12, 18, 18)
     a = torch.tensor([[1.0, 0, 0], [1.0, 0, 0]])
