@@ -276,7 +276,7 @@ DETECT_LOSS_WEIGHTS: dict = {
     "l1_weight": 5.0,
     "giou_weight": 2.0,
     # The maps the boxes come from (:func:`eomt.model.map_boxes`), learned from the boxes (DetectionLoss.loss_maps).
-    "map_weight": 5.0,
+    "map_weight": 2.0,
     # Box-quality head, as the masks': predicts each matched query's box IoU (BCE); the score is class x predicted IoU.
     "quality_weight": 2.0,
 }

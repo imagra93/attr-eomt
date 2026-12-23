@@ -232,10 +232,11 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
   and columns on where the box spans them, off elsewhere, BoxInst's projection loss). The box is the one around what the
   map marks, its L1 and GIoU errors teach the map too, and the pixel-detail branch is sampled inside it. Early in the
   training the map also masks the query's attention, annealed away as the masks' is. Before, a box came out of a
-  regression head alone, which needs a very long training. S from `pretrained: coco`, 4,000 photos, 8 epochs, one seed:
-  box mAP 0.06 -> 0.32 on one dataset, where a model trained with the masks of the same photos has 0.35, and what each
-  photo has (`photo/f1`) is a tie, 0.83; 0.03 -> 0.32 on photos of COCO (this one before the masked attention, which was
-  worth 0.02 on the other). From DINOv2 that training is too short for either: 0.002 -> 0.015, and 0.014 with masks.
+  regression head alone, which needs a very long training. S from COCO, 4,000 photos, 8 epochs, the mean of two seeds:
+  box mAP 0.06 -> 0.33 on one dataset, where a model trained with the masks of the same photos has 0.35, and what each
+  photo has (`photo/f1`) is a tie, 0.83 and 0.82 (one seed of the first and of the masks'). On photos of COCO, 0.03 ->
+  0.32 (one seed, before the last changes). From DINOv2 that training is too short, with masks too.
+  - `map_weight` is 2. With 5 the box mAP is 0.004 higher, but the attributes learn later: `photo/f1` 0.76, not 0.83.
   - A checkpoint keeps its own way, and its predictions are the same.
   - From COCO the maps start from that model's mask head.
 - **A box-quality head** (`model.quality_weight`, as the masks'): it predicts each box's IoU, and `score="quality"`, the

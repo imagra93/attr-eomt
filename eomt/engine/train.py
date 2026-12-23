@@ -152,7 +152,7 @@ class ModelConfig:
     near_points: float = 0.0
     l1_weight: float = 5.0
     giou_weight: float = 2.0
-    map_weight: float = 5.0
+    map_weight: float = 2.0
     box_maps: bool = True
     aux_head_layers: int = 2
     aux_head_hidden: int | None = None

@@ -907,7 +907,7 @@ class EoMTEncoder(nn.Module):
                 "loss_giou": float(getattr(config, "giou_weight", 2.0)),
             }
             if self.box_maps:
-                self.weight_dict["loss_map"] = float(getattr(config, "map_weight", 5.0))
+                self.weight_dict["loss_map"] = float(getattr(config, "map_weight", 2.0))
             self.criterion = DetectionLoss(config=config, weight_dict=self.weight_dict)
         else:
             self.upscale_block = ScaleBlock(config)
