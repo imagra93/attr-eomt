@@ -610,6 +610,12 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
         check_train(_run_yaml(tmp_path / "c", model={"detail_upscale": True, "num_upscale_blocks": 3}), model="s")
     with pytest.raises(ValueError, match="must include 2.0"):
         check_train(_run_yaml(tmp_path / "d", model={"detail_fine": True, "fpn_scales": None}), model="s")
+    for key in ("photo/f1", "segm/mAP50", "aux_acc/kind"):  # a head's metric: train() checks it, with the train data
+        assert check_train(path, model="s", val={"best_key": key})["val"]["best_key"] == key
+    with pytest.raises(ValueError, match="not a validation metric of this run .the nearest: segm/mAP"):
+        check_train(path, model="s", val={"best_key": "segn/mAP"})
+    with pytest.raises(ValueError, match="no subject has two val photos"):
+        check_train(path, model="s", val={"best_key": "subject/f1"})
 
 
 def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):

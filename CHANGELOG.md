@@ -149,6 +149,8 @@ it did):
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
 - **Fix**: `check_train` and `scripts/train.py --check` take the settings of the `model` section (`--set model.…`), as the
   training does. The start (a size or a checkpoint) is `check_train`'s second argument, and `model="s"` still says it.
+- **`check_train` and `--check` look for `val.best_key` in the metrics of the validation data**: a wrong one stopped the
+  run once its data and its model were loaded, hours later for a stage that waits for another.
 - **Fix**: `train()` takes `pathlib.Path` objects for its data and its project. It stopped when it wrote `args.yaml`.
 - **Fix**: `5e-5` in a run config or in `--set` is a number: YAML takes it for text for want of a dot (`5.0e-5`), and the
   training stopped when it built the optimizer, once the data and the model were loaded. `check_train` names any other

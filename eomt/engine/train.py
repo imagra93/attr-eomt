@@ -24,10 +24,12 @@ from __future__ import annotations
 import contextlib
 import csv
 import dataclasses
+import difflib
 import hashlib
 import inspect
 import math
 import random
+import re
 import time
 from collections import Counter
 from collections.abc import Mapping
@@ -703,6 +705,14 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
     return keys
 
 
+def _check_best_key(key: str, keys: list[str]) -> None:
+    """Raise unless ``val.best_key`` is one of ``keys``, the metrics of the run's validation (none: no validation data)."""
+    if keys and key not in keys:
+        why = ("no subject has two val photos: `subject_id`" if key.startswith("subject/") and "subject/f1" not in keys else
+               f"the nearest: {', '.join(difflib.get_close_matches(key, keys, 3, 0.0))}")
+        raise ValueError(f"val.best_key {key!r}: not a validation metric of this run ({why})")
+
+
 def _fmt(x, nd: int = 3) -> str:
     return "-" if x is None or x != x else f"{x:.{nd}f}"
 
@@ -969,11 +979,12 @@ def _settings(*, model, optim, aux, val, multiview, aug, imgsz, imgsz_mix, rect,
 
 def check_train(**kw) -> dict:
     """Check a :func:`train` run without training it, in seconds and without a GPU: its keywords, every settings
-    section as :func:`train` checks it (unknown keys, bad values, conflicts), and the files it reads (the data, the
-    checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded). Raises on the first
-    problem, else returns the run's settings as :func:`train` would record them (``args.yaml``) before the data:
-    ``size``, ``family``, ``imgsz`` and ``rect`` (None: the start checkpoint's), ``epochs``, ``save_epochs``, the start (a
-    checkpoint, or a new model's ``pretrained``) and each section."""
+    section as :func:`train` checks it (unknown keys, bad values, conflicts), the files it reads (the data, the
+    checkpoint it starts from, the fixed validation sets; a Hub checkpoint is not downloaded) and that ``val.best_key``
+    is a metric of the validation data. Raises on the first problem, else returns the run's settings as :func:`train`
+    would record them (``args.yaml``) before the data: ``size``, ``family``, ``imgsz`` and ``rect`` (None: the start
+    checkpoint's), ``epochs``, ``save_epochs``, the start (a checkpoint, or a new model's ``pretrained``) and each
+    section."""
     params = inspect.signature(train).parameters
     unknown = sorted(set(kw) - set(params))
     if unknown:
@@ -1001,6 +1012,14 @@ def check_train(**kw) -> dict:
             raise FileNotFoundError(f"{key}: no {'folder' if want_dir else 'file'} {p}")
     if mv is not None and mv.val_sets and not Path(mv.val_sets).is_file():
         raise FileNotFoundError(f"multiview.val_sets: no file {mv.val_sets}")
+    if vcfg.best_key and a["val_images"] and a["val_json"] and not re.search(r"(^|/)aux_", vcfg.best_key):
+        # (an attribute head's metric needs the train data's heads: train() checks it)
+        photos = CocoValImages(a["val_images"], a["val_json"], shared_aux=([], {}))
+        keys = val_metric_keys({"photos": photos}, (), is_detect=a["family"] == "detect", group_by=vcfg.group_by)
+        if mv is not None:
+            keys += set_metric_keys("sets", (), gated=bool(mv.gate),
+                                    groups=group_values(photos.coco, photos.ids, vcfg.group_by))
+        _check_best_key(vcfg.best_key, keys)
     start = None
     for key, prefer in (("resume", "last"), ("init_weights", "best")):
         if a[key] and not is_hf_ref(a[key]):
@@ -1579,8 +1598,7 @@ def train(
     csv_log = _CsvLogger(run_dir / "metrics.csv", csv_fields) if main else None
     best_key = vcfg.best_key or ("sets/segm/mAP_set" if "sets" in val_parts and cross_view else "sets/match/f1"
                                  if "sets" in val_parts else "bbox/mAP" if is_detect else "segm/mAP")
-    if val_keys and best_key not in val_keys:
-        raise ValueError(f"val.best_key {best_key!r}: not a validation metric of this run (e.g. {val_keys[:3]} ...)")
+    _check_best_key(best_key, val_keys)
 
     # --- where a resumed run goes on: the first batch it had not trained on, or the validation it did not finish
     start_step = 0
