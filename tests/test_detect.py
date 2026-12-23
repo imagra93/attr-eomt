@@ -307,7 +307,7 @@ def test_train_predict_and_resave(data, tmp_path):
 
 
 def test_a_checkpoint_from_before_predicts_as_it_did(tmp_path):
-    """Regressed boxes, no box quality, square inputs: what a detect checkpoint of 3.3.0 or earlier says of itself."""
+    """Regressed boxes, no box quality, square inputs: what a detect checkpoint of 3.2.0 or earlier says of itself."""
     m = build_model("s", nc=2, imgsz=112, family="detect", loss_weights={"quality_weight": 0.0})
     ck = wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, task="detect", letterbox=True,
                          loss_weights={k: v for k, v in m.loss_weights.items() if k != "quality_weight"})
