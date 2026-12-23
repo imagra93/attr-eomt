@@ -588,26 +588,53 @@ What is different without masks:
 
 ## Video
 
-A model of photos, trained some more to follow what it finds through a video, for masks and for boxes:
+Any checkpoint follows what it finds through a video, masks or boxes:
 
 ```python
-model = EoMT("runs/train/photos")                       # a model already trained, on photos
-model.train("run.yaml", mode="video", epochs=4, batch=2, video={"frames": 5})   # the same photos; batch counts clips
-
+model = EoMT("runs/train/photos")
 for r in model.track("video.mp4", plot=True):           # a file (pip install "attr-eomt[track]"), a folder or any frames
     r["track_ids"], r["boxes"], r["classes"], r["scores"], r["masks"], r.get("aux")
 tracker = model.tracker()                               # or live, a frame at a time
 result = tracker(frame)                                 # tracker.reset() before another video
 ```
 
-**New, and not measured on real video yet.** For a model of photos on a video there is
-[`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py) (ByteTrack).
+**Who is who** comes from the model itself. What an object's query ends a frame as, the embedding that the class and
+attribute heads read, is the object's mark: each find goes to the object of its class that is most like it, in its embedding
+and its attributes, and that lies where it was a moment ago. So an object that something hid, or that left the frame, is the
+same one when it comes back (`max_gap`: for how many frames; by default, the whole video). Of two finds of a class on the same
+thing only one stays (`same_iou`).
 
-A model of photos predicts each frame on its own, so an object near the threshold flickers and nothing says who is who. A
-model for video starts each query from what it was at the end of the frame before (`propagate`, as
-[VidEoMT](https://github.com/tue-mps/videomt)): an object stays with its query, and its query is its identity. That memory
-is one linear layer which starts at 0, so a model trained on photos predicts the same until it learns to use it. The
-training keeps the checkpoint's architecture, loss weights, attribute heads and `inference` settings, and the first frame
+An attribute is of the object and not of the frame, so `aux` is what all the frames so far say of it (`average=False`: this
+frame's alone). Which side of its subject a part is on shows from afar and not in a close-up: past 4x of zoom, 27 % of those
+answers of an S were wrong frame by frame, and 7 % this way.
+
+On 57 clips made of held-out photos of one dataset (a camera goes in to one part, on to another and back out, so that nearly
+everything leaves the frame and returns; masks, one seed each), of the objects that came back, those with the identity they
+had:
+
+| | by overlap with where it was | by the query that finds it | `track()` |
+|---|---|---|---|
+| L, trained on photos | 9 % | 86 % | **94 %** |
+| S, trained on photos | 10 % | 51 % | **81 %** |
+| S, trained on video | 10 % | 44 % | **90 %** |
+
+Not measured: an object seen again from another side. [`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py)
+is a tracker from outside (ByteTrack) on the same results.
+
+### Training on video
+
+```python
+model.train("run.yaml", mode="video", epochs=4, batch=2, video={"frames": 5})   # the same photos; batch counts clips
+```
+
+**New: it flickers less, and the gain depends on the model.** A model of photos predicts each frame on its own, so an object
+near the threshold comes and goes. A model for video starts each query from what it was at the end of the frame before
+(`propagate`, as [VidEoMT](https://github.com/tue-mps/videomt)). On clips that move as a video of 30 frames a second does, the
+objects found in one of two frames in a row and not in the other went from 5.8 to 3.9 % with S; with L, which flickers half as
+much to begin with, from 2.7 to 2.4 %, with the same F1 (one short training each).
+
+That memory is one linear layer which starts at 0, so a model trained on photos predicts the same until it learns to use it.
+The training keeps the checkpoint's architecture, loss weights, attribute heads and `inference` settings, and the first frame
 of each clip is a photo as before, so that the model goes on predicting photos. In a run config: `train: {mode: video,
 init_weights: ...}` and, for the clips, a `video` section.
 
@@ -632,7 +659,7 @@ The photo's own augmentation (`aug`: scale, crop, flips, colours) is drawn once 
 What a photo cannot show is an object that turns, bends or changes: that takes real video.
 
 Each validation scores the model on fixed clips of `val_clips` (200) of the validation photos, with the memory and
-(`..._alone`) with each frame on its own: `clips/idf1` (objects found, with the right identity: what `best.pt` is the best
+(`..._alone`) with each frame on its own, who is who by the query: `clips/idf1` (objects found, with the right identity: what `best.pt` is the best
 of), `clips/f1`, `clips/kept` (identities kept), `clips/new` (objects found in the frame they enter) and `clips/flicker`
 (objects found in one of two frames in a row and not in the other, the lower the better). The mAP of the photos is there
 too. They are made-up clips: a guide between models, not the result on real video.

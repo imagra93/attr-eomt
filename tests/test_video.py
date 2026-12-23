@@ -11,9 +11,10 @@ from PIL import Image
 
 from eomt import EoMT, check_train
 from eomt.box_loss import box_cxcywh_to_xyxy
+from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.predict import predict_image
-from eomt.engine.video import ClipScores, Tracker, clip_metric_keys, evaluate_clips, track
+from eomt.engine.video import ClipScores, Tracker, _Objects, clip_metric_keys, evaluate_clips, track
 from eomt.loss import match_clips
 from eomt.model import build_model
 from eomt.serialization import save_checkpoint, wrap_checkpoint
@@ -175,33 +176,97 @@ def test_the_tracker_gives_a_frame_what_predict_gives_a_photo(family, data):
     frames = [Image.open(p).convert("RGB") for p in sorted(data[0].iterdir())]
     m = _model(family).eval()  # a memory at 0
     kw = {"conf_thres": 0.0, "max_det": 5}
-    results = list(track(m, frames, verbose=False, **kw))
+    results = list(track(m, frames, verbose=False, same_iou=1, **kw))  # untrained: its finds are all alike
     for t, (r, f) in enumerate(zip(results, frames)):
         p = predict_image(m, f, device="cpu", imgsz=112, **kw)
         assert r["frame"] == t and torch.equal(r["classes"], p["classes"]) and torch.allclose(r["scores"], p["scores"], atol=1e-4)
         assert len(r["track_ids"]) == len(r["classes"]) == len(set(r["track_ids"].tolist()))
-    who = {}  # one identity per query
-    for r in results:
-        for q, i in zip(r["query_idx"].tolist(), r["track_ids"].tolist()):
-            assert who.setdefault(q, i) == i
-    with pytest.raises(ValueError, match="mode='video'"):
-        Tracker(_model(family, propagate=False))
+    if family == "instance":  # the attributes: the frame's, or the object's
+        m = _model(family, aux_heads=[AuxHeadSpec("side", 2, {0: "l", 1: "r"})]).eval()
+        x = [frames[0], frames[1]]
+        own, all_ = (list(track(m, x, verbose=False, same_iou=1, average=v, **kw)) for v in (False, True))
+        assert torch.equal(own[1]["aux"]["side"]["probs"], predict_image(m, x[1], device="cpu", imgsz=112, **kw)["aux"]["side"]["probs"])
+        assert torch.allclose(own[0]["aux"]["side"]["probs"], all_[0]["aux"]["side"]["probs"], atol=1e-3)
+        assert torch.equal(all_[1]["aux"]["side"]["ids"], all_[1]["aux"]["side"]["probs"].argmax(-1))
+    with pytest.raises(ValueError, match="same_iou"):
+        Tracker(m, same_iou=0)
 
 
-def test_an_identity_ends_after_a_gap_and_a_reset_forgets():
-    t = Tracker(_model(), max_gap=2)
-    seen = []
-    for frame, queries in ((0, [4, 9]), (2, [4]), (3, [9]), (4, [4])):
-        t.frame = frame
-        seen.append([t._id(q) for q in queries])
-    assert seen == [[0, 1], [0], [2], [0]]  # 9 was away for 3 frames
+def _mask(x0, y0, x1, y1):
+    m = torch.zeros(20, 20, dtype=torch.bool)
+    m[y0:y1, x0:x1] = True
+    return m
+
+
+def test_an_object_is_known_by_its_embedding():
+    here, there = _mask(1, 1, 8, 8), _mask(11, 11, 18, 18)
+    a, b = torch.tensor([1.0, 0, 0]), torch.tensor([0, 1.0, 0])
+    objects = _Objects()
+    assert objects.take([4, 1], [0, 0], torch.stack([here, there]), torch.stack([a, b])) == ([0, 1], [0, 1])
+    objects.take([], [], torch.zeros(0, 20, 20, dtype=torch.bool), torch.zeros(0, 3))  # both are hidden
+    # they come back at other queries and in other places: who each is, its embedding says
+    assert objects.take([9, 7], [0, 0], torch.stack([here, there]), torch.stack([b, a]))[1] == [1, 0]
+    assert objects.take([9, 7], [0, 1], torch.stack([here, there]), torch.stack([b, a]))[1] == [1, 2]  # a class of its own
+    assert objects.take([5], [0], here[None], torch.tensor([[0, 0, 1.0]]))[1] == [3]  # like none of them
+    lately = _Objects(max_gap=1)
+    for _ in range(2):
+        assert lately.take([4], [0], here[None], a[None])[1] == [0]
+    lately.take([], [], torch.zeros(0, 20, 20, dtype=torch.bool), torch.zeros(0, 3))
+    assert lately.take([4], [0], here[None], a[None])[1] == [1]  # away for longer than max_gap
+
+
+def test_the_attributes_and_the_place_tell_alike_objects_apart():
+    here, there = _mask(1, 1, 8, 8), _mask(11, 11, 18, 18)
+    same = torch.ones(2, 3)
+    left, right = torch.tensor([0.9, 0.1]), torch.tensor([0.1, 0.9])
+    by_attr = _Objects()
+    by_attr.take([0, 1], [0, 0], torch.stack([here, there]), same, attrs={"side": torch.stack([left, right])})
+    assert by_attr.take([0, 1], [0, 0], torch.stack([here, there]), same, attrs={"side": torch.stack([right, left])})[1] == [1, 0]
+    by_place = _Objects()
+    by_place.take([0, 1], [0, 0], torch.stack([here, there]), same, attrs={"side": torch.zeros(2, 2)})  # not of its class
+    assert by_place.take([0, 1], [0, 0], torch.stack([there, here]), same, attrs={"side": torch.zeros(2, 2)})[1] == [1, 0]
+
+
+def test_the_attributes_of_an_object_are_those_of_all_its_frames():
+    here, mark = _mask(1, 1, 8, 8)[None], torch.ones(1, 3)
+    objects = _Objects()
+    for p in ([0.95, 0.05], [0.45, 0.55], [0.4, 0.6]):  # sure at first, then it cannot tell
+        who = objects.take([0], [0], here, mark, attrs={"side": torch.tensor([p]), "other": torch.zeros(1, 4)})[1]
+    side = objects.attributes(who, "side", 2)
+    assert side.argmax() == 0 and side.sum() == pytest.approx(1)
+    want = np.exp(np.log(np.array([[0.95, 0.05], [0.45, 0.55], [0.4, 0.6]]) + 1e-4).mean(0))
+    assert side[0] == pytest.approx(want / want.sum())
+    assert not objects.attributes(who, "other", 4).any()  # it has none
+
+
+def test_of_two_queries_on_the_same_object_the_newer_lets_go():
+    one, two = _mask(2, 2, 12, 12), _mask(13, 13, 18, 18)
+    a, b = torch.tensor([1.0, 0, 0]), torch.tensor([0, 1.0, 0])
+    objects, memory = _Objects(), torch.ones(1, 6, 4)
+    objects.take([4, 1], [0, 0], torch.stack([one, two]), torch.stack([a, b]), memory)
+    # query 2 finds what query 4 holds, with a better score: query 4 stays, and query 2 forgets
+    keep, who = objects.take([2, 4, 1], [0, 0, 0], torch.stack([one, one, two]), torch.stack([a, a, b]), memory)
+    assert (keep, who) == ([1, 2], [0, 1])
+    assert objects.memory[0].any(-1).tolist() == [True, True, False, True, True, True] and memory.all()
+    assert objects.take([2, 4], [1, 0], torch.stack([one, one]), torch.stack([a, a]), memory) == ([0, 1], [2, 0])  # of two classes
+    both = _Objects(same_iou=1.0)
+    assert both.take([2, 4], [0, 0], torch.stack([one, one]), torch.stack([a, b]), memory) == ([0, 1], [0, 1])
+
+
+@pytest.mark.parametrize("remembers", (True, False))
+def test_a_reset_forgets_and_a_model_of_photos_is_followed_too(remembers):
     x = Image.new("RGB", (80, 60))
-    m = _remember(t.model)
+    m = _remember(_model()) if remembers else _model(propagate=False)
     t = Tracker(m, conf_thres=0.0, max_det=5)
     first, second = t(x), t(x)
-    assert not torch.allclose(first["scores"], second["scores"])
+    assert torch.allclose(first["scores"], second["scores"]) != remembers
+    assert t.frame == 2 and t.objects >= len(first["track_ids"])
+    t(Image.new("RGB", (60, 90)))  # of another size
+    if not remembers:
+        assert torch.equal(first["track_ids"], second["track_ids"])  # the same photo: the same objects
     t.reset()
-    assert torch.equal(first["scores"], t(x)["scores"])
+    again = t(x)
+    assert torch.equal(first["scores"], again["scores"]) and again["track_ids"].tolist() == first["track_ids"].tolist() and again["frame"] == 0
 
 
 def test_clip_scores_by_hand():
@@ -265,8 +330,8 @@ def test_a_training_on_video_from_a_model_of_photos(family, data, tmp_path):
     assert trained.meta["run_config"]["video"]["val_clips"] == 3 and trained.meta["run_config"]["mode"] == "video"
 
     photos = [Image.open(p) for p in sorted(data[0].iterdir())]
-    results = list(EoMT(str(run), device="cpu").track(photos, max_det=4))
-    live = EoMT(str(run), device="cpu").tracker(max_det=4)
+    results = list(EoMT(str(run), device="cpu").track(photos, max_det=4, same_iou=1))
+    live = EoMT(str(run), device="cpu").tracker(max_det=4, same_iou=1)
     assert len(results) == 4 and all(len(r["track_ids"]) == 4 for r in results)
     assert all(torch.equal(live(p)["track_ids"], r["track_ids"]) for p, r in zip(photos, results))
     with pytest.raises(ValueError, match="mode='video'"):  # a resume is of the same kind
@@ -304,3 +369,15 @@ def test_video_goes_on_from_a_checkpoint(data, tmp_path):
     path, _ = _run_yaml(data, tmp_path, _model(propagate=False))
     with pytest.raises(ValueError, match="goes on from a model of photos"):
         check_train(str(path), "s", mode="video")
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_no_memory_is_a_row_of_zeros(family):
+    m = _remember(_model(family)).eval()
+    x = torch.randn(2, 3, 112, 112)
+    with torch.no_grad():
+        first = m(x[:1])
+        alone, blank = m(x[1:]), m(x[1:], memory=torch.zeros_like(first["memory"]))
+        after = m(x[1:], memory=first["memory"])
+    assert torch.equal(alone["class_queries_logits"], blank["class_queries_logits"])
+    assert not torch.equal(alone["class_queries_logits"], after["class_queries_logits"])

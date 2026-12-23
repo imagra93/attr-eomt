@@ -1159,8 +1159,9 @@ class EoMTEncoder(nn.Module):
         return out
 
     def recall(self, memory: torch.Tensor) -> torch.Tensor:
-        """What each query takes of what it was at the end of the frame before, ``(B, Q, hidden)`` both."""
-        return self.propagate(memory)
+        """What each query takes of what it was at the end of the frame before, ``(B, Q, hidden)`` both. A row of zeros is no
+        memory: that query starts as it does in a photo."""
+        return self.propagate(memory) * memory.detach().any(-1, keepdim=True)
 
     def _forward_clips(self, pixel_values, frames: int, trunk, geom_labels, class_labels, inst_ids, ignore_masks,
                        neg_weight) -> EoMTOutput:

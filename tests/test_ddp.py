@@ -111,8 +111,8 @@ def _on_the_cpu(index, port, kwargs):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("sets", [False, True], ids=["photos", "sets"])
-def test_two_processes_measure_and_save_what_one_does(tmp_path, sets):
+@pytest.mark.parametrize("kind", ["photos", "sets", "video"])
+def test_two_processes_measure_and_save_what_one_does(tmp_path, kind):
     """At a learning rate of 0 the weights stay the first ones: two processes, with half of the validation each, give the
     metrics of one, choose its epoch and save its threshold."""
     from test_multiview import _init_checkpoint, _subject_coco
@@ -125,8 +125,10 @@ def test_two_processes_measure_and_save_what_one_does(tmp_path, sets):
               imgsz=112, rect=True, epochs=1, batch=1, nominal_batch=2, workers=0, seed=0, pretrained=False,
               project=str(tmp_path / "runs"), optim={"lr0": 0.0}, val={"best_key": "subject/f1", "group_by": "subject_id"},
               inference={"score": "presence", "conf_thres": "auto"})
-    if sets:
-        kw.update(init_weights=str(_init_checkpoint(tmp_path, images, ann)[1]), multiview={"sets": {"max_views": 3}})
+    if kind != "photos":
+        kw.update(init_weights=str(_init_checkpoint(tmp_path, images, ann)[1]),
+                  **({"multiview": {"sets": {"max_views": 3}}} if kind == "sets" else
+                     {"mode": "video", "video": {"frames": 2, "val_clips": 5}}))
     train(**kw, name="one")
     with socket.socket() as s:  # a free port
         s.bind(("127.0.0.1", 0))
@@ -139,6 +141,7 @@ def test_two_processes_measure_and_save_what_one_does(tmp_path, sets):
         rows.append({k: float(v) for k, v in row.items() if k.startswith("val/")})
         cks.append(load_raw(tmp_path / "runs" / name / "weights" / "best.pt"))
     assert rows[1] == pytest.approx(rows[0], abs=1e-3, nan_ok=True)
-    assert {"val/subject/f1", "val/segm/mAP", *(("val/sets/subject/f1_set", "val/sets/match/f1") if sets else ())} <= set(rows[0])
+    assert {"val/subject/f1", "val/segm/mAP", *{"photos": (), "sets": ("val/sets/subject/f1_set", "val/sets/match/f1"),
+              "video": ("val/clips/idf1", "val/clips/flicker_alone")}[kind]} <= set(rows[0])
     assert cks[1]["best_metric"] == pytest.approx(cks[0]["best_metric"], abs=1e-3)
     assert cks[1]["inference"]["conf_thres"] == pytest.approx(cks[0]["inference"]["conf_thres"], abs=1e-3)
