@@ -1,461 +1,376 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>attr-eomt — how the attribute heads work</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>attr-eomt: segment every object, read its attributes, link it across photos</title>
+<meta name="description" content="One model that finds every object in a photo, reads what each one is like and tells which ones are the same in other photos. Trained on your own labels. EoMT on DINOv2, Apache-2.0.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://imagra93.github.io/attr-eomt/">
+<meta property="og:title" content="attr-eomt">
+<meta property="og:description" content="Segment every object. Read its attributes. Link it across photos.">
+<meta property="og:image" content="https://imagra93.github.io/attr-eomt/assets/social.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#07090b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2307090b'/%3E%3Ccircle cx='10' cy='11' r='5' fill='%2310b394'/%3E%3Ccircle cx='22' cy='11' r='5' fill='%23f0732f'/%3E%3Ccircle cx='16' cy='22' r='5' fill='%234a9bf5'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
-  :root{
-    --bg:#0e1318;
-    --panel:#151c24;
-    --panel-2:#1b232c;
-    --line:#26313c;
-    --ink:#d7e0e8;
-    --ink-dim:#8c9aa8;
-    --ink-faint:#5e6b78;
-    /* signal palette — each colour means one thing in the data flow */
-    --query:#4ec9b0;   /* the shared per-query embedding (the "bus") */
-    --primary:#5aa6f0; /* primary head: class + mask/box */
-    --aux:#e2b341;     /* auxiliary attribute heads */
-    --warn:#e07a5f;
-    --disp:'Space Grotesk',sans-serif;
-    --body:'IBM Plex Sans',sans-serif;
-    --mono:'IBM Plex Mono',monospace;
-  }
-  *{box-sizing:border-box}
-  html{scroll-behavior:smooth}
-  body{
-    margin:0;background:var(--bg);color:var(--ink);
-    font-family:var(--body);font-size:17px;line-height:1.65;
-    -webkit-font-smoothing:antialiased;
-    background-image:
-      radial-gradient(circle at 12% -5%, rgba(78,201,176,.07), transparent 40%),
-      radial-gradient(circle at 90% 0%, rgba(90,166,240,.06), transparent 45%);
-  }
-  .wrap{max-width:920px;margin:0 auto;padding:0 24px}
-  a{color:var(--query);text-decoration:none;border-bottom:1px solid transparent}
-  a:hover{border-bottom-color:var(--query)}
-  code,.mono{font-family:var(--mono)}
-  ::selection{background:rgba(78,201,176,.28)}
+:root{
+  --bg:#07090b; --panel:#0f1317; --line:#262d34; --idle:#2c343c;
+  --ink:#f1f4f7; --dim:#9ba6b0;
+  --c0:#10b394; --c1:#f0732f; --c2:#4a9bf5;   /* the three findings; also attributes (c1) and several photos (c2) */
+  --disp:"Space Grotesk",sans-serif; --body:"IBM Plex Sans",sans-serif; --mono:"IBM Plex Mono",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:32px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.6 var(--body);-webkit-font-smoothing:antialiased}
+.wrap{width:min(1120px,100% - 48px);margin-inline:auto}
+h1,h2,h3{font-family:var(--disp);font-weight:600;letter-spacing:-.015em;line-height:1.12;margin:0;text-wrap:balance}
+h1{font-size:min(70px,(100vw - 48px)/10.5);letter-spacing:-.03em;line-height:1.03}   /* each sentence on a line, at any width */
+h2{font-size:clamp(29px,3.6vw,42px);letter-spacing:-.022em}
+h3{font-size:24px}
+p{margin:0}
+a{color:inherit;text-decoration-color:#5b6771;text-underline-offset:3px}
+a:hover{text-decoration-color:currentColor}
+:focus-visible{outline:2px solid var(--c2);outline-offset:3px;border-radius:4px}
+code{font-family:var(--mono);font-size:.9em}
+.dim{color:var(--dim)}
+.f0{--c:var(--c0)} .f1{--c:var(--c1)} .f2{--c:var(--c2)}
 
-  /* ---------- hero ---------- */
-  header{padding:72px 0 40px;border-bottom:1px solid var(--line)}
-  .eyebrow{font-family:var(--mono);font-size:12.5px;letter-spacing:.22em;text-transform:uppercase;color:var(--query)}
-  h1{font-family:var(--disp);font-weight:700;font-size:clamp(34px,6vw,58px);line-height:1.02;margin:.45em 0 .3em;letter-spacing:-.02em}
-  h1 .frac{color:var(--aux)}
-  .lede{font-size:clamp(18px,2.4vw,21px);color:var(--ink-dim);max-width:62ch;margin:0}
-  .repo{margin-top:22px;font-family:var(--mono);font-size:13px;color:var(--ink-faint)}
+.top{display:flex;align-items:center;gap:28px;padding:26px 0;font-size:16px}
+.top b{font:700 19px var(--disp);margin-right:auto}
+.top a{text-decoration:none;color:var(--dim)} .top a:hover{color:var(--ink)}
+.top .gh{color:var(--ink)}
 
-  /* ---------- sections ---------- */
-  section{padding:56px 0;border-bottom:1px solid var(--line)}
-  .tag{font-family:var(--mono);font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink-faint);display:flex;align-items:center;gap:12px;margin-bottom:18px}
-  .tag::before{content:"";width:26px;height:1px;background:var(--ink-faint)}
-  h2{font-family:var(--disp);font-weight:600;font-size:clamp(25px,3.6vw,34px);letter-spacing:-.01em;margin:0 0 .55em;line-height:1.1}
-  h3{font-family:var(--disp);font-weight:600;font-size:20px;margin:34px 0 10px}
-  p{margin:0 0 16px}
-  .dim{color:var(--ink-dim)}
-  strong{color:#eef3f7;font-weight:600}
-  .q-em{color:var(--query);font-weight:600}
-  .pr-em{color:var(--primary);font-weight:600}
-  .ax-em{color:var(--aux);font-weight:600}
+section{padding:64px 0 72px}
+section>h2{max-width:22ch}
+.lead{max-width:66ch;margin-top:20px;color:var(--dim);font-size:20px;line-height:1.55}
+.lead+.lead{margin-top:14px}
+.hero{padding-top:44px}
+.hero .lead{max-width:none;font-size:clamp(19px,2vw,23px);margin-top:26px;text-wrap:balance}
+.go{display:flex;flex-wrap:wrap;gap:14px 26px;align-items:center;margin-top:32px}
+.pip{display:flex;align-items:center;gap:18px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:5px 6px 5px 18px;font:16px var(--mono)}
+button{font:500 14.5px var(--body);color:var(--ink);background:#1d242b;border:1px solid #333c45;border-radius:7px;padding:7px 13px;cursor:pointer}
+button:hover{background:#28313a}
 
-  /* ---------- code ---------- */
-  pre{background:#0a0e12;border:1px solid var(--line);border-radius:10px;padding:18px 20px;overflow-x:auto;font-family:var(--mono);font-size:13.5px;line-height:1.6;color:#bcd0c9;margin:18px 0}
-  pre .c{color:#566571;font-style:italic}
-  pre .k{color:#5aa6f0}
-  pre .s{color:#e2b341}
-  pre .f{color:#4ec9b0}
-  :not(pre)>code{background:var(--panel-2);border:1px solid var(--line);padding:1px 6px;border-radius:5px;font-size:.86em;color:#c9d8d2}
+/* ---- films: the X-ray and the outlines scale; the labels keep their size */
+figure{margin:52px 0 0}
+.film{display:block;width:100%;height:auto;border-radius:10px;background:var(--bg)}
+.shot,.pair{position:relative}
+.pair{display:grid;grid-template-columns:49% 49%;column-gap:2%}
+.frame{position:relative}
+.frame::after{content:"";position:absolute;inset:0;border-radius:10px;box-shadow:inset 0 0 0 1px #ffffff26;pointer-events:none}
+.over{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+.case{fill:var(--c);fill-opacity:.1;stroke:var(--bg);stroke-opacity:.6;stroke-width:5.5px}
+.edge{fill:none;stroke:var(--c);stroke-width:2.5px}
+.link{fill:none;stroke:var(--c);stroke-width:2.5px} .link.under{stroke:var(--bg);stroke-opacity:.7;stroke-width:6.5px}
+.lab{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;font-size:15px;line-height:1;padding:6px 8px;border-radius:5px;background:#07090bdb;pointer-events:none}
+.lab.s{transform:translate(0,-50%)} .lab.e{transform:translate(-100%,-50%)} .lab.up{transform:translate(-50%,-100%);margin-top:-7px} .lab.down{transform:translate(-50%,0);margin-top:7px}
+.lab.solid{background:var(--bg)}
+.chip{display:inline-block;font:500 15px/1 var(--mono);padding:5px 7px;border-radius:5px;background:var(--c);color:var(--bg)}
+.lab.chip{transform:translate(-100%,-100%)} .lab.chip.r{transform:translate(0,-100%)}
+.view{position:absolute;top:11px;left:13px;font:14px/1 var(--mono);color:var(--dim)} .view.r{left:auto;right:13px}
+figcaption{color:var(--dim);font-size:15px;margin-top:26px}
 
-  /* ---------- callout ---------- */
-  .note{display:flex;gap:14px;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--aux);border-radius:8px;padding:16px 18px;margin:22px 0}
-  .note .ic{font-family:var(--mono);color:var(--aux);font-weight:600;flex:none}
-  .note p{margin:0;font-size:15.5px;color:var(--ink-dim)}
-  .note.q{border-left-color:var(--query)} .note.q .ic{color:var(--query)}
+.exam{display:grid;grid-template-columns:1fr 1fr;column-gap:3%}
+.exam figcaption{grid-column:1/-1}
+.cards{display:grid;grid-template-columns:49% 49%;column-gap:2%;margin-top:26px} .cards>:first-child{margin-right:18px}
+.card h3,.sum h3{font-size:21px} .card h3{font-family:var(--body);letter-spacing:0;display:flex;align-items:center;gap:10px}
+.sum code{display:block;margin-top:14px;color:#c9d1d8;font-size:15.5px}
+dl{margin:12px 0 0;font-size:16px;line-height:1.4}
+dl div{display:flex;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:5px 0}
+dt{color:var(--dim)} dd{margin:0;text-align:right}
+.card{border-radius:6px} .exam .card,.exam g,.exam .lab{transition:opacity .18s}
+.exam[data-on="0"] :is(.f1,.f2),.exam[data-on="1"] :is(.f0,.f2),.exam[data-on="2"] :is(.f0,.f1){opacity:.22}
 
-  /* ---------- step list ---------- */
-  ol.steps{list-style:none;counter-reset:s;padding:0;margin:24px 0}
-  ol.steps li{counter-increment:s;position:relative;padding:0 0 22px 52px;border-left:1px solid var(--line);margin-left:14px}
-  ol.steps li:last-child{border-left-color:transparent;padding-bottom:0}
-  ol.steps li::before{content:counter(s,decimal-leading-zero);position:absolute;left:-15px;top:-2px;width:30px;height:30px;background:var(--bg);border:1px solid var(--aux);color:var(--aux);border-radius:50%;display:grid;place-items:center;font-family:var(--mono);font-size:12px;font-weight:600}
-  ol.steps li b{color:#eef3f7;font-weight:600;font-family:var(--disp)}
-  ol.steps li .d{color:var(--ink-dim);font-size:15.5px;display:block;margin-top:2px}
+/* ---- what it does */
+.does{display:grid;grid-template-columns:repeat(3,1fr);gap:40px;padding-top:24px}
+.does h2{font-size:29px;margin-top:26px} .does p{margin-top:10px}
+.does article{display:flex;flex-direction:column}
+.does .you{margin-top:auto;font-size:16.5px} .does .you span{display:block;border-top:1px solid var(--line);padding-top:12px;margin-top:20px;color:var(--dim)}
 
-  /* ---------- the signature diagram ---------- */
-  .fig{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:8px;margin:26px 0}
-  .fig svg{display:block;width:100%;height:auto}
-  .cap{font-size:13.5px;color:var(--ink-faint);font-family:var(--mono);margin:10px 4px 4px;padding:0 8px}
+/* ---- why */
+.why{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:30px 0 34px}
+.pick{display:flex;flex-wrap:wrap;gap:9px;align-items:center} .pick span{margin-right:8px;color:var(--dim);font-size:16px}
+.pick button{background:none;color:var(--dim);border-color:#39424b;font-size:15.5px;padding:6px 12px}
+.pick button[aria-pressed=true]{background:#f0732f24;border-color:var(--c1);color:var(--ink)}
+.pick button::before{content:"+ ";font-family:var(--mono)} .pick button[aria-pressed=true]::before{content:"✓ "}
+.count{display:grid;grid-template-columns:1fr 206px;gap:24px 40px;margin-top:34px}
+.count h3{font-size:21px;margin-bottom:16px}
+.count b{display:block;font:600 74px/.9 var(--disp);letter-spacing:-.03em} .count .n p{margin-top:12px;color:var(--dim);font-size:17px;line-height:1.45}
+.sq{display:flex;flex-wrap:wrap;gap:4px} .sq i{width:16px;height:16px;border-radius:3px;background:var(--idle)} .sq i.on{background:var(--c1)}
+.heads{display:flex;flex-wrap:wrap;gap:20px 26px;font-size:16px;line-height:1.35} .heads .sq{flex-wrap:nowrap;margin-bottom:9px} .heads span{display:block;color:var(--dim)} .heads .only{width:0;white-space:nowrap}
+.rule{position:relative;width:88px;height:16px;margin-bottom:9px} .rule::before{content:"";position:absolute;inset:6px 0 auto;height:4px;border-radius:2px;background:var(--idle)}
+.rule::after{content:"";position:absolute;left:47px;top:1px;width:14px;height:14px;border-radius:50%;background:var(--c1)}
+.count .n:last-child,.count .h2{margin-top:14px}
 
-  /* ---------- factorize widget ---------- */
-  .widget{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;margin:26px 0}
-  .widget h3{margin-top:0}
-  .ctrl{display:grid;grid-template-columns:auto 1fr auto;gap:10px 16px;align-items:center;margin:6px 0}
-  .ctrl label{font-family:var(--mono);font-size:13px;color:var(--ink-dim)}
-  .ctrl output{font-family:var(--mono);font-size:14px;color:var(--ink);text-align:right;min-width:2ch}
-  input[type=range]{-webkit-appearance:none;appearance:none;height:4px;background:var(--line);border-radius:3px;outline:none}
-  input[type=range]:focus-visible{box-shadow:0 0 0 3px rgba(78,201,176,.4)}
-  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:var(--query);cursor:pointer;border:2px solid var(--bg)}
-  input[type=range]::-moz-range-thumb{width:16px;height:16px;border-radius:50%;background:var(--query);cursor:pointer;border:2px solid var(--bg)}
-  .verdict{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:22px}
-  .card{border:1px solid var(--line);border-radius:10px;padding:16px;text-align:center;background:var(--panel-2)}
-  .card .lab{font-family:var(--mono);font-size:11.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint)}
-  .card .big{font-family:var(--disp);font-weight:700;font-size:38px;line-height:1.1;margin:6px 0 2px}
-  .card.flat{border-color:rgba(224,122,95,.4)} .card.flat .big{color:var(--warn)}
-  .card.fac{border-color:rgba(78,201,176,.4)} .card.fac .big{color:var(--query)}
-  .card .sub{font-size:12.5px;color:var(--ink-dim);font-family:var(--mono)}
-  .gap{text-align:center;margin-top:16px;font-size:14.5px;color:var(--ink-dim)}
-  .gap b{color:var(--aux);font-family:var(--mono)}
+.scroll{overflow-x:auto;margin-top:44px}
+table{border-collapse:collapse;width:100%;font-size:17px;line-height:1.45}
+th,td{text-align:left;padding:13px 24px 13px 0;border-bottom:1px solid var(--line);vertical-align:top} th:last-child,td:last-child{padding-right:0}
+thead th{color:var(--dim);font-weight:500;font-size:16px} tbody th{font-weight:400}
+.vs tbody th{color:var(--dim)} .vs td{color:#c3ccd4} .vs td:last-child{color:var(--ink);font-weight:600}
 
-  /* ---------- table ---------- */
-  table{width:100%;border-collapse:collapse;margin:20px 0;font-size:14.5px}
-  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line)}
-  th{font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-faint);font-weight:500}
-  td code{font-size:.92em}
+/* ---- several photos */
+.views{display:grid;grid-template-columns:calc((100% - 56px)*.32886) 1fr;column-gap:56px}
+.views h3{margin-top:22px} .views p{margin-top:8px;color:var(--dim)}
+.views>div:first-child{position:relative} .views>div:first-child::after{content:"";position:absolute;right:-28px;top:0;bottom:0;border-right:1px solid var(--line)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:20px 56px;margin-top:64px} .three{display:grid;grid-template-columns:repeat(3,1fr);gap:20px 40px;margin-top:36px}
+.two p,.three p{margin-top:9px;color:var(--dim)} .three h3{font-size:21px;display:flex;align-items:center;gap:10px} .three h3::before{content:"";width:14px;height:14px;border-radius:3px;background:var(--c)}
 
-  footer{padding:48px 0 80px;color:var(--ink-faint);font-size:13.5px;font-family:var(--mono)}
-  footer a{color:var(--ink-dim)}
+/* ---- how it works */
+.arch{display:block;width:100%;min-width:900px;height:auto;font:19px var(--body)} .arch text{fill:var(--ink)} .arch .b{font-weight:500}
+.arch .box{fill:var(--panel);stroke-width:1.8} .m{text-anchor:middle} .end{text-anchor:end}
+ol{list-style:none;margin:28px 0 0;padding:0;counter-reset:n;display:grid;grid-template-columns:repeat(3,1fr);gap:20px 40px}
+ol li{counter-increment:n;border-top:1px solid var(--line);padding-top:16px;color:var(--dim)} ol li::before{content:counter(n);display:block;font:600 24px var(--disp);color:var(--ink);margin-bottom:6px}
+ol b{color:var(--ink);font-weight:600}
+.sub{margin-top:72px}
 
-  @media (max-width:560px){
-    body{font-size:16px}
-    .verdict{grid-template-columns:1fr}
-    ol.steps li{padding-left:44px}
-  }
-  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-  .pulse{animation:pulse 2.6s ease-in-out infinite}
-  @keyframes pulse{0%,100%{opacity:.35}50%{opacity:1}}
+/* ---- use it */
+.step{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,8fr);gap:20px 56px;margin-top:44px;padding-top:28px;border-top:1px solid var(--line)}
+.step p{margin-top:9px;color:var(--dim)}
+pre{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:19px 22px;overflow-x:auto;font:15px/1.65 var(--mono);color:#dbe2e8;tab-size:2} pre i{font-style:normal;color:#7f8b95} pre u{text-decoration:none;color:#f39a68}
+.sub pre{margin-top:28px}
+
+footer{border-top:1px solid var(--line);padding:40px 0 72px;color:var(--dim);font-size:16px;display:grid;gap:14px} footer nav{display:flex;flex-wrap:wrap;gap:6px 22px}
+
+@media(max-width:900px){
+  .does{grid-template-columns:1fr;gap:52px} .does article{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:28px;align-content:start} .does article>:first-child{grid-row:1/5} .does h2{margin-top:0} .does article{grid-template-rows:auto auto auto 1fr}
+  .exam{grid-template-columns:1fr;row-gap:48px} .exam figcaption{margin-top:-18px} .views{grid-template-columns:1fr;row-gap:52px} .views>div:first-child::after{display:none} .views>div:first-child .shot{width:49%}
+  .three,ol{grid-template-columns:1fr} .step{grid-template-columns:minmax(0,1fr)}
+  .slide{-webkit-mask-image:linear-gradient(90deg,#000 86%,transparent);mask-image:linear-gradient(90deg,#000 86%,transparent)} .slide .arch{margin-right:14%}
+}
+@media(max-width:640px){
+  body{font-size:17px} .wrap{width:calc(100% - 36px)} section{padding:44px 0 52px} .lead{font-size:18px}
+  .top a:not(.gh){display:none} .pip{gap:12px;padding-left:14px;font-size:15px}
+  .does article{display:block} .does h2{margin-top:22px} .does .you span{margin-top:16px}
+  .cards{grid-template-columns:1fr;row-gap:26px} .cards>:first-child{margin-right:0} .views>div:first-child .shot{width:100%} .two{grid-template-columns:1fr;margin-top:44px}
+  .count{grid-template-columns:1fr;gap:18px} .count .h2{margin-top:26px} .count .n:last-child{margin-top:0} .sq i{width:12px;height:12px} .sq{gap:3px} .heads .only{font-size:14px}
+  .lab{font-size:13px;padding:5px 6px} .chip.lab{font-size:12.5px;padding:3px 5px} .view{font-size:12px;top:9px;left:10px} .view.r{right:10px}
+  pre{font-size:13.5px;padding:16px}
+  thead{display:none} tr{display:block;padding:15px 0;border-bottom:1px solid var(--line)} tbody :is(th,td){display:flex;justify-content:space-between;gap:20px;border:0;padding:2px 0;text-align:right}
+  tbody th,.vs tbody th{color:var(--ink);font-weight:600;padding-bottom:5px} td::before{content:attr(data-h);color:var(--dim);font-weight:400;text-align:left}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto} *{transition:none!important}}
 </style>
 </head>
 <body>
+<!-- The four X-rays are synthetic: figures/xrays.py draws them and their outlines, which are copied here. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<image id="L_CC" href="assets/L_CC.webp" width="900" height="1200"/>
+<image id="L_MLO" href="assets/L_MLO.webp" width="900" height="1200"/>
+<image id="R_CC" href="assets/R_CC.webp" width="900" height="1200"/>
+<image id="R_MLO" href="assets/R_MLO.webp" width="900" height="1200"/>
+<path id="L_CC-1" vector-effect="non-scaling-stroke" d="M435.7 384.6L434.1 386.1L432.6 387.6L431.2 389L430.2 390.5L429.4 392.2L428.9 394.1L428.5 396.2L428.1 398.4L427.6 400.7L426.7 402.8L425.5 404.7L423.9 406.2L422 407.5L419.9 408.3L417.6 408.9L415.1 409.2L412.7 409.3L410.3 409.2L408 409.2L405.7 409.2L403.5 409.3L401.4 409.5L399.2 409.9L397.1 410.3L394.8 410.6L392.5 410.9L390.2 410.9L387.9 410.6L385.7 410L383.5 409.2L381.3 408.3L379.2 407.6L376.8 407.1L374.3 406.8L371.4 406.9L368.1 407.1L364.7 407.2L361.2 407L357.9 406.2L355.2 404.9L353.2 402.8L352 400.2L351.6 397.2L351.9 394.1L352.5 391.1L353.1 388.2L353.5 385.7L353.5 383.4L353 381.4L352.1 379.4L351 377.4L350 375.3L349.2 373.2L348.8 371L348.7 368.8L348.9 366.7L349.3 364.6L349.7 362.5L350.1 360.3L350.5 358.2L350.9 356.1L351.6 354L352.6 352.1L354 350.4L355.9 349L358.1 347.9L360.6 347.1L363.2 346.6L365.7 346.2L368 345.8L370 345.2L371.7 344.5L373.3 343.5L374.6 342.3L375.9 340.8L377.2 339.2L378.6 337.6L380.2 335.9L381.9 334.3L383.8 333L385.8 331.9L388 331L390.4 330.5L392.8 330.2L395.2 330L397.7 330L400.2 329.9L402.7 329.8L405.4 329.6L408.1 329.5L410.9 329.6L413.7 330.1L416.2 331.1L418.4 332.6L420.2 334.8L421.6 337.3L422.6 340L423.4 342.6L424.2 345L425.3 347L426.9 348.5L429 349.7L431.7 350.6L434.8 351.6L437.9 352.8L440.7 354.3L442.9 356.2L444.3 358.4L445 360.9L444.9 363.4L444.3 366L443.5 368.4L442.6 370.8L441.8 373L441.1 375.2L440.3 377.2L439.5 379.3L438.5 381.2L437.2 383Z"/>
+<path id="L_CC-2" vector-effect="non-scaling-stroke" d="M485.9 835.6L486.2 837L486.5 838.3L486.7 839.6L486.8 841L486.8 842.4L486.7 843.8L486.6 845.2L486.4 846.6L486.1 848.1L485.8 849.5L485.3 850.9L484.8 852.4L484.2 853.8L483.5 855.2L482.8 856.6L481.9 858.1L481 859.5L479.9 860.8L478.8 862.2L477.6 863.5L476.3 864.8L475 866.1L473.5 867.3L472 868.4L470.4 869.5L468.7 870.5L467 871.5L465.2 872.4L463.3 873.2L461.5 873.9L459.6 874.6L457.6 875.1L455.7 875.6L453.8 875.9L451.8 876.2L449.9 876.4L448 876.5L446.1 876.5L444.3 876.4L442.4 876.3L440.7 876L438.9 875.7L437.3 875.4L435.6 874.9L434.1 874.4L432.6 873.8L431.1 873.2L429.7 872.5L428.3 871.8L427.1 871L425.8 870.1L424.7 869.2L423.6 868.3L422.6 867.3L421.6 866.3L420.7 865.2L419.9 864.1L419.1 862.9L418.5 861.7L417.9 860.5L417.4 859.2L417 857.9L416.7 856.5L416.5 855.1L416.3 853.7L416.3 852.3L416.4 850.9L416.6 849.4L416.9 847.9L417.3 846.5L417.8 845L418.4 843.5L419.1 842.1L419.9 840.6L420.8 839.2L421.8 837.8L422.9 836.5L424 835.1L425.2 833.8L426.6 832.6L427.9 831.4L429.4 830.2L430.9 829.1L432.5 828L434.1 827L435.7 826L437.4 825.1L439.2 824.3L441 823.5L442.8 822.8L444.6 822.1L446.5 821.5L448.4 821L450.3 820.6L452.2 820.2L454.1 819.9L456 819.7L457.9 819.6L459.8 819.5L461.6 819.5L463.5 819.7L465.2 819.9L467 820.1L468.7 820.5L470.4 821L472 821.5L473.5 822.1L475 822.8L476.3 823.6L477.6 824.4L478.9 825.3L480 826.3L481 827.3L482 828.4L482.9 829.5L483.6 830.6L484.3 831.8L484.9 833.1L485.4 834.3Z"/>
+<path id="L_MLO-1" vector-effect="non-scaling-stroke" d="M450.8 404.3L450 406.5L449.1 408.8L448 411.1L446.7 413.1L445.1 414.9L443.3 416.3L441.3 417.3L439.2 418.2L437.1 419L434.8 419.8L432.5 420.4L430.1 420.8L427.6 420.9L425.2 420.7L422.7 420.1L420.3 419.1L417.9 418L415.6 416.8L413.3 415.7L411 414.6L408.6 413.6L406.2 412.5L404 411L402 409.2L400.4 406.8L399.4 404L398.9 400.9L398.8 397.7L399 394.6L399.1 391.9L399 389.4L398.5 387.3L397.5 385.4L396.3 383.7L395 381.9L393.7 380L392.7 378L392 375.9L391.6 373.8L391.4 371.6L391.4 369.5L391.2 367.4L391 365.2L390.7 363L390.3 360.7L390.1 358.3L390 356L390.2 353.7L390.6 351.5L391.2 349.3L391.8 347.1L392.4 344.8L392.9 342.3L393.3 339.8L393.9 337.1L394.8 334.6L396 332.4L397.7 330.6L399.8 329.4L402.2 328.8L404.9 328.6L407.6 328.8L410.3 329.2L412.8 329.5L415.1 329.8L417.3 329.8L419.5 329.9L421.6 329.9L423.7 330.1L425.8 330.5L427.9 331L429.9 331.5L431.9 332.1L433.9 332.5L436 332.8L438 333.1L440.1 333.4L442.2 333.9L444.2 334.7L446.1 335.9L447.8 337.3L449.5 338.9L451.1 340.4L452.9 341.6L455 342.6L457.4 343.4L460.1 344L463.1 344.7L466.1 345.7L468.8 347.1L471.1 348.9L472.8 351.2L473.9 353.8L474.4 356.6L474.5 359.4L474.5 362.2L474.5 364.8L474.6 367.4L474.8 369.9L474.9 372.4L475 374.9L474.7 377.4L474.1 379.7L473.2 381.9L472.1 384L470.8 386L469.6 387.9L468.4 389.7L467.3 391.5L466.1 393.2L464.8 394.7L463.3 396.1L461.5 397.2L459.6 398L457.6 398.7L455.7 399.3L454 400L452.7 401L451.6 402.5Z"/>
+<path id="L_MLO-2" vector-effect="non-scaling-stroke" d="M519.1 850L518.5 851.3L517.7 852.6L516.9 853.8L516 855L515 856.1L513.9 857.2L512.8 858.2L511.6 859.1L510.4 860L509.1 860.9L507.7 861.7L506.3 862.4L504.8 863.1L503.3 863.7L501.7 864.2L500.1 864.7L498.4 865L496.7 865.3L495 865.6L493.2 865.7L491.4 865.8L489.5 865.7L487.7 865.6L485.8 865.4L484 865.1L482.1 864.7L480.3 864.2L478.5 863.6L476.7 863L474.9 862.2L473.2 861.4L471.5 860.5L469.9 859.6L468.3 858.5L466.8 857.4L465.4 856.3L464 855.1L462.7 853.8L461.4 852.5L460.3 851.2L459.2 849.8L458.2 848.5L457.2 847L456.4 845.6L455.6 844.2L454.8 842.7L454.2 841.2L453.6 839.8L453.1 838.3L452.7 836.8L452.3 835.3L452 833.8L451.8 832.3L451.6 830.7L451.6 829.2L451.6 827.7L451.7 826.3L452 824.8L452.3 823.3L452.7 821.9L453.2 820.5L453.8 819.1L454.5 817.8L455.3 816.6L456.2 815.3L457.2 814.2L458.3 813.1L459.5 812.1L460.8 811.1L462.1 810.3L463.6 809.5L465.1 808.8L466.7 808.2L468.3 807.7L470 807.2L471.7 806.9L473.5 806.7L475.2 806.5L477 806.4L478.9 806.5L480.7 806.6L482.5 806.7L484.3 807L486.2 807.3L488 807.7L489.8 808.2L491.5 808.7L493.3 809.3L495 809.9L496.7 810.6L498.4 811.4L500.1 812.2L501.7 813.1L503.3 814L504.8 815L506.3 816L507.8 817.1L509.2 818.3L510.6 819.5L511.9 820.7L513.1 822L514.3 823.3L515.4 824.7L516.4 826.1L517.3 827.6L518.1 829.1L518.9 830.6L519.5 832.1L520.1 833.7L520.5 835.2L520.8 836.8L521.1 838.3L521.2 839.9L521.2 841.4L521.1 842.9L520.9 844.4L520.6 845.8L520.2 847.3L519.7 848.7Z"/>
+<path id="R_CC-0" vector-effect="non-scaling-stroke" d="M403.8 452.2L405.8 452.6L407.9 453.3L410.1 454.4L412.4 455.8L414.8 457.5L417.4 459.4L420 461.5L422.7 463.7L425.6 466L428.6 468.3L431.7 470.6L434.9 472.7L438.1 474.7L441.4 476.5L444.6 478.1L447.7 479.4L450.8 480.5L453.8 481.3L456.8 481.8L459.6 481.9L462.4 481.8L465.2 481.3L468 480.5L470.7 479.5L473.4 478.1L476.2 476.6L479 474.7L481.8 472.7L484.6 470.4L487.3 468L490.1 465.5L492.8 462.8L495.5 460.1L498.1 457.5L500.7 454.9L503.3 452.4L505.8 450.1L508.3 447.9L510.7 445.8L513.1 443.8L515.3 441.9L517.3 440L519.2 438.1L520.8 436.3L522.1 434.4L523.1 432.4L523.8 430.4L524 428.3L523.9 426L523.4 423.7L522.5 421.4L521.4 419L519.9 416.5L518.1 414.1L516.1 411.6L513.8 409.2L511.3 406.8L508.6 404.5L505.7 402.3L502.7 400.2L499.5 398.3L496.2 396.5L492.9 394.9L489.5 393.6L486.1 392.5L482.8 391.6L479.5 391.1L476.2 390.8L473.1 390.9L470.1 391.1L467.1 391.7L464.1 392.4L461.2 393.3L458.2 394.3L455.3 395.6L452.3 397L449.3 398.5L446.2 400.1L443.1 401.9L440 403.8L436.9 405.8L433.9 407.8L430.9 409.8L428.1 411.8L425.3 413.8L422.7 415.9L420.3 417.9L418 419.9L415.8 421.9L413.8 424L411.9 426.2L410.2 428.5L408.6 431L407.3 433.6L406.1 436.4L405.1 439.4L404.4 442.7L403.9 446.3L403.7 450.1Z"/>
+<path id="R_MLO-0" vector-effect="non-scaling-stroke" d="M392.1 563.9L393.1 567L394.2 569.9L395.4 572.8L396.7 575.7L398.1 578.5L399.6 581.3L401.2 584.2L402.9 587L404.8 589.9L406.7 592.8L408.7 595.7L410.8 598.5L413 601.1L415.2 603.6L417.6 605.9L420 608L422.5 609.8L425.1 611.3L427.8 612.6L430.6 613.5L433.5 614.2L436.5 614.6L439.7 614.7L442.9 614.6L446.1 614.3L449.5 613.7L452.8 612.8L456.2 611.8L459.6 610.6L462.9 609.1L466.2 607.5L469.4 605.7L472.5 603.8L475.4 601.8L478.3 599.6L480.9 597.5L483.4 595.2L485.8 592.9L488 590.6L490 588.2L491.9 585.8L493.6 583.2L495.2 580.7L496.6 578L497.9 575.3L499.1 572.5L500.1 569.5L500.9 566.5L501.6 563.5L501.9 560.4L501.8 557.6L501.2 555.1L500.1 552.9L498.5 550.9L496.6 549.1L494.3 547.5L491.7 545.9L489 544.4L486 542.9L482.9 541.5L479.7 539.9L476.4 538.3L473.2 536.7L470 535L466.9 533.2L463.9 531.5L460.9 529.8L457.8 528.3L454.8 526.8L451.7 525.4L448.5 524.2L445.1 523.2L441.7 522.3L438.2 521.5L434.7 521L431.2 520.6L427.8 520.3L424.4 520.3L421.1 520.3L417.8 520.5L414.7 520.9L411.7 521.4L408.8 522.1L406.1 522.9L403.5 523.9L401.1 525.1L398.8 526.4L396.8 528L394.9 529.7L393.3 531.7L391.9 533.8L390.8 536.3L389.9 538.9L389.3 541.8L389 545.1L389.1 548.6L389.4 552.5L390.2 556.7L391.3 561.4Z"/>
+</defs></svg>
 
-<header>
-  <div class="wrap">
-    <div class="eyebrow">Encoder-only Mask Transformer · annotated</div>
-    <h1>One query embedding,<br><span class="frac">many</span> independent labels.</h1>
-    <p class="lede">attr-eomt is a standalone EoMT detector whose distinguishing trick is small: it reads <em>extra</em> per-instance attributes straight off the embedding the detector already computes — for free, without bloating the class list.</p>
-    <div class="repo">imagra93/attr-eomt · Apache-2.0 · the deep dive — attribute heads, training recipe &amp; deployment</div>
-  </div>
-</header>
+<header class="wrap top"><b>attr-eomt</b><a href="#why">Why attributes</a><a href="#views">Several photos</a><a href="#how">How it works</a><a href="#use">Use it</a><a class="gh" href="https://github.com/imagra93/attr-eomt">GitHub</a></header>
 
 <main class="wrap">
-
-<figure style="margin:34px 0 0">
-  <img src="https://raw.githubusercontent.com/imagra93/attr-eomt/main/docs/assets/00-hero-banner.png"
-       alt="attr-eomt overview: one DINOv2 encoder predicts instances plus independent per-instance attribute heads in a single pass — contrasted with flat combinatorial labels and a detector-plus-second-model pipeline"
-       style="width:100%;height:auto;border-radius:12px;border:1px solid var(--line);display:block">
-  <figcaption class="cap">The whole idea on one canvas: two ways it's usually done wrong (flat combinatorial labels; a bolt-on second model) versus one encoder that reads every attribute off the query embedding it already computed.</figcaption>
-</figure>
-
-<!-- ============ THE BASE ============ -->
-<section>
-  <div class="tag">The base it builds on</div>
-  <h2>EoMT in one breath</h2>
-  <p>Before the attributes make sense, the host model: <strong>EoMT</strong> is a <strong>DINOv2-with-registers ViT</strong> whose last few transformer blocks are augmented with a fixed set of <strong>learnable queries</strong> (the Mask2Former idea). Each query is one "slot" that learns to latch onto one object instance.</p>
-  <p>After the encoder runs, every query produces a single vector — the <span class="q-em">per-query embedding</span>, shape <code>[B, Q, hidden]</code> (batch × queries × width). The whole model is essentially "turn that embedding into predictions":</p>
-  <ul class="dim">
-    <li>the <span class="pr-em">class head</span> (<code>class_predictor</code>) turns it into a primary label,</li>
-    <li>the <span class="pr-em">mask head</span> (or a box head, in the <code>detect</code> family) turns it into geometry.</li>
-  </ul>
-  <p>It's <strong>NMS-free</strong>: two overlapping instances stay two distinct queries instead of being merged by non-max suppression. That property is what lets attributes stay attached to the right instance.</p>
-
-  <table>
-    <thead><tr><th>size</th><th>backbone</th><th>hidden</th><th>queries</th></tr></thead>
-    <tbody>
-      <tr><td><code>s</code></td><td>DINOv2-small</td><td>384</td><td>100</td></tr>
-      <tr><td><code>b</code></td><td>DINOv2-base</td><td>768</td><td>200</td></tr>
-      <tr><td><code>l</code></td><td>DINOv2-large</td><td>1024</td><td>200</td></tr>
-    </tbody>
-  </table>
-  <p class="dim" style="font-size:15px">Two families share all of the above and differ only in the geometry head: <code>instance</code> → masks, <code>detect</code> → boxes. Everything about attributes applies identically to both.</p>
-</section>
-
-<!-- ============ THE PROBLEM ============ -->
-<section>
-  <div class="tag">Why attributes exist</div>
-  <h2>The label space explodes</h2>
-  <p>A normal detector has one flat list of classes. So when an object has a <em>class</em> <strong>and</strong> several orthogonal <em>attributes</em>, the only way to express it is the Cartesian product: <code>class × attribute #1 × attribute #2 × …</code>. That blows up combinatorially, starves each leaf class of examples, and multiplies the targets the Hungarian matcher has to assign.</p>
-  <p><strong>attr-eomt factorizes instead.</strong> Keep the primary taxonomy small and general (<code>class #1</code>, <code>class #2</code>, …); push each orthogonal attribute into its own <span class="ax-em">independent head</span> that adds, not multiplies. Drag the sliders — this is the entire argument for the feature:</p>
-
-  <div class="widget">
-    <h3>Flat label space vs. factorized heads</h3>
-    <div class="ctrl">
-      <label for="t">primary classes</label>
-      <input id="t" type="range" min="2" max="12" value="4" aria-label="number of primary classes">
-      <output id="to">4</output>
-    </div>
-    <div class="ctrl">
-      <label for="c">attribute #1 values</label>
-      <input id="c" type="range" min="2" max="12" value="3" aria-label="number of attribute #1 values">
-      <output id="co">3</output>
-    </div>
-    <div class="ctrl">
-      <label for="d">attribute #2 values</label>
-      <input id="d" type="range" min="2" max="8" value="3" aria-label="number of attribute #2 values">
-      <output id="do">3</output>
-    </div>
-    <div class="verdict">
-      <div class="card flat">
-        <div class="lab">Flat — one head</div>
-        <div class="big" id="flat">36</div>
-        <div class="sub" id="flatx">4 × 3 × 3 leaf classes</div>
-      </div>
-      <div class="card fac">
-        <div class="lab">Factorized — 3 heads</div>
-        <div class="big" id="fac">10</div>
-        <div class="sub" id="facx">4 + 3 + 3 outputs</div>
-      </div>
-    </div>
-    <p class="gap">The flat space is <b id="ratio">3.6×</b> larger — and each of those leaves has to be learned from its own scarce examples. Factorized heads each see <em>every</em> instance.</p>
-  </div>
-
-  <div class="note q">
-    <span class="ic">↳</span>
-    <p>Because the heads are independent, the model can predict an attribute value on a class it <em>never co-occurred with</em> during training — it composes <span class="ax-em">attribute × class</span> combinations a flat label space cannot even represent.</p>
-  </div>
-</section>
-
-<!-- ============ THE WIRING (signature diagram) ============ -->
-<section>
-  <div class="tag">How it's wired</div>
-  <h2>The heads tap the same embedding</h2>
-  <p>The key implementation idea: the attribute heads don't get a new feature extractor. They read the <span class="q-em">exact same per-query embedding</span> that feeds <code>class_predictor</code> — captured non-invasively with a PyTorch <strong>forward hook</strong>. The detector doesn't even know they're there.</p>
-
-  <div class="fig">
-    <svg viewBox="0 0 880 430" role="img" aria-label="Diagram: image flows through DINOv2 encoder with learnable queries to a per-query embedding, which fans out to the primary class head, the mask/box head, and several auxiliary attribute heads.">
-      <defs>
-        <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
-          <path d="M0,0 L9,4.5 L0,9 z" fill="#5e6b78"/>
-        </marker>
-        <marker id="arq" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
-          <path d="M0,0 L9,4.5 L0,9 z" fill="#4ec9b0"/>
-        </marker>
-      </defs>
-      <style>
-        .bx{fill:#1b232c;stroke:#26313c;stroke-width:1.4;rx:9}
-        .lbl{font-family:'IBM Plex Mono',monospace;font-size:13px;fill:#d7e0e8}
-        .sub{font-family:'IBM Plex Mono',monospace;font-size:10.5px;fill:#5e6b78}
-        .hd{font-family:'Space Grotesk',sans-serif;font-size:13.5px;font-weight:600}
-        .flow{stroke:#5e6b78;stroke-width:1.6;fill:none}
-        .flowq{stroke:#4ec9b0;stroke-width:2.2;fill:none}
-      </style>
-
-      <!-- image -->
-      <rect class="bx" x="20" y="180" width="118" height="64" rx="9"/>
-      <text class="lbl" x="79" y="208" text-anchor="middle">image</text>
-      <text class="sub" x="79" y="226" text-anchor="middle">644×644</text>
-
-      <!-- encoder -->
-      <rect class="bx" x="180" y="150" width="180" height="124" rx="9" stroke="#5aa6f0"/>
-      <text class="hd" x="270" y="190" text-anchor="middle" fill="#5aa6f0">DINOv2 ViT</text>
-      <text class="sub" x="270" y="210" text-anchor="middle">last blocks +</text>
-      <text class="sub" x="270" y="225" text-anchor="middle">learnable queries</text>
-      <text class="sub" x="270" y="252" text-anchor="middle" fill="#8c9aa8">NMS-free</text>
-
-      <!-- query embedding bus -->
-      <rect x="430" y="186" width="150" height="58" rx="9" fill="#10201c" stroke="#4ec9b0" stroke-width="1.8"/>
-      <text class="lbl" x="505" y="210" text-anchor="middle" fill="#4ec9b0">query_embed</text>
-      <text class="sub" x="505" y="228" text-anchor="middle" fill="#3f8a78">[B, Q, hidden]</text>
-
-      <!-- hook tag -->
-      <text class="sub" x="505" y="172" text-anchor="middle" fill="#8c9aa8" class="pulse">▲ forward hook on class_predictor</text>
-
-      <!-- arrows in -->
-      <path class="flow" d="M138,212 H176" marker-end="url(#ar)"/>
-      <path class="flow" d="M360,212 H426" marker-end="url(#ar)"/>
-
-      <!-- fan-out -->
-      <!-- primary class -->
-      <path class="flowq" d="M580,205 C640,205 640,86 690,86" marker-end="url(#arq)"/>
-      <rect class="bx" x="694" y="62" width="172" height="48" stroke="#5aa6f0"/>
-      <text class="lbl" x="780" y="83" text-anchor="middle" fill="#5aa6f0">class_predictor</text>
-      <text class="sub" x="780" y="99" text-anchor="middle">primary class · nc+1</text>
-
-      <!-- mask/box -->
-      <path class="flowq" d="M580,215 C636,215 636,150 690,150" marker-end="url(#arq)"/>
-      <rect class="bx" x="694" y="126" width="172" height="48" stroke="#5aa6f0"/>
-      <text class="lbl" x="780" y="147" text-anchor="middle" fill="#5aa6f0">mask / box head</text>
-      <text class="sub" x="780" y="163" text-anchor="middle">geometry</text>
-
-      <!-- aux heads -->
-      <path class="flowq" d="M580,225 C636,225 636,222 690,222" marker-end="url(#arq)"/>
-      <rect class="bx" x="694" y="198" width="172" height="48" stroke="#e2b341"/>
-      <text class="lbl" x="780" y="219" text-anchor="middle" fill="#e2b341">attribute head #1</text>
-      <text class="sub" x="780" y="235" text-anchor="middle">n classes</text>
-
-      <path class="flowq" d="M580,233 C630,233 630,286 690,286" marker-end="url(#arq)"/>
-      <rect class="bx" x="694" y="262" width="172" height="48" stroke="#e2b341"/>
-      <text class="lbl" x="780" y="283" text-anchor="middle" fill="#e2b341">attribute head #2</text>
-      <text class="sub" x="780" y="299" text-anchor="middle">n classes</text>
-
-      <path class="flowq" d="M580,240 C624,240 624,350 690,350" marker-end="url(#arq)" stroke-dasharray="3 4"/>
-      <rect class="bx" x="694" y="326" width="172" height="48" stroke="#e2b341" stroke-dasharray="4 4"/>
-      <text class="lbl" x="780" y="354" text-anchor="middle" fill="#8c9aa8">… as many as the data defines</text>
-
-      <text class="sub" x="640" y="408" text-anchor="middle" fill="#5e6b78">teal = the one shared embedding · every head is just a small classifier on top of it</text>
-    </svg>
-    <div class="cap">model.py — a forward hook stashes the input to class_predictor; aux heads live in an nn.ModuleDict keyed by name.</div>
-  </div>
-
-  <p>In code it's about as small as it sounds. Each head is built by <code>_build_aux_head</code> — a bare linear probe, or a tiny MLP if you ask for more layers:</p>
-<pre><span class="c"># model.py — one head per attribute spec, sharing one arch</span>
-self.aux_heads = nn.ModuleDict({
-    s.name: _build_aux_head(hidden, s.num_classes, arch)  <span class="c"># Linear, or small MLP</span>
-    for s in self.aux_specs
-})
-
-<span class="c"># non-invasive: grab the embedding feeding the class head</span>
-self.eomt.class_predictor.register_forward_hook(self._capture_query_embed)
-
-<span class="k">def</span> <span class="f">_capture_query_embed</span>(self, _m, inputs, _out):
-    self._query_embed = inputs[0]   <span class="c"># [B, Q, hidden]</span></pre>
-  <p class="dim" style="font-size:15px">Default head arch is a 2-layer MLP (<code>Linear → LayerNorm → GELU → Linear</code>); <code>layers=1</code> makes it a pure linear probe. The arch is stored in the checkpoint, so reloading rebuilds identical modules.</p>
-</section>
-
-<!-- ============ TRAINING ============ -->
-<section>
-  <div class="tag">Training — aux_cls.py</div>
-  <h2>It rides on the detector's own matching</h2>
-  <p>The clever part of training is that attributes never run their own matcher. Detection already solves "which query is responsible for which ground-truth object" via the <strong>Hungarian matcher</strong>. Attributes simply reuse that same query→GT assignment, then read the answer off the matched queries.</p>
-
-  <ol class="steps">
-    <li><b>Match</b><span class="d">Reuse <code>model.eomt.criterion.matcher</code> on the model's geometry (masks for <code>instance</code>, boxes for <code>detect</code>) to get <code>(query_idx, gt_idx)</code> pairs — the <em>same</em> assignment the detection loss used.</span></li>
-    <li><b>Gate (optional)</b><span class="d">The matcher pairs <em>every</em> GT, even barely-overlapping ones (common early on). <code>gate_indices</code> drops pairs whose predicted↔GT IoU is below a threshold, so attributes only learn from queries that actually localize the object.</span></li>
-    <li><b>Gather</b><span class="d"><code>_gather_matched</code> pulls just the matched rows out of <code>query_embed</code> → a tight <code>[N, hidden]</code> tensor of "real" instances.</span></li>
-    <li><b>Loss</b><span class="d">Each head runs on that tensor; cross-entropy against the per-instance attribute labels, summed across heads, scaled by <code>aux_w</code> (default 1.0), and added to the detector loss. Missing labels use <code>ignore_index</code> and contribute nothing.</span></li>
-    <li><b>Graph-safe zero</b><span class="d">If no query matched in a batch, it returns <code>embed.sum()*0</code> — a real zero that keeps autograd happy instead of crashing.</span></li>
-  </ol>
-
-<pre><span class="c"># aux_cls.py — the whole supervision, condensed</span>
-indices  = match_queries(model, out, geom_labels, class_labels)  <span class="c"># reuse Hungarian</span>
-indices  = gate_indices(out, indices, ..., iou_thr=0.5)          <span class="c"># keep well-localized</span>
-matched  = gather_matched(out, indices)                          <span class="c"># [N, hidden]</span>
-<span class="k">for</span> name, head <span class="k">in</span> model.aux_heads.items():
-    logits = head(matched)
-    loss  += w * F.<span class="f">cross_entropy</span>(logits, gt[name], ignore_index=-100)</pre>
-
-  <div class="note">
-    <span class="ic">★</span>
-    <p>The attribute "rides along for free": it reuses the backbone <em>and</em> the detector's matched queries, adding only a thin head and one CE term — not a second model or a second pass.</p>
-  </div>
-
-  <h3>It never hijacks model selection</h3>
-  <p>Per-head matched-query accuracy is printed live and written to <code>metrics.csv</code>, but it <strong>never drives</strong> which checkpoint becomes <code>best.pt</code> — that's still <code>segm/mAP</code> (or <code>bbox/mAP</code>). The attribute genuinely tags along without changing the detector's training contract.</p>
-</section>
-
-<!-- ============ DATA + INFERENCE ============ -->
-<section>
-  <div class="tag">Data &amp; inference</div>
-  <h2>Attributes live inside the COCO annotations</h2>
-  <p>Because every COCO annotation is already a per-instance object, alignment is automatic — <code>pycocotools</code> still parses the file untouched. Two additions define the heads; no YAML changes, the heads (count, classes, names) are discovered straight from the JSON, just like <code>nc</code>.</p>
-
-  <h3>1 · a top-level <code>attributes</code> list (the vocabulary)</h3>
-<pre>"attributes": [
-  {"name": <span class="s">"attribute_1"</span>, "categories": [
-     {"id": 1, "name": "value_a"}, {"id": 2, "name": "value_b"}, {"id": 3, "name": "value_c"}]},
-  {"name": <span class="s">"attribute_2"</span>, "categories": [
-     {"id": 0, "name": "value_x"}, {"id": 1, "name": "value_y"}, {"id": 2, "name": "value_z"}]}
-]</pre>
-  <h3>2 · a per-annotation <code>attributes</code> map</h3>
-<pre>{ "id": 1, "image_id": 42, "category_id": 1, "bbox": [...], "segmentation": [...],
-  "attributes": {<span class="s">"attribute_1"</span>: 3, <span class="s">"attribute_2"</span>: 0} }</pre>
-  <p class="dim" style="font-size:15px">Raw ids are remapped to a contiguous <code>0..n-1</code> per head (so <code>attribute_1</code>'s <code>1/2/3</code> → <code>0/1/2</code>). A missing or unknown value is ignored by that head's loss (never trained as class <code>0</code>), so a partly tagged dataset works; a JSON with no <code>attributes</code> is just instance segmentation.</p>
-
-  <h3>At inference</h3>
-  <p>Each kept detection gets an <code>aux = {head: {"ids", "probs"}}</code> entry, and <code>predict(plot=True)</code> renders every attribute next to the class label, using the names stored in the checkpoint — the primary class on the first row, each attribute + its confidence on the row beneath.</p>
-
-  <figure style="margin:30px 0 6px">
-    <img src="https://raw.githubusercontent.com/imagra93/attr-eomt/main/docs/examples/sample.jpg"
-         alt="Detected garments, each labelled with its primary class plus several independent per-instance attributes"
-         style="width:100%;height:auto;border-radius:10px;border:1px solid rgba(255,255,255,.12);display:block">
-    <figcaption class="dim" style="font-size:15px;margin-top:12px">
-      Every detected instance carries its <span class="pr-em">primary class</span> plus several <span class="ax-em">independent attributes</span> — all read off the same per-query embedding, drawn by <code>eomt.visualize.draw_instances</code> (primary class on the first row, each attribute + its confidence beneath).
-    </figcaption>
+<section class="hero">
+  <h1>Segment every object.<br>Read its attributes.<br>Link it across photos.</h1>
+  <p class="lead">One model trained on your labels, not hundreds of combined classes or a chain of models.</p>
+  <div class="go"><div class="pip"><span id="pip">pip install attr-eomt</span><button id="copy" type="button">Copy</button></div><a href="https://github.com/imagra93/attr-eomt#quick-start">Quick start</a><a href="https://pypi.org/project/attr-eomt/">PyPI</a></div>
+  <figure class="exam" id="exam" aria-label="Four X-rays of one exam, two views of each breast. Six detections that are three findings, each with its attributes.">
+    <div><div class="pair"><div class="frame"><svg class="film" viewBox="0 0 900 1200" aria-hidden="true"><use href="#R_CC"/><g class="f0" data-f="0"><use href="#R_CC-0" class="case"/><use href="#R_CC-0" class="edge"/></g></svg><span class="view">R CC</span></div><div class="frame"><svg class="film" viewBox="0 0 900 1200" aria-hidden="true"><use href="#R_MLO"/><g class="f0" data-f="0"><use href="#R_MLO-0" class="case"/><use href="#R_MLO-0" class="edge"/></g></svg><span class="view">R MLO</span></div><svg class="over" viewBox="0 0 1836.7 1200" aria-hidden="true"><g class="f0"><path class="link under f0" vector-effect="non-scaling-stroke" d="M532.3 446.1L1317.4 558.2"/><path class="link f0" vector-effect="non-scaling-stroke" d="M532.3 446.1L1317.4 558.2"/></g></svg><span class="lab chip f0" style="left:24.1%;top:32.1%">#0</span><span class="lab chip f0" style="left:74.2%;top:42.9%">#0</span><span class="lab solid f0" style="left:50%;top:41.8%">same 0.93</span></div>
+      <div class="cards"><div class="sum"><h3>6 detections in 4 photos, 3 findings.</h3><code>model.match("exam/")</code></div><article class="card f0" data-f="0" tabindex="0"><h3><span class="chip">#0</span>calcifications</h3><dl><div><dt>morphology</dt><dd>fine pleomorphic</dd></div><div><dt>distribution</dt><dd>grouped</dd></div><div><dt>suspicion</dt><dd>moderate</dd></div><div><dt>size</dt><dd>17 mm</dd></div></dl></article></div></div>
+    <div><div class="pair"><div class="frame"><svg class="film" viewBox="0 0 900 1200" aria-hidden="true"><use href="#L_CC"/><g class="f1" data-f="1"><use href="#L_CC-1" class="case"/><use href="#L_CC-1" class="edge"/></g><g class="f2" data-f="2"><use href="#L_CC-2" class="case"/><use href="#L_CC-2" class="edge"/></g></svg><span class="view r">L CC</span></div><div class="frame"><svg class="film" viewBox="0 0 900 1200" aria-hidden="true"><use href="#L_MLO"/><g class="f1" data-f="1"><use href="#L_MLO-1" class="case"/><use href="#L_MLO-1" class="edge"/></g><g class="f2" data-f="2"><use href="#L_MLO-2" class="case"/><use href="#L_MLO-2" class="edge"/></g></svg><span class="view r">L MLO</span></div><svg class="over" viewBox="0 0 1836.7 1200" aria-hidden="true"><g class="f1"><path class="link under f1" vector-effect="non-scaling-stroke" d="M454 370.5L1314.1 374.5"/><path class="link f1" vector-effect="non-scaling-stroke" d="M454 370.5L1314.1 374.5"/></g><g class="f2"><path class="link under f2" vector-effect="non-scaling-stroke" d="M495.8 847.5L1379.3 836.6"/><path class="link f2" vector-effect="non-scaling-stroke" d="M495.8 847.5L1379.3 836.6"/></g></svg><span class="lab chip f1" style="left:20.7%;top:27%">#1</span><span class="lab chip f1" style="left:73.7%;top:26.9%">#1</span><span class="lab solid f1" style="left:50%;top:31.1%">same 0.97</span><span class="lab chip f2" style="left:23.9%;top:67.8%">#2</span><span class="lab chip f2" style="left:76.8%;top:66.7%">#2</span><span class="lab solid f2" style="left:50%;top:70.2%">same 0.86</span></div>
+      <div class="cards"><article class="card f1" data-f="1" tabindex="0"><h3><span class="chip">#1</span>mass</h3><dl><div><dt>shape</dt><dd>irregular</dd></div><div><dt>margin</dt><dd>spiculated</dd></div><div><dt>density</dt><dd>high</dd></div><div><dt>suspicion</dt><dd>high</dd></div><div><dt>size</dt><dd>16 mm</dd></div></dl></article><article class="card f2" data-f="2" tabindex="0"><h3><span class="chip">#2</span>mass</h3><dl><div><dt>shape</dt><dd>oval</dd></div><div><dt>margin</dt><dd>circumscribed</dd></div><div><dt>density</dt><dd>equal</dd></div><div><dt>suspicion</dt><dd>low</dd></div><div><dt>size</dt><dd>12 mm</dd></div></dl></article></div></div>
+    <figcaption>Synthetic images and invented values, for illustration. Not for clinical use.</figcaption>
   </figure>
-
-  <div class="note q">
-    <span class="ic">↳</span>
-    <p>The same idea links instances across photos: a <strong>set matcher</strong> reads the per-query embedding and mask box of every detected instance of the photos, lets them attend to each other within and across photos, and gives every two instances of two photos a probability of being the same, trained on the matched queries of photos of one subject (<code>multiview: {matching: true}</code>); <code>EoMT.match()</code> turns that into one identity per instance.</p>
-  </div>
 </section>
 
-<!-- ============ TRAINING RECIPE ============ -->
-<section>
-  <div class="tag">Defaults that matter</div>
-  <h2>The training recipe, and the knobs</h2>
-  <p>Defaults follow the reference EoMT recipe. Each piece is a keyword argument to <code>train()</code>.</p>
-  <ul class="dim">
-    <li><strong>Effective batch via gradient accumulation</strong> — LR/WD/clip are tuned for an effective batch of 16; EoMT is a ViT (LayerNorm, no BatchNorm), so accumulation ≈ a true large batch at a fraction of the memory.</li>
-    <li><strong>EMA weights</strong> are validated and saved as <code>best.pt</code>; <code>last.pt</code> holds live weights + optimizer + EMA state for exact resume.</li>
-    <li><strong>Large-Scale Jitter</strong> for training, <strong>letterbox</strong> for eval/inference (the mode is stored per-checkpoint so <code>val</code>/<code>predict</code> match training automatically).</li>
-    <li><strong>AdamW</strong> at <code>1e-4</code> with no weight decay on norms/biases/embeddings. Layer-wise LR decay <code>0.8</code> on the encoder with the <em>top block at the full LR</em> (the last blocks process the queries, so there is no backbone multiplier), and a polynomial decay to 0 after a two-stage warmup: the head first, with the ViT held at 0, then the ViT.</li>
-    <li><strong>Masked-attention annealing</strong> <code>1 → 0</code>, one query block after the other, so the final sixth of training is mask-free and matches efficient (mask-less) inference.</li>
-  </ul>
+<section class="does" aria-label="What it does">
+  <article><div class="shot"><div class="frame"><svg class="film" viewBox="0 236 900 675" aria-hidden="true"><use href="#L_CC"/><g class="f1"><use href="#L_CC-1" class="case"/><use href="#L_CC-1" class="edge"/></g><g class="f2"><use href="#L_CC-2" class="case"/><use href="#L_CC-2" class="edge"/></g></svg></div><span class="lab s" style="left:51.9%;top:19.9%">mass 0.96</span><span class="lab e" style="left:43.8%;top:90.7%">mass 0.88</span></div>
+    <h2>Segment</h2><p class="dim">A mask and a class for every object. No NMS, so objects that overlap stay apart.</p><p class="you"><span>You label</span>a mask or a box, and a class</p></article>
+  <article><div class="shot"><div class="frame"><svg class="film" viewBox="197 222 400 300" aria-hidden="true"><use href="#L_CC"/><g class="f1"><use href="#L_CC-1" class="case"/><use href="#L_CC-1" class="edge"/></g><path d="M342 340L293 308M445 342L491 308M443 392L503 484" fill="none" stroke="#f1f4f7" stroke-width="1.6" vector-effect="non-scaling-stroke"/><path d="M349 434H445M349 427v14M445 427v14" fill="none" stroke="#f1f4f7" stroke-width="2.2" vector-effect="non-scaling-stroke"/></svg></div><span class="lab s" style="left:2%;top:24%">irregular 0.91</span><span class="lab e" style="left:98%;top:24%">spiculated 0.94</span><span class="lab" style="left:50%;top:80%">16.2 mm</span><span class="lab e" style="left:98%;top:92.5%">high density 0.88</span></div>
+    <h2>Read attributes</h2><p class="dim">Any number per object, categories or real numbers. Each one adds 0.3&nbsp;% to the L model’s parameters.</p><p class="you"><span>You label</span><code>attributes</code>, on the objects that have them</p></article>
+  <article><div class="pair"><div class="frame"><svg class="film" viewBox="120 200 640 979.6" aria-hidden="true"><use href="#L_CC"/><g class="f1"><use href="#L_CC-1" class="case"/><use href="#L_CC-1" class="edge"/></g><g class="f2"><use href="#L_CC-2" class="case"/><use href="#L_CC-2" class="edge"/></g></svg></div><div class="frame"><svg class="film" viewBox="120 200 640 979.6" aria-hidden="true"><use href="#L_MLO"/><g class="f1"><use href="#L_MLO-1" class="case"/><use href="#L_MLO-1" class="edge"/></g><g class="f2"><use href="#L_MLO-2" class="case"/><use href="#L_MLO-2" class="edge"/></g></svg></div><svg class="over" viewBox="0 0 1306.1 979.6" aria-hidden="true"><g class="f1"><path class="link under f1" vector-effect="non-scaling-stroke" d="M334 170.6L923.5 174.4"/><path class="link f1" vector-effect="non-scaling-stroke" d="M334 170.6L923.5 174.4"/></g><g class="f2"><path class="link under f2" vector-effect="non-scaling-stroke" d="M375.8 647.2L988.7 636.8"/><path class="link f2" vector-effect="non-scaling-stroke" d="M375.8 647.2L988.7 636.8"/></g></svg><span class="lab chip f1" style="left:19.9%;top:12.6%">#1</span><span class="lab chip f2" style="left:24.4%;top:62.6%">#2</span><span class="lab chip f1 r" style="left:76.1%;top:12.5%">#1</span><span class="lab chip f2 r" style="left:80%;top:61.3%">#2</span></div>
+    <h2>Link across photos</h2><p class="dim">Photos of one subject are read together, and each object keeps one identity across them.</p><p class="you"><span>You label</span><code>subject_id</code> and <code>instance_id</code></p></article>
+</section>
 
-  <p>Every setting has the reference recipe as its default and lives in one section of the run config (or a keyword of
-  <code>train()</code>; a mapping is merged over the YAML's section key by key):</p>
-  <table>
-    <thead><tr><th>section</th><th>what it holds</th></tr></thead>
+<section id="why">
+  <h2>Why attributes and not more classes</h2>
+  <p class="lead">A detector has one list of classes. To say that a mass is irregular, spiculated, dense and suspicious, it needs a class for that combination and for every other one. Most of them have a handful of examples, and one without examples can never be predicted.</p>
+  <p class="lead">Here each attribute is a question of its own. Every labelled object teaches all of its attributes, and a combination that is not in your data can still be predicted.</p>
+  <figure class="why" id="combos">
+    <div class="pick" role="group" aria-label="Attributes of a finding"><span>Add and remove attributes:</span></div>
+    <div class="count">
+      <div><h3>One class per combination</h3><div class="sq" id="flat" aria-hidden="true"></div></div>
+      <div class="n" aria-live="polite"><b id="flatn">344</b><p id="flatt">classes to learn. 1,000 labelled findings leave about 3 for each.</p></div>
+      <div class="h2"><h3>A class and independent attributes</h3><div class="heads" id="heads" aria-hidden="true"></div></div>
+      <div class="n"><b id="outn">29</b><p id="outt">outputs, and the size. The same 1,000 findings leave about 160 for each.</p></div>
+    </div>
+  </figure>
+  <p class="lead" style="margin-top:56px">The other usual way is a detector and then a classifier on the crop of each object.</p>
+  <div class="scroll" style="margin-top:20px"><table class="vs">
+    <thead><tr><th scope="col"></th><th scope="col">One class per combination</th><th scope="col">Detector + classifier on crops</th><th scope="col">attr-eomt</th></tr></thead>
     <tbody>
-      <tr><td><code>train</code></td><td><code>epochs</code>, <code>batch</code> (per GPU) / <code>nominal_batch</code> (16, the rest accumulated), <code>imgsz</code>, <code>workers</code>, <code>seed</code>, <code>init_weights</code>, <code>project</code> / <code>name</code>, <code>save_epochs</code> (also keep these epochs' weights)</td></tr>
-      <tr><td><code>model</code></td><td>architecture and loss weights of a new model: <code>fpn_scales</code>, <code>num_upscale_blocks</code>, <code>iou_aware_cls</code>, <code>quality_weight</code>, the pixel-detail branch for small and thin objects (<code>detail_width</code>, 128; 0: the 3.1 architecture), the attribute heads' shape</td></tr>
-      <tr><td><code>optim</code></td><td><code>lr0</code> (1e-4), <code>llrd</code> (0.8), <code>warmup_steps</code> ((500, 1000)), <code>poly_power</code> (0.9), <code>ema_decay</code> (0.9999), <code>mask_anneal</code> (on) / <code>mask_anneal_span</code> ([1/6, 5/6] of training)</td></tr>
-      <tr><td><code>aux</code></td><td>how the attribute heads train: <code>w</code>, <code>per_head</code>, <code>class_weights</code>, the IoU / class gate</td></tr>
-      <tr><td><code>aug</code></td><td>every augmentation knob (<code>AugConfig</code>): flip, Large-Scale Jitter, rotate / shear / perspective, gamma, grayscale, blur, noise, JPEG, glare, safe erasing, close-ups of small instances (<code>zoom_small_px</code>, off); mosaic / mixup / copy-paste and the instance-aware crop are off</td></tr>
-      <tr><td><code>val</code></td><td><code>interval</code> (1: every epoch), <code>imgsz</code>, <code>group_by</code>, <code>best_key</code></td></tr>
-      <tr><td><code>multiview</code></td><td>a post-training on photos of one subject: <code>xview</code>, <code>matching</code>, <code>gate</code>, <code>trainable</code>, <code>sets</code></td></tr>
+      <tr><th scope="row">Models to train and run</th><td data-h="One class per combination">1</td><td data-h="Detector + classifier on crops">2</td><td data-h="attr-eomt">1</td></tr>
+      <tr><th scope="row">Outputs to learn, in the example</th><td data-h="One class per combination">344</td><td data-h="Detector + classifier on crops">29</td><td data-h="attr-eomt">29</td></tr>
+      <tr><th scope="row">Work per photo</th><td data-h="One class per combination">1 pass</td><td data-h="Detector + classifier on crops">1 pass, and 1 per object</td><td data-h="attr-eomt">1 pass</td></tr>
+      <tr><th scope="row">An attribute is read from</th><td data-h="One class per combination">the class</td><td data-h="Detector + classifier on crops">the crop of the object</td><td data-h="attr-eomt">the object, within its photo</td></tr>
+      <tr><th scope="row">A measure, such as a size in mm</th><td data-h="One class per combination">only by ranges</td><td data-h="Detector + classifier on crops">yes</td><td data-h="attr-eomt">yes</td></tr>
+      <tr><th scope="row">A combination without examples</th><td data-h="One class per combination">cannot be predicted</td><td data-h="Detector + classifier on crops">can be predicted</td><td data-h="attr-eomt">can be predicted</td></tr>
+      <tr><th scope="row">The same object in another photo</th><td data-h="One class per combination">no</td><td data-h="Detector + classifier on crops">one more model</td><td data-h="attr-eomt"><code>match()</code></td></tr>
     </tbody>
-  </table>
+  </table></div>
+</section>
 
-  <div class="note" style="border-left-color:var(--warn)">
-    <span class="ic" style="color:var(--warn)">⚑</span>
-    <p><strong>Orientation gotcha.</strong> If an attribute encodes orientation, train with <code>aug: {flip_prob: 0}</code>, or mark the attribute <code>flip_aware</code> — a horizontal flip mirrors the pixels but <em>not</em> the label, silently corrupting it. The same goes for <code>vflip_prob</code> / <code>rot90_prob</code> (off by default) and, to a lesser degree, the small rotations (<code>rotate_prob</code>).</p>
+<section id="views">
+  <h2>Several photos of one subject</h2>
+  <p class="lead">What is hidden in one photo is often clear in another. A model that takes photos one by one cannot use that. This one can read the photos of a subject together.</p>
+  <figure class="views">
+    <div><div class="shot"><div class="frame"><svg class="film" viewBox="0 150 900 990.9" aria-hidden="true"><use href="#L_MLO"/><g class="f1"><use href="#L_MLO-1" class="case"/><use href="#L_MLO-1" class="edge"/></g><ellipse cx="486.4" cy="836.1" rx="50.7" ry="45.6" fill="none" stroke="#f1f4f7" stroke-width="2" stroke-dasharray="4 5" vector-effect="non-scaling-stroke"/></svg><span class="view r">L MLO</span></div><span class="lab up" style="left:48.1%;top:18%">mass 0.91</span><span class="lab down" style="left:54%;top:73.8%">0.21, not reported</span></div>
+      <h3>One photo at a time</h3><p>A small mass is hidden in dense tissue, and is lost.</p></div>
+    <div><div class="pair"><div class="frame"><svg class="film" viewBox="0 150 900 990.9" aria-hidden="true"><use href="#L_MLO"/><g class="f1"><use href="#L_MLO-1" class="case"/><use href="#L_MLO-1" class="edge"/></g><g class="f2"><use href="#L_MLO-2" class="case"/><use href="#L_MLO-2" class="edge"/></g></svg><span class="view r">L MLO</span></div><div class="frame"><svg class="film" viewBox="0 150 900 990.9" aria-hidden="true"><use href="#L_CC"/><g class="f1"><use href="#L_CC-1" class="case"/><use href="#L_CC-1" class="edge"/></g><g class="f2"><use href="#L_CC-2" class="case"/><use href="#L_CC-2" class="edge"/></g></svg><span class="view r">L CC</span></div><svg class="over" viewBox="0 0 1836.7 990.9" aria-hidden="true"><path d="M1341.7 673C1092.8 578 781.9 566.1 550.7 671.1" fill="none" stroke="var(--c2)" stroke-width="2.4" stroke-opacity="0.35" vector-effect="non-scaling-stroke"/><path d="M1341.7 685.5C1092.8 638 781.9 626.1 550.7 678.6" fill="none" stroke="var(--c2)" stroke-width="2.4" stroke-opacity="0.6" vector-effect="non-scaling-stroke"/><path d="M1341.7 698C1092.8 698 781.9 686.1 550.7 686.1" fill="none" stroke="var(--c2)" stroke-width="2.4" stroke-opacity="1" vector-effect="non-scaling-stroke"/><path d="M1341.7 710.5C1092.8 758 781.9 746.1 550.7 693.6" fill="none" stroke="var(--c2)" stroke-width="2.4" stroke-opacity="0.6" vector-effect="non-scaling-stroke"/><path d="M1341.7 723C1092.8 818 781.9 806.1 550.7 701.1" fill="none" stroke="var(--c2)" stroke-width="2.4" stroke-opacity="0.35" vector-effect="non-scaling-stroke"/><path d="M532.6 686.1l34.1 -18.2v36.4z" fill="var(--c2)"/></svg><span class="lab up" style="left:23.5%;top:18%">mass 0.94</span><span class="lab up" style="left:72.6%;top:18.1%">mass 0.96</span><span class="lab down" style="left:26.5%;top:72.2%">mass 0.79</span><span class="lab down" style="left:75.6%;top:73.3%">mass 0.88</span></div>
+      <h3>The two photos together</h3><p>The same mass is clear in the other view. Its query reads that photo too, so the mass is found in both and gets one identity.</p></div>
+  </figure>
+  <div class="two">
+    <div><h3>Reading together</h3><p>In its last four blocks, each photo also attends to the others: the vector of an object takes what the other views show of it. That step starts closed and opens as far as the training finds it useful. By default, a photo on its own is predicted exactly as before.</p></div>
+    <div><h3>Linking</h3><p>A small network looks at the objects of all the photos at once and gives each pair a probability of being the same one. <code>match()</code> turns the pairs into one identity per object, with its attributes agreed between its photos.</p></div>
   </div>
+  <p class="lead" style="margin-top:36px">Both are optional and trained afterwards, on top of a model that already works photo by photo. Validation scores every photo alone and with its set, so you see what the other photos give before you use them.</p>
 </section>
 
-<!-- ============ DEPLOY ============ -->
+<section id="how">
+  <h2>How it works</h2>
+  <p class="lead">Everything that is said about an object is read from one vector.</p>
+  <figure><div class="scroll slide" style="margin:0" tabindex="0" role="img" aria-label="Each photo goes through 20 blocks of a DINOv2 ViT and 4 more with learned queries. After each of these four, the photos read each other. Each object comes out as one vector, from which small heads read its class, mask, shape, margin and size. A set matcher compares the vectors of two photos and says whether they are the same finding.">
+  <svg class="arch" viewBox="0 0 1230 420" aria-hidden="true"><defs><clipPath id="thumb"><rect width="126" height="152" rx="6"/></clipPath></defs>
+    <g transform="translate(0 46)" clip-path="url(#thumb)"><svg width="126" height="152" viewBox="0 55 900 1085.7"><use href="#L_CC"/><g class="f2"><use href="#L_CC-2" class="case"/><use href="#L_CC-2" class="edge"/></g></svg></g><g transform="translate(0 250)" clip-path="url(#thumb)"><svg width="126" height="152" viewBox="0 55 900 1085.7"><use href="#L_MLO"/><g class="f2"><use href="#L_MLO-2" class="case"/><use href="#L_MLO-2" class="edge"/></g></svg></g>
+    <g id="lane"><path d="M134 122H169" stroke="var(--dim)" stroke-width="2"/><path d="M178 122l-11-6v12z" fill="var(--dim)"/><g fill="var(--idle)"><rect x="186" y="66" width="12" height="112" rx="3"/><rect x="206" y="66" width="12" height="112" rx="3"/><rect x="226" y="66" width="12" height="112" rx="3"/><rect x="246" y="66" width="12" height="112" rx="3"/><rect x="266" y="66" width="12" height="112" rx="3"/><rect x="286" y="66" width="12" height="112" rx="3"/><rect x="306" y="66" width="12" height="112" rx="3"/><rect x="326" y="66" width="12" height="112" rx="3"/><rect x="346" y="66" width="12" height="112" rx="3"/><rect x="366" y="66" width="12" height="112" rx="3"/><rect x="386" y="66" width="12" height="112" rx="3"/><rect x="406" y="66" width="12" height="112" rx="3"/><rect x="426" y="66" width="12" height="112" rx="3"/><rect x="446" y="66" width="12" height="112" rx="3"/><rect x="466" y="66" width="12" height="112" rx="3"/><rect x="486" y="66" width="12" height="112" rx="3"/><rect x="506" y="66" width="12" height="112" rx="3"/><rect x="526" y="66" width="12" height="112" rx="3"/><rect x="546" y="66" width="12" height="112" rx="3"/><rect x="566" y="66" width="12" height="112" rx="3"/></g><g fill="var(--dim)"><rect x="608" y="66" width="18" height="112" rx="4"/><rect x="658" y="66" width="18" height="112" rx="4"/><rect x="708" y="66" width="18" height="112" rx="4"/><rect x="758" y="66" width="18" height="112" rx="4"/></g><path d="M806 122H841" stroke="var(--dim)" stroke-width="2"/><path d="M850 122l-11-6v12z" fill="var(--dim)"/><circle cx="865" cy="74" r="6.5" fill="var(--idle)"/><circle cx="865" cy="90" r="6.5" fill="var(--idle)"/><circle cx="865" cy="106" r="6.5" fill="var(--idle)"/><circle cx="865" cy="122" r="6.5" fill="var(--c2)"/><circle cx="865" cy="138" r="6.5" fill="var(--idle)"/><circle cx="865" cy="154" r="6.5" fill="var(--idle)"/><circle cx="865" cy="170" r="6.5" fill="var(--idle)"/></g><use href="#lane" y="204"/>
+    <path d="M642 130V318" stroke="var(--c2)" stroke-width="3"/><path d="M642 122l-6.5 12h13zM642 326l-6.5-12h13z" fill="var(--c2)"/><path d="M692 130V318" stroke="var(--c2)" stroke-width="3"/><path d="M692 122l-6.5 12h13zM692 326l-6.5-12h13z" fill="var(--c2)"/><path d="M742 130V318" stroke="var(--c2)" stroke-width="3"/><path d="M742 122l-6.5 12h13zM742 326l-6.5-12h13z" fill="var(--c2)"/><path d="M792 130V318" stroke="var(--c2)" stroke-width="3"/><path d="M792 122l-6.5 12h13zM792 326l-6.5-12h13z" fill="var(--c2)"/>
+    <path d="M876 122C918 122 908 21 956 21" stroke="var(--dim)" stroke-width="2.2" fill="none"/><rect class="box" x="956" y="4" width="100" height="35" rx="6" stroke="var(--dim)"/><text x="1006" y="28" class="m">class</text><text x="1070" y="28" class="b">mass</text><path d="M876 122C918 122 908 66 956 66" stroke="var(--dim)" stroke-width="2.2" fill="none"/><rect class="box" x="956" y="49" width="100" height="35" rx="6" stroke="var(--dim)"/><text x="1006" y="73" class="m">mask</text><ellipse cx="1090" cy="66" rx="19" ry="13" transform="rotate(-18 1090 66)" fill="var(--c2)" fill-opacity=".2" stroke="var(--c2)" stroke-width="2.4"/><path d="M876 122C918 122 908 111 956 111" stroke="var(--c1)" stroke-width="2.2" fill="none"/><rect class="box" x="956" y="94" width="100" height="35" rx="6" stroke="var(--c1)"/><text x="1006" y="118" class="m">shape</text><text x="1070" y="118" class="b">oval</text><path d="M876 122C918 122 908 156 956 156" stroke="var(--c1)" stroke-width="2.2" fill="none"/><rect class="box" x="956" y="139" width="100" height="35" rx="6" stroke="var(--c1)"/><text x="1006" y="163" class="m">margin</text><text x="1070" y="163" class="b">circumscribed</text><path d="M876 122C918 122 908 201 956 201" stroke="var(--c1)" stroke-width="2.2" fill="none"/><rect class="box" x="956" y="184" width="100" height="35" rx="6" stroke="var(--c1)"/><text x="1006" y="208" class="m">size</text><text x="1070" y="208" class="b">12.3 mm</text>
+    <path d="M869 131C882 252 896 314 956 314M876 326C912 326 908 332 956 332" stroke="var(--c2)" stroke-width="2.6" fill="none"/><rect class="box" x="956" y="296" width="132" height="54" rx="6" stroke="var(--c2)"/><text x="1022" y="330" class="m">set matcher</text><text x="1102" y="320" class="b">the same</text><text x="1102" y="344" class="b">finding, 0.86</text>
+    <text x="186" y="46">DINOv2 ViT, 20 blocks</text><text x="608" y="46">4 more, with queries</text><text x="584" y="219" class="end">after each, the photos</text><text x="584" y="244" class="end">read each other</text><text x="865" y="412" class="m">one vector per object</text>
+  </svg>
+  </div></figure>
+  <div class="three">
+    <div style="--c:var(--dim)"><h3>EoMT</h3><p>A plain ViT whose last blocks also process a set of learned queries. Each query settles on one object. No decoder and no NMS, so two objects that overlap stay two.</p></div>
+    <div class="f1"><h3>Attributes</h3><p>A two-layer network each, on the vector the class is read from. Each one adds 0.3&nbsp;% to the parameters of the L model.</p></div>
+    <div class="f2"><h3>Several photos</h3><p>The attention between photos and the set matcher. Optional, and trained afterwards: 5.7&nbsp;% more parameters in L.</p></div>
+  </div>
+
+  <h3 class="sub" style="font-size:29px">How an attribute learns</h3>
+  <ol>
+    <li><b>From the detector’s own pairs.</b> Training already decides which query answers for which labelled object. The attributes use the same pairs.</li>
+    <li><b>Only from good ones.</b> A pair counts when the predicted mask covers the object well (IoU of 0.5 or more) and its class is right.</li>
+    <li><b>Only from what is labelled.</b> A missing value, or an attribute that does not apply to that class, adds nothing to the loss.</li>
+  </ol>
+  <div class="sub" style="margin-top:0"><pre><i># every head reads the vector the class is read from</i>
+vectors = out[<u>"query_embed"</u>]                                <i># photos x queries x width</i>
+answers = {name: head(vectors) for name, head in model.aux_heads.items()}</pre></div>
+
+  <div class="scroll" style="margin-top:64px"><table>
+    <thead><tr><th scope="col">Size</th><th scope="col">Backbone</th><th scope="col">Width</th><th scope="col">Blocks</th><th scope="col">Queries</th><th scope="col">Parameters</th><th scope="col">Each attribute</th><th scope="col">Several photos</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><code>s</code></th><td data-h="Backbone">DINOv2-small</td><td data-h="Width">384</td><td data-h="Blocks">12</td><td data-h="Queries">100</td><td data-h="Parameters">29 M</td><td data-h="Each attribute">+0.15 M</td><td data-h="Several photos">+5.0 M</td></tr>
+      <tr><th scope="row"><code>b</code></th><td data-h="Backbone">DINOv2-base</td><td data-h="Width">768</td><td data-h="Blocks">12</td><td data-h="Queries">200</td><td data-h="Parameters">111 M</td><td data-h="Each attribute">+0.6 M</td><td data-h="Several photos">+12.2 M</td></tr>
+      <tr><th scope="row"><code>l</code></th><td data-h="Backbone">DINOv2-large</td><td data-h="Width">1024</td><td data-h="Blocks">24</td><td data-h="Queries">200</td><td data-h="Parameters">346 M</td><td data-h="Each attribute">+1.1 M</td><td data-h="Several photos">+19.7 M</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="use">
+  <h2>Use it</h2>
+  <div class="step" style="margin-top:36px"><div><h3>Label</h3><p>A COCO file with three additions. <code>attributes</code> says what each object is like, <code>subject_id</code> which photos go together, and <code>instance_id</code> which objects are the same. Label only what you have.</p></div>
+<pre><u>"attributes"</u>: [
+  {"name": "shape", "categories": [{"id": 1, "name": "oval"}, ...]},
+  {"name": "size_mm", "type": "regression", "unit": "mm"}, ...
+],
+"images": [{"id": 3, "file_name": "exam_07/3_LCC.png", ...,
+            <u>"subject_id"</u>: "exam_07"}],
+"annotations": [{"id": 5, "image_id": 3, "category_id": 1, ...,
+                 <u>"instance_id"</u>: "mass_a",
+                 <u>"attributes"</u>: {"shape": 4, "size_mm": 16.2}}]</pre></div>
+  <div class="step"><div><h3>Say what to learn</h3><p>One file holds the data and the settings. An attribute applies to every class, or only to those it makes sense for.</p></div>
+<pre>path: datasets/mammography
+train_images: images/train
+train_json: annotations/train.json
+val_images: images/val
+val_json: annotations/val.json
+
+attributes:
+  shape:      {applies_to: [mass]}
+  margin:     {applies_to: [mass]}
+  morphology: {applies_to: [calcifications]}
+  suspicion:
+  size_mm:    {log: true}</pre></div>
+  <div class="step"><div><h3>Train</h3><p>First photo by photo. Then, if you have several photos of each subject, on them together.</p></div>
+<pre>from eomt import EoMT
+
+model = EoMT(<u>"l"</u>)
+model.train(data=<u>"exams.yaml"</u>)
+model.train(data=<u>"exams.yaml"</u>, epochs=4, batch=1,
+            multiview={"xview": True, "matching": True})</pre></div>
+  <div class="step"><div><h3>Read</h3><p><code>predict()</code> gives the objects of each photo. <code>match()</code> gives the objects of a subject, each one once.</p></div>
+<pre>exam = model.match(<u>"exam/"</u>)
+exam["identities"][1]
+<i># {'identity_id': 1, 'class_name': 'mass', 'num_photos': 2,
+#  'attributes': {'shape': 'irregular', 'margin': 'spiculated',
+#                 'density': 'high', 'suspicion': 'high'},
+#  'values': {'size_mm': 16.2}, ...}</i></pre></div>
+</section>
+
 <section>
-  <div class="tag">Deployment</div>
-  <h2>Half the file, the same predictions</h2>
-  <p>Inference runs in bf16 on a GPU by default. <code>save(path, dtype="bf16")</code> (or <code>scripts/export.py</code>) stores the Linear and Conv weights in bf16, about half the checkpoint, and scores like the fp32 one.</p>
-<pre>m = EoMT(<span class="s">"runs/train/eomt-l"</span>)
-m.<span class="f">save</span>(<span class="s">"best_bf16.pt"</span>, dtype=<span class="s">"bf16"</span>)
-EoMT(<span class="s">"best_bf16.pt"</span>).<span class="f">predict</span>(<span class="s">"images/"</span>, batch=<span class="n">16</span>, stream=<span class="kw">True</span>)</pre>
+  <h2>Other data, the same three questions</h2>
+  <div class="scroll" style="margin-top:32px"><table>
+    <thead><tr><th scope="col">Photos of</th><th scope="col">Class</th><th scope="col">Attributes</th><th scope="col">Linked across</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">a shop shelf</th><td data-h="Class">product</td><td data-h="Attributes">facing, price label, units left</td><td data-h="Linked across">consecutive photos of the shelf</td></tr>
+      <tr><th scope="row">a part on a production line</th><td data-h="Class">defect</td><td data-h="Attributes">severity, length in mm</td><td data-h="Linked across">the cameras around the part</td></tr>
+      <tr><th scope="row">a building</th><td data-h="Class">element</td><td data-h="Attributes">material, condition</td><td data-h="Linked across">façades and visits</td></tr>
+      <tr><th scope="row">a microscope slide</th><td data-h="Class">cell</td><td data-h="Attributes">health, diameter</td><td data-h="Linked across">neighbouring fields</td></tr>
+    </tbody>
+  </table></div>
 </section>
-
-<!-- ============ RECAP ============ -->
-<section style="border-bottom:none">
-  <div class="tag">The whole idea, once more</div>
-  <h2>Factorize the labels, tap the embedding, reuse the match</h2>
-  <p>Keep the primary taxonomy small and well-populated. For every orthogonal axis — each an independent attribute — attach an <span class="ax-em">independent head</span> that reads the <span class="q-em">per-query embedding</span> the detector already produces, supervise it on the <span class="pr-em">detector's own Hungarian match</span>, and add a cross-entropy term. You get composable, generalizing per-instance attributes for almost no extra compute, and the primary detection metric stays exactly as it was.</p>
-</section>
-
 </main>
 
 <footer class="wrap">
-  Built from imagra93/attr-eomt — README + eomt/aux_cls.py, eomt/model.py, eomt/config.py.
-  Source: <a href="https://github.com/imagra93/attr-eomt">github.com/imagra93/attr-eomt</a> · Apache-2.0.
+  <nav aria-label="Reference"><a href="https://github.com/imagra93/attr-eomt#data">Data</a><a href="https://github.com/imagra93/attr-eomt#the-run-config">Run config</a><a href="https://github.com/imagra93/attr-eomt#training-on-several-photos">Training on several photos</a><a href="https://github.com/imagra93/attr-eomt#training-recipe">Training recipe</a><a href="https://github.com/imagra93/attr-eomt#inference">Inference</a><a href="https://github.com/imagra93/attr-eomt#faster-inference">Faster inference</a><a href="https://github.com/imagra93/attr-eomt/blob/main/CHANGELOG.md">Changelog</a></nav>
+  <p>attr-eomt is an Apache-2.0 implementation of <a href="https://arxiv.org/abs/2503.19108">EoMT</a> (CVPR 2025) on DINOv2. The X-rays are synthetic and the values invented: no model was trained on medical data for this page, and attr-eomt is not a medical device.</p>
 </footer>
 
 <script>
-(function(){
-  var t=document.getElementById('t'),c=document.getElementById('c'),d=document.getElementById('d');
-  var to=document.getElementById('to'),co=document.getElementById('co'),doo=document.getElementById('do');
-  var flat=document.getElementById('flat'),fac=document.getElementById('fac');
-  var flatx=document.getElementById('flatx'),facx=document.getElementById('facx'),ratio=document.getElementById('ratio');
-  function upd(){
-    var T=+t.value,C=+c.value,D=+d.value;
-    to.textContent=T;co.textContent=C;doo.textContent=D;
-    var f=T*C*D, g=T+C+D;
-    flat.textContent=f; fac.textContent=g;
-    flatx.textContent=T+' × '+C+' × '+D+' leaf classes';
-    facx.textContent=T+' + '+C+' + '+D+' outputs';
-    ratio.textContent=(f/g).toFixed(1)+'×';
-  }
-  [t,c,d].forEach(function(s){s.addEventListener('input',upd)});
-  upd();
-})();
+// copy the install command
+document.getElementById('copy').onclick = async (e) => {
+  try { await navigator.clipboard.writeText(document.getElementById('pip').textContent); e.target.textContent = 'Copied' } catch { getSelection().selectAllChildren(document.getElementById('pip')) }
+  setTimeout(() => e.target.textContent = 'Copy', 1600);
+};
+// a finding lights up in every view, from its card or from its outline
+const exam = document.getElementById('exam');
+for (const el of exam.querySelectorAll('[data-f]')) {
+  const on = () => exam.dataset.on = el.dataset.f, off = () => delete exam.dataset.on;
+  el.onpointerenter = el.onfocus = on; el.onpointerleave = el.onblur = off;
+}
+// classes multiply, attributes add: what the figure counts, with the attributes that are switched on
+const ATTR = [['shape', 4, 'mass', 'irregular'], ['margin', 4, 'mass', 'spiculated'], ['density', 4, 'mass', 'high'], ['suspicion', 4, '', 'high'],
+  ['morphology', 4, 'calcifications', ''], ['distribution', 5, 'calcifications', '']], on = new Set(ATTR.map((a) => a[0]));
+const $ = (id) => document.getElementById(id), sq = (n, lit) => Array.from({ length: n }, (_, i) => `<i${i === lit ? ' class="on"' : ''}></i>`).join('');
+function count() {
+  const has = ATTR.filter((a) => on.has(a[0])), times = (c) => has.filter((a) => a[2] === c).reduce((n, a) => n * a[1], 1), all = times('');
+  const mass = times('mass') * all, calc = times('calcifications') * all, flat = mass + calc + 2 * all, out = 4 + has.reduce((n, a) => n + a[1], 0);
+  const of = (c) => has.filter((a) => a[2] === c).length;   // labels per finding, with the findings spread evenly over the combinations
+  const labels = 1 + of('') + (of('mass') * mass + of('calcifications') * calc) / flat, round = (x) => x < 20 ? Math.round(x) : +x.toPrecision(2);
+  $('flat').innerHTML = sq(flat, mass - 1); $('flatn').textContent = flat; $('outn').textContent = out;
+  $('flatt').textContent = `classes to learn. 1,000 labelled findings leave about ${round(1000 / flat)} for each.`;
+  $('outt').textContent = `outputs, and the size. The same 1,000 findings leave about ${round(1000 * labels / out)} for each.`;
+  $('heads').innerHTML = [['class', 4, '', 'mass', 0], ...has].map((a) => `<div><div class="sq">${sq(a[1], a[4] ?? (a[3] ? a[1] - 1 : -1))}</div><span>${a[0]}</span>${a[3] || (a[0] === 'distribution' && on.has('morphology') ? '' : '<span class="only">calcifications only</span>')}</div>`).join('')
+    + '<div><div class="rule"></div><span>size</span>16.2 mm</div>';
+}
+for (const [name] of ATTR) {
+  const b = document.createElement('button'); b.type = 'button'; b.textContent = name; b.setAttribute('aria-pressed', 'true');
+  b.onclick = () => { const add = !on.has(name); add ? on.add(name) : on.delete(name); b.setAttribute('aria-pressed', add); count() };
+  document.querySelector('.pick').append(b);
+}
+count();
 </script>
 </body>
 </html>
