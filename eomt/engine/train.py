@@ -1539,7 +1539,8 @@ def train(
 
     step_model = _Forward(net, micro_step)
     if world > 1:  # the masked-attention probabilities are set alike on every process
-        step_model = DistributedDataParallel(step_model, device_ids=[dev.index], broadcast_buffers=False,
+        step_model = DistributedDataParallel(step_model, device_ids=[dev.index] if dev.type == "cuda" else None,
+                                             broadcast_buffers=False,
                                              gradient_as_bucket_view=True)  # the gradients live in DDP's buckets
     ema_model = ModelEMA(net, decay=ocfg.ema_decay, tau=ocfg.ema_tau, device=dev) if ocfg.ema else None
     if ema_model is not None and resume_ckpt is not None and resume_ckpt.get("ema"):
