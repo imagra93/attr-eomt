@@ -168,7 +168,7 @@ def track(model, source, *, plot: bool = False, save: str = "runs/track", fps: f
 # ---------------------------------------------------------------------------------------------------------------------
 
 #: What :func:`evaluate_clips` measures, each for the frames in a row and (``_alone``) one by one.
-_CLIP_KEYS = ("idf1", "f1", "kept", "new")
+_CLIP_KEYS = ("idf1", "f1", "kept", "new", "flicker")
 
 
 def clip_metric_keys() -> list[str]:
@@ -181,15 +181,16 @@ class ClipScores:
     detections, :meth:`close` the clip."""
 
     #: matched detections; detections; instances; matched with the identity right; (same query as before, times seen
-    #: again); (found in their first frame, instances that come in after the clip's first)
-    names = ("tp", "det", "gt", "idtp", "same", "again", "found", "came")
+    #: again); (found in their first frame, instances that come in after the clip's first); (found in one of two frames in
+    #: a row and not in the other, times seen in two)
+    names = ("tp", "det", "gt", "idtp", "same", "again", "found", "came", "flips", "twice")
 
     def __init__(self) -> None:
         self.n = dict.fromkeys(self.names, 0)
         self._open()
 
     def _open(self) -> None:
-        self._t, self._overlap, self._last, self._seen = 0, {}, {}, set()
+        self._t, self._overlap, self._last, self._seen, self._before = 0, {}, {}, set(), {}
 
     def add(self, queries: list[int], ids: list[int], iou: np.ndarray, gate: float = 0.5) -> None:
         """A frame: the queries of its detections, the identities of its instances and the IoU of each pair, 0 where their
@@ -207,6 +208,10 @@ class ClipScores:
                 n["came"] += 1
                 n["found"] += i in at
             self._seen.add(i)
+        both = [i for i in ids if i in self._before]
+        n["twice"] += len(both)
+        n["flips"] += sum(self._before[i] != (i in at) for i in both)
+        self._before = {i: i in at for i in ids}
         for i, q in at.items():
             if i in self._last:
                 n["again"] += 1
@@ -230,7 +235,8 @@ class ClipScores:
             return a / b if b else float("nan")
 
         return {"idf1": share(2 * n["idtp"], n["det"] + n["gt"]), "f1": share(2 * n["tp"], n["det"] + n["gt"]),
-                "kept": share(n["same"], n["again"]), "new": share(n["found"], n["came"])}
+                "kept": share(n["same"], n["again"]), "new": share(n["found"], n["came"]),
+                "flicker": share(n["flips"], n["twice"])}
 
 
 @torch.no_grad()
@@ -244,7 +250,9 @@ def evaluate_clips(model, clips, *, device, num_workers: int = 4, amp: bool = Fa
       one that goes with that instance over the clip;
     * ``clips/f1``: the detections alone, whoever they are: what identity could reach;
     * ``clips/kept``: of the times an instance is found again, those at the query it had the last time;
-    * ``clips/new``: of the instances that come in after the first frame, those found at once.
+    * ``clips/new``: of the instances that come in after the first frame, those found at once;
+    * ``clips/flicker``: of the times an instance is in two frames in a row, those it is found in one and not in the other
+      (the lower the better).
 
     ``..._alone``: the same with each frame as a photo, without memory: what the queries of a model of photos keep by
     themselves."""

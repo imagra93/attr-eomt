@@ -82,6 +82,18 @@ val:
 #   match_deep: false              # the set matcher's loss on every one of its layers
 #   sets: {max_views: 4, sizes: {2: 0.2, 3: 0.2, 4: 0.6}, p_single: 0.3, p_shared: 0.5, p_hard: 0.25}
 
+# --- a training on video, clips made of the photos (VideoConfig): with mode: video and init_weights, the model it goes on
+# from, in the train section
+# video:
+#   frames: 5                      # the frames of a clip
+#   pan: 0.15                      # the camera, from a frame to the next, at most: a share of the frame,
+#   zoom: 1.15                     # a factor
+#   rotate: 5.0                    # and degrees
+#   paste_prob: 0.3                # clips with instances of another photo that move over them
+#   occlude_prob: 0.3              # clips where something hides an instance for a moment
+#   query_drop: 0.1                # the share of the queries that forget, at each frame
+#   val_clips: 200                 # the validation photos made into the clips it is scored on
+
 # --- saved in every checkpoint: the defaults of predict() / match() with the trained model
 inference:
   conf_thres: 0.3                  # or auto, with score: presence: the best F1 of each validation's photos

@@ -46,7 +46,7 @@ def _datasets_dir() -> Path:
     ``./datasets`` under the current directory."""
     return Path(os.environ.get("EOMT_DATASETS") or "datasets").expanduser().resolve()
 #: The settings sections of a run (``train()`` keywords and run config sections), merged key by key.
-_SECTIONS = ("attributes", "aug", "model", "optim", "aux", "val", "multiview", "inference")
+_SECTIONS = ("attributes", "aug", "model", "optim", "aux", "val", "multiview", "video", "inference")
 
 
 #: What :meth:`EoMT.push_to_hub` leaves out of the record of the run: where its data lies on the machine that trained it.
@@ -276,7 +276,8 @@ class EoMT:
         top-level keyword (``epochs``, ``batch``, ...) replaces the YAML's ``train`` value, and a section given as a mapping
         (``optim={"lr0": 5e-5}``) is merged over the YAML's section key by key. A model loaded from a checkpoint is
         warm-started from it (weights only, a new run), or with ``resume=True`` continues that run (its ``last.pt``), with
-        the ``data`` it was trained with. Returns the engine's result dict and loads the best weights into this object.
+        the ``data`` it was trained with. ``mode="video"`` trains it to follow objects through a video, on clips made of the
+        photos (then :meth:`track`). Returns the engine's result dict and loads the best weights into this object.
         :func:`check_train` checks the same run without training it.
         """
         from .engine.train import train as _train
@@ -424,6 +425,32 @@ class EoMT:
                                         score=score),
                         imgsz=_resolve_imgsz(imgsz, self.model), batch=batch, stream=stream, amp=amp, augment=augment,
                         tiles=tiles, subject=subject, fill=fill, **draw)
+
+    # ------------------------------------------------------------------ track
+    def track(self, source, *, plot: bool = False, save: str = "runs/track", conf_thres: float | None = None,
+              max_det: int | None = None, mask_thresh: float | None = None, score: str | None = None,
+              imgsz: int | None = None, amp: bool | str = "auto", max_gap: int = 30, fps: float | None = None, **draw):
+        """Follow the objects of a video with a model trained on it (``train(mode="video")``): a generator of one result a
+        frame, as :meth:`predict`'s and with ``track_ids``, who each object is: the same number in every frame that shows it
+        (:func:`eomt.engine.video.track`). ``source``: a video file (it needs the ``track`` extra), a folder of images or a
+        list of them, or any iterable of frames. ``plot=True`` also writes ``<save>/<name>.mp4`` as the results are read.
+        An object that comes back within ``max_gap`` frames is the same one. ``conf_thres`` / ``max_det`` / ``mask_thresh`` /
+        ``score`` / ``imgsz`` as in :meth:`predict`; ``draw`` options: ``alpha``, ``show_scores``."""
+        from .engine.video import track as _track
+
+        return _track(self.model, source, plot=plot, save=save, fps=fps, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp,
+                      max_gap=max_gap, **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det,
+                                                       mask_thresh=mask_thresh, score=score), **draw)
+
+    def tracker(self, *, conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
+                score: str | None = None, imgsz: int | None = None, amp: bool | str = "auto", max_gap: int = 30):
+        """:meth:`track` a frame at a time, for a camera: ``t = model.tracker(); result = t(frame)``, and ``t.reset()``
+        before another video (:class:`eomt.engine.video.Tracker`). One for each video that runs at once."""
+        from .engine.video import Tracker
+
+        return Tracker(self.model, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, max_gap=max_gap,
+                       **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
+                                       score=score))
 
     # ------------------------------------------------------------------ match
     def match(self, source: str | Path, *, plot: bool = True, save: str | None = "runs/match",

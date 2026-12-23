@@ -14,6 +14,8 @@ dataclass or a plain mapping of its fields (the run config YAML's sections, :mod
 * ``val`` (:class:`ValConfig`): validation and the metric ``best.pt`` is chosen on;
 * ``multiview`` (:class:`MultiviewConfig`): the post-training on sets of photos of one subject — cross-view attention
   and / or a set matcher that links instances across photos;
+* ``video`` (:class:`~eomt.data.clips.VideoConfig`), with ``mode="video"``: the training of a checkpoint on clips made of
+  the photos, so that it follows objects from frame to frame;
 * ``attributes`` and ``inference``: which attribute heads train and how; the predict defaults saved with the model.
 
 ``device="0,1"`` trains on several GPUs, one process each (DistributedDataParallel).
@@ -60,6 +62,7 @@ from ..config import (
 )
 from ..data import (CocoDetection, CocoInstanceSeg, CocoSubjectSets, CocoValImages, collate_sets, collate_train,
                     init_worker)
+from ..data.clips import CocoClips, VideoConfig, collate_clips
 from ..data.coco import _attr_label, check_behaviors
 from ..data.subjects import SubjectSetConfig
 from ..data.transforms import AugConfig
@@ -81,6 +84,7 @@ from ..serialization import (
 )
 from .batches import Batches, Seeded
 from .distributed import broadcast, is_main, launch, rank, sum_over_processes, world_size
+from .video import clip_metric_keys, evaluate_clips
 from .validate import (
     _PHOTO_KEYS,
     _SEGM_KEYS,
@@ -273,7 +277,7 @@ class ValConfig:
     ``group_by`` (an image field, or several) adds the main metrics per value of that field. ``best_key`` is the
     ``metrics.csv`` validation column (without ``val/``) ``best.pt`` is chosen on, highest first (default: ``segm/mAP``,
     ``bbox/mAP`` for the detect family, ``sets/segm/mAP_set`` (``sets/bbox/mAP_set``) for a multi-view post-training, ``sets/match/f1`` for a
-    set matcher alone)."""
+    set matcher alone, ``clips/idf1`` for a training on video)."""
 
     interval: int = 1
     final_epochs: int = 0
@@ -643,14 +647,17 @@ def _aux_metric(spec) -> str:
     return "aux_mae" if spec.regression else "aux_acc"
 
 
-def _adopt_checkpoint_aux(ds, ckpt: dict) -> None:
+def _adopt_checkpoint_aux(ds, ckpt: dict, chosen=None) -> None:
     """Keep a post-trained checkpoint's attribute heads as they were trained: its standardization of the regression
-    values, its flip-aware swaps and scopes, over the dataset's vocabularies (which must be the same)."""
-    saved = {s.name: s for s in aux_specs_from_meta(ckpt.get("aux_heads"))}
+    values, its flip-aware swaps and scopes, over the dataset's vocabularies (which must be the same). ``chosen``: the heads
+    the run asks for (None: all of the checkpoint's); one that the checkpoint has not is new."""
+    saved = {s.name: s for s in aux_specs_from_meta(ckpt.get("aux_heads")) if chosen is None or s.name in chosen}
     missing = set(saved) - {s.name for s in ds.aux_specs}
     if missing:  # the post-trained checkpoint would silently lose them
         raise ValueError(f"the dataset does not define the checkpoint's attribute heads {sorted(missing)}")
     for s in ds.aux_specs:
+        if s.name not in saved:
+            continue
         ck = saved[s.name]
         if not s.regression and s.names != ck.names:
             raise ValueError(f"attribute {s.name!r}: the dataset's categories {s.names} differ from the checkpoint's {ck.names}")
@@ -683,11 +690,12 @@ def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float
 
 def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect: bool = False,
                     sets: SubjectSetConfig | None = None, fixed=None, rect: bool = False,
-                    patch_size: int = PATCH_SIZE) -> dict:
+                    patch_size: int = PATCH_SIZE, video: VideoConfig | None = None) -> dict:
     """The validation data of a run: ``photos`` (the val images one by one, COCO mAP), with their annotations for the
     matched-query attribute metrics when there are heads, and, for a multi-view post-training (``sets``), ``sets``: fixed
     sets of the val photos of each subject, unaugmented (``fixed`` file names, else drawn with seed 0; ``rect``: each
-    photo in its own shape, for a model of rectangular inputs). ``aux`` is the ``(specs, id maps)`` the attribute labels
+    photo in its own shape, for a model of rectangular inputs), and, for a training on ``video``, ``clips``: fixed clips made
+    of ``video.val_clips`` of the photos. ``aux`` is the ``(specs, id maps)`` the attribute labels
     are read with."""
     parts: dict = {}
     if not (val_images and val_json):
@@ -698,6 +706,9 @@ def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect
         parts["sets"] = CocoSubjectSets(val_images, val_json, imgsz=imgsz, aug=aug_cfg, seed=0, augment=False,
                                         sets={**dataclasses.asdict(sets), "p_single": 0.0, "p_hard": 0.0, "p_random": 0.0},
                                         shared_aux=aux, fixed=fixed, rect=rect, patch_size=patch_size, boxes=is_detect)
+    if video is not None and video.val_clips:
+        parts["clips"] = CocoClips(val_images, val_json, imgsz=imgsz, video=video, boxes=is_detect, aug=aug_cfg, seed=0,
+                                   augment=False, limit=video.val_clips, shared_aux=aux, rect=rect, patch_size=patch_size)
     return parts
 
 
@@ -717,6 +728,8 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
     if "sets" in parts:
         keys += set_metric_keys("sets", specs, gated=bool(link_group_by), groups=set_group_values(parts["sets"], group_by),
                                 boxed=is_detect)
+    if "clips" in parts:
+        keys += clip_metric_keys()
     return keys
 
 
@@ -799,6 +812,14 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
                   f" links F1 {_fmt(m(f'match{g}/f1'))} at {_fmt(m(f'match{g}/thres'), 2)} (re-ID of the photos alone "
                   f"{_fmt(m(f'reid{g}/f1'))}), at the stored threshold {_fmt(m('match/f1_stored'))}; identities per "
                   f"subject (B-cubed F1) {_fmt(m('match/cluster_f1'))}")
+    if "clips" in parts:  # with the settings inference runs with: what a tracker shows
+        metrics.update(evaluate_clips(model, parts["clips"], device=device, num_workers=workers, amp=amp, conf_thres=link_conf,
+                                      score=link_score, max_det=max_det, verbose=verbose and main))
+        if main:
+            LOG.info(f"{tag} val clips, each frame alone -> after the one before: " + "; ".join(
+                f"{what} {_fmt(metrics[f'clips/{k}_alone'])} -> {_fmt(metrics[f'clips/{k}'])}" for k, what in (
+                    ("idf1", "IDF1"), ("f1", "F1"), ("kept", "identities kept"), ("new", "new objects found at once"),
+                    ("flicker", "flicker"))))
     return metrics, aux_pc
 
 
@@ -991,8 +1012,30 @@ def _rect(rect: bool | None, family: str, train_transform, src: dict | None = No
 _SWITCHES = ("amp", "keep_empty", "compile", "recompute_masks")
 
 
-def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgsz_mix, rect, family, train_transform, epochs,
-              inference, resume, init_weights, pretrained, save_epochs, balance, val_json, switches):
+#: What a run trains on (``train(mode=...)``).
+MODES = ("photos", "video")
+
+
+def _video(mode, video, multiview, train_transform, start) -> VideoConfig | None:
+    """The settings of a training on video, or None: a training on photos."""
+    if mode not in MODES:
+        raise ValueError(f"mode={mode!r}: one of {', '.join(MODES)}")
+    if mode == "photos":
+        if video is not None:
+            raise ValueError("a `video` section needs mode='video' (train: {mode: video} in a run config)")
+        return None
+    if multiview is not None:
+        raise ValueError("mode='video' and multiview are two trainings: one, then the other")
+    if train_transform is not None:
+        raise ValueError("mode='video' uses the built-in augmentation: train_transform is not supported")
+    if not start:
+        raise ValueError("mode='video' goes on from a model of photos: pass init_weights (or resume), as "
+                         "EoMT('best.pt').train(data, mode='video') does")
+    return _section(VideoConfig, video, "video")
+
+
+def _settings(*, model, optim, aux, val, multiview, mode, video, aug, attributes, imgsz, imgsz_mix, rect, family,
+              train_transform, epochs, inference, resume, init_weights, pretrained, save_epochs, balance, val_json, switches):
     """The settings sections of a run, checked: an unknown key, a bad value or a conflict stops the run before anything
     is loaded (:func:`train` and :func:`check_train` alike). ``switches``: its on / off keywords."""
     for name, value in {**switches, "rect": False if rect is None else rect}.items():
@@ -1008,6 +1051,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgs
     mcfg, ocfg = _section(ModelConfig, model, "model"), _section(OptimConfig, optim, "optim")
     acfg, vcfg = _section(AuxConfig, aux, "aux"), _section(ValConfig, val, "val")
     mv = None if multiview is None else _section(MultiviewConfig, multiview, "multiview")
+    vid = _video(mode, video, multiview, train_transform, resume or init_weights)
     aug_cfg = AugConfig.resolve(aug)
     if mcfg.patch_size or not (resume or init_weights):  # else the start checkpoint's, checked with it
         _check_sizes(mcfg.patch_size or PATCH_SIZE, imgsz or DEFAULT_IMAGE_SIZE, vcfg.imgsz, imgsz_mix)
@@ -1041,7 +1085,7 @@ def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgs
                          "of a multi-view post-training are not balanced)")
     if epochs < 1:
         raise ValueError(f"epochs={epochs}: a run needs at least one")
-    return mcfg, ocfg, acfg, vcfg, mv, aug_cfg, _save_epoch_set(save_epochs, epochs)
+    return mcfg, ocfg, acfg, vcfg, mv, vid, aug_cfg, _save_epoch_set(save_epochs, epochs)
 
 
 def _trained_family(a: Mapping) -> str:
@@ -1051,7 +1095,7 @@ def _trained_family(a: Mapping) -> str:
     if not start or is_hf_ref(start):
         return a["family"]
     task = load_raw(resolve_checkpoint(start, prefer="last" if a["resume"] else "best"), mmap=True).get("task")
-    boxes = a["family"] == "detect" and not a["resume"] and a["multiview"] is None
+    boxes = a["family"] == "detect" and not a["resume"] and a["multiview"] is None and a["mode"] == "photos"
     return "detect" if boxes or task == "detect" else "instance"
 
 
@@ -1072,7 +1116,7 @@ def check_train(**kw) -> dict:
     if missing:
         raise TypeError(f"train() needs {missing}")
     a = {k: p.default for k, p in params.items() if p.default is not inspect.Parameter.empty} | kw
-    mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
+    mcfg, ocfg, acfg, vcfg, mv, vid, aug_cfg, keep_epochs = _settings(
         **{k: a[k] for k in inspect.signature(_settings).parameters if k != "switches"},
         switches={k: a[k] for k in _SWITCHES})
     if mv is not None and not (a["init_weights"] or a["resume"]):
@@ -1099,6 +1143,7 @@ def check_train(**kw) -> dict:
             if mv is not None:
                 keys += set_metric_keys("sets", (), gated=bool(mv.gate), boxed=boxed,
                                         groups=group_values(photos.coco, photos.ids, vcfg.group_by))
+            keys += clip_metric_keys() if vid is not None and vid.val_clips else []
             _check_best_key(vcfg.best_key, keys)
     start, size = None, a["size"]
     for key, prefer in (("resume", "last"), ("init_weights", "best")):
@@ -1108,7 +1153,7 @@ def check_train(**kw) -> dict:
                 continue  # all of it as the checkpoint has it
             ck = load_raw(start, mmap=True)
             own, size = key == "resume" or mv is not None, ck.get("size", size)
-            _check_sizes(int((None if own else mcfg.patch_size) or ck.get("patch_size") or PATCH_SIZE),
+            _check_sizes(int((None if own or vid is not None else mcfg.patch_size) or ck.get("patch_size") or PATCH_SIZE),
                          int((None if own else a["imgsz"]) or ck.get("imgsz") or DEFAULT_IMAGE_SIZE), vcfg.imgsz, a["imgsz_mix"])
         elif a[key]:
             start, size = str(a[key]), None  # on the Hub: its size is not known
@@ -1126,7 +1171,8 @@ def check_train(**kw) -> dict:
             "resume" if a["resume"] else "init_weights": start, "pretrained": a["pretrained"] if start is None else None,
             "model": _record(mcfg), "optim": _record(ocfg), "aux": _record(acfg),
             "aug": aug_cfg.to_dict() if a["train_transform"] is None else "custom train_transform",
-            "val": _record(vcfg), "multiview": _record(mv) if mv is not None else None}
+            "val": _record(vcfg), "multiview": _record(mv) if mv is not None else None,
+            "mode": a["mode"], "video": _record(vid) if vid is not None else None}
 
 
 def train(
@@ -1164,6 +1210,8 @@ def train(
     aug: AugConfig | dict | None = None,
     val: ValConfig | dict | None = None,
     multiview: MultiviewConfig | dict | None = None,
+    mode: str = "photos",
+    video: VideoConfig | dict | None = None,
     attributes: dict | None = None,
     inference: dict | None = None,
     train_transform=None,
@@ -1183,6 +1231,14 @@ def train(
     ``family="detect"`` makes a detect model of an instance one (its mask head marks the boxes' maps). ``seed`` fixes the
     initial weights, the order of the photos and each one's augmentation, whatever the number of ``workers``; a resume keeps its
     run's.
+
+    ``mode="video"`` trains a checkpoint (``init_weights``) to follow objects through a video, on clips made of the photos
+    (:mod:`eomt.data.clips`; the ``video`` section, :class:`~eomt.data.clips.VideoConfig`): each query starts a frame from
+    what it was in the one before (:attr:`~eomt.model.EoMTEncoder.propagate`). ``batch`` then counts clips, of
+    ``video.frames`` frames each. As a multi-view post-training, it keeps its checkpoint's architecture, loss weights,
+    attribute heads (``attributes`` may leave some out) and ``inference`` settings, and trains mask-free, as the
+    checkpoint runs; the model section is not read. The first frame of a clip is a photo as in any training, so the model
+    still predicts photos. :meth:`eomt.EoMT.track` runs it.
 
     ``imgsz_mix`` trains part of the batches at other input sizes, with the same augmentation settings: ``{966: 0.33}``
     makes a third of them 966 px, the rest ``imgsz`` (for a model also run larger, as ``augment=True`` does). Validation
@@ -1229,11 +1285,12 @@ def train(
     gpus = gpu_ids(device)
     if len(gpus) > 1 and not dist.is_initialized():  # one process per GPU, each running this function on its own
         return launch(train, gpus, {k: v for k, v in locals().items() if k != "gpus"})
-    mcfg, ocfg, acfg, vcfg, mv, aug_cfg, keep_epochs = _settings(
-        model=model, optim=optim, aux=aux, val=val, multiview=multiview, aug=aug, attributes=attributes, imgsz=imgsz,
-        imgsz_mix=imgsz_mix, rect=rect, family=family, train_transform=train_transform, epochs=epochs, inference=inference,
-        resume=resume, init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs, balance=balance,
-        val_json=val_json, switches=dict(zip(_SWITCHES, (amp, keep_empty, compile, recompute_masks))))
+    mcfg, ocfg, acfg, vcfg, mv, vid, aug_cfg, keep_epochs = _settings(
+        model=model, optim=optim, aux=aux, val=val, multiview=multiview, mode=mode, video=video, aug=aug,
+        attributes=attributes, imgsz=imgsz, imgsz_mix=imgsz_mix, rect=rect, family=family,
+        train_transform=train_transform, epochs=epochs, inference=inference, resume=resume,
+        init_weights=init_weights, pretrained=pretrained, save_epochs=save_epochs, balance=balance, val_json=val_json,
+        switches=dict(zip(_SWITCHES, (amp, keep_empty, compile, recompute_masks))))
     world, main = world_size(), is_main()
     if seed is not None:
         _seed_everything(seed + rank())  # DDP copies process 0's initial weights to the others
@@ -1262,11 +1319,15 @@ def train(
         init_path = resolve_checkpoint(init_weights, prefer="best")
         init_ckpt = migrate_checkpoint(load_raw(init_path))
     src = resume_ckpt if resume_ckpt is not None else init_ckpt
+    if resume_ckpt is not None and bool(resume_ckpt.get("propagate")) != (vid is not None):
+        raise ValueError(f"{resume_path} is of a training on {'video' if vid is None else 'photos'}: resume it with "
+                         f"mode={'video' if vid is None else 'photos'!r}")
+    keeps = mv is not None or vid is not None  # a post-training: the checkpoint as it is, with what it adds
     if src is not None:
         # a warm start trains at the imgsz given (its position embeddings resized); a resume or a multi-view
         # post-training, and a warm start without one, at its checkpoint's
         # (and as a detect model when asked to, from the masks of an instance one)
-        to_boxes = family == "detect" and src["task"] == "instance" and not resume and multiview is None
+        to_boxes = family == "detect" and src["task"] == "instance" and not resume and not keeps
         size, family, given = src["size"], "detect" if to_boxes else src["task"], imgsz
         imgsz = int(src["imgsz"]) if resume or multiview is not None or not imgsz else int(imgsz)
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
@@ -1276,7 +1337,7 @@ def train(
                      f"{'a resume' if resume else 'a post-training'} keeps its checkpoint's, {imgsz}")
     imgsz = int(imgsz or DEFAULT_IMAGE_SIZE)
     patch_size = int((src or {}).get("patch_size") or PATCH_SIZE)
-    if not resume and multiview is None and mcfg.patch_size:  # a new model, or a warm start with another
+    if not resume and not keeps and mcfg.patch_size:  # a new model, or a warm start with another
         patch_size = mcfg.patch_size
     _check_sizes(patch_size, imgsz, vcfg.imgsz, imgsz_mix)
     is_detect = family == "detect"
@@ -1288,7 +1349,7 @@ def train(
     weights_dir = run_dir / "weights"
     weights_dir.mkdir(parents=True, exist_ok=True)
 
-    # --- architecture: the model section for a new model; a checkpoint's own for a resume or a multi-view post-training;
+    # --- architecture: the model section for a new model; a checkpoint's own for a resume or a post-training;
     # a warm start keeps its checkpoint's architecture and takes the loss weights of the model section
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
@@ -1297,39 +1358,41 @@ def train(
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
         fpn_scales = src.get("fpn_scales")
-        warm = not resume and mv is None  # a warm start: the model section may add an upscale step or the detail branch
+        warm = not resume and not keeps  # a warm start: the model section may add an upscale step or the detail branch
         if not (warm and mcfg.num_upscale_blocks is not None):
             num_upscale_blocks = src.get("num_upscale_blocks")
         # the checkpoint's detail branch stays, except on a warm start from one without it (the model section's is
-        # added) or with the branch set off (0): a resume and a multi-view post-training keep their checkpoint's
+        # added) or with the branch set off (0): a resume and a post-training keep their checkpoint's
         if not warm or (src.get("detail_branch") and mcfg.detail_width):
             detail_branch, own_branch = src.get("detail_branch"), True
         box_maps = is_detect and (mcfg.box_maps if src["task"] == "instance" else bool(src.get("box_maps")))
         own_branch = own_branch or is_detect and not box_maps  # regressed boxes, as up to 3.2.0: no branch
-        if resume or mv is not None:
+        if resume or keeps:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
-            if mv is not None and not resume:
-                kept, loss_weights = loss_weights, _post_loss_weights(loss_weights, mv.loss_weights, family)
+            if keeps and not resume:
+                changed = mv.loss_weights if mv is not None else None
+                kept, loss_weights = loss_weights, _post_loss_weights(loss_weights, changed, family)
                 own = {k: v for k, v in loss_weights.items() if v != kept[k]}
                 unread = ", ".join(f"{k}={kept[k]} (model section: {v})" for k, v in mcfg.loss_weights(family).items()
-                                   if v != kept[k] and k not in (mv.loss_weights or {}))
+                                   if v != kept[k] and k not in (changed or {}))
                 if main and own:
                     LOG.info(f"[multiview] loss weights of this post-training, over its checkpoint's: {own}")
                 if main and unread:
-                    LOG.info(f"[multiview] a post-training keeps its checkpoint's loss weights: {unread}. The model "
-                             "section is not read; multiview.loss_weights changes them")
+                    LOG.info(f"[{'multiview' if mv is not None else 'video'}] a post-training keeps its checkpoint's loss "
+                             f"weights: {unread}. The model section is not read"
+                             + ("; multiview.loss_weights changes them" if mv is not None else ""))
     if not own_branch:
         detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
-    mask_anneal = ocfg.mask_anneal and (not is_detect or box_maps) and mv is None
+    mask_anneal = ocfg.mask_anneal and (not is_detect or box_maps) and not keeps
     if mv is not None:
         if src is None:
             raise ValueError("multiview post-trains a checkpoint: pass init_weights (or resume)")
         if train_transform is not None:
             raise ValueError("multiview uses the built-in augmentation: train_transform is not supported")
-    # the predict defaults saved with the weights: a resume keeps its run's, a multi-view post-training its checkpoint's
+    # the predict defaults saved with the weights: a resume keeps its run's, a post-training its checkpoint's
     if inference is None and resume_ckpt is not None:
         inference = (resume_ckpt.get("run_config") or {}).get("inference") or resume_ckpt.get("inference")
-    elif inference is None and mv is not None:
+    elif inference is None and keeps:
         inference = src.get("inference")
     # a threshold fitted at each validation; until the first one, that of the start (a resume's: its run's last)
     fit_conf = (inference or {}).get("conf_thres") == AUTO
@@ -1359,6 +1422,16 @@ def train(
         mv.gate = list(validate_group_by(mv.gate, train_ds.aux_specs)) or None
         LOG.info(f"[data] train: {len(train_ds)} sets of up to {mv.sets.max_views} photos, {train_ds.num_subjects} "
               f"subjects; {mv.sets}")
+    elif vid is not None:  # clips made of the photos, with the checkpoint's attribute heads
+        heads = list(attributes or [h["name"] for h in src.get("aux_heads") or []])
+        train_ds = CocoClips(train_images, train_json, imgsz=imgsz, video=vid, boxes=is_detect, aug=aug_cfg,
+                             attributes=attributes or heads, keep_empty=bool(keep_empty), rect=rect, patch_size=patch_size)
+        _adopt_checkpoint_aux(train_ds, src, heads)
+        LOG.info(f"[data] train: a clip of {vid.frames} frames of each of {len(train_ds)} images; {vid}")
+        many = [k for k in ("mosaic_prob", "copy_paste_prob", "mixup_prob") if getattr(aug_cfg, k)]
+        if many:
+            LOG.info(f"[data] aug.{', aug.'.join(many)}: of photos, not of clips (video.paste_prob lays the instances of other "
+                     "photos over them)")
     else:
         train_ds = (CocoDetection if is_detect else CocoInstanceSeg)(
             train_images, train_json, imgsz=imgsz, transform=train_transform, aug=aug_cfg,
@@ -1399,7 +1472,8 @@ def train(
     train_loader = DataLoader(
         Seeded(seen, data_seed), batch_sampler=batches, num_workers=workers,
         generator=torch.Generator().manual_seed(0),  # of its own: the model's random numbers stay apart
-        collate_fn=collate_sets if mv is not None else collate_train, pin_memory=dev.type == "cuda",
+        collate_fn=collate_sets if mv is not None else collate_clips if vid is not None else collate_train,
+        pin_memory=dev.type == "cuda",
         persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None,
         timeout=LOADER_TIMEOUT if workers > 0 else 0, worker_init_fn=init_worker,
     )
@@ -1407,7 +1481,8 @@ def train(
     fixed = CocoSubjectSets.read_sets(mv.val_sets) if mv is not None and mv.val_sets else None
     val_parts = build_val_parts(val_images=val_images, val_json=val_json, imgsz=val_size, aug_cfg=aug_cfg,
                                 aux=(aux_specs, train_ds._attr_id_maps), is_detect=is_detect,
-                                sets=mv.sets if mv is not None else None, fixed=fixed, rect=rect, patch_size=patch_size)
+                                sets=mv.sets if mv is not None else None, fixed=fixed, rect=rect, patch_size=patch_size,
+                                video=vid)
     if "photos" in val_parts:
         LOG.info(f"[data] val: {len(val_parts['photos'])} images" + (f" at {val_size} px" if val_size != imgsz else ""))
         _check_group_by(vcfg.group_by, val_parts["photos"])
@@ -1418,6 +1493,8 @@ def train(
         LOG.info(f"[data] val sets: {len(vs)} fixed sets of {vs.num_subjects} subjects{got}")
         if main:  # the sets, so that another run or model can be scored on the same ones (multiview.val_sets)
             vs.write_sets(run_dir / "val_sets.json")
+    if "clips" in val_parts:
+        LOG.info(f"[data] val clips: {len(val_parts['clips'])} fixed clips of {vid.frames} frames, made of the val images")
     unknown = sorted(set(acfg.per_head) - {s.name for s in aux_specs})
     if unknown:
         raise ValueError(f"aux.per_head: unknown attribute head(s) {unknown}; the heads are {[s.name for s in aux_specs]}")
@@ -1457,6 +1534,7 @@ def train(
         "aug": aug_cfg.to_dict() if train_transform is None else "custom train_transform",
         "val": {**_record(vcfg), "imgsz": val_size},
         "multiview": _record(mv) if mv is not None else None,
+        "mode": mode, "video": _record(vid) if vid is not None else None,
         "attributes": {s.name: _head_record(s, names) for s in aux_specs},
         "inference": inference,
     }
@@ -1478,14 +1556,19 @@ def train(
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
                       fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch,
-                      patch_size=patch_size, box_maps=box_maps).to(dev)
+                      patch_size=patch_size, box_maps=box_maps, propagate=vid is not None).to(dev)
     net.rect = rect
+    if vid is not None:
+        net.eomt.query_drop = vid.query_drop
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
           + (f"; detail branch {net.detail_cfg}" if net.detail_cfg else "")
           + (f"; attribute heads {net.aux_head_arch}" if aux_specs else ""))
     start_epoch, best_metric = 0, float("-inf")
     lora_cfg = None
+    if vid is None and (src or {}).get("propagate"):
+        LOG.info("[init] the checkpoint follows objects from frame to frame; this training is of photos, and its model does "
+                 "not (mode='video' goes on with it)")
     if resume_ckpt is None and init_ckpt is not None:
         # Weights only; a tensor whose shape differs (another number of classes, a new head) keeps its fresh init.
         cur = net.state_dict()
@@ -1556,6 +1639,8 @@ def train(
         final prediction's matching, gated. Returns ``(loss, stats)``, the stats as device tensors."""
         partial = {} if extras is None else {"ignore_masks": extras["ignore"], "neg_weight": extras["neg_weight"],
                                              "canvas": extras.get("canvas")}
+        if vid is not None:
+            partial.update(clip=vid.frames, inst_ids=inst_ids)
         attn_w = mv.attn_w if mv is not None and cross_view else 0.0
         out = m(pixel_values, class_labels=class_labels, set_ids=set_ids if cross_view else None,
                 keep_xview_attn=attn_w > 0, **{geom_key: geom_labels}, **partial)
@@ -1665,7 +1750,7 @@ def train(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
             num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
-            box_maps=net.box_maps or None,
+            box_maps=net.box_maps or None, propagate=net.propagate or None,
             norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=saved_inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, rect=net.rect or None, **link,
@@ -1688,7 +1773,8 @@ def train(
     csv_fields += [f"val/{k}" for k in val_keys]
     csv_log = _CsvLogger(run_dir / "metrics.csv", csv_fields) if main else None
     shape = "bbox" if is_detect else "segm"
-    own_key = f"{shape}/mAP" if "sets" not in val_parts else f"sets/{shape}/mAP_set" if cross_view else "sets/match/f1"
+    own_key = "clips/idf1" if "clips" in val_parts else f"{shape}/mAP" if "sets" not in val_parts else \
+        f"sets/{shape}/mAP_set" if cross_view else "sets/match/f1"
     best_key = vcfg.best_key or own_key
     _check_best_key(best_key, val_keys)
 
@@ -1740,6 +1826,8 @@ def train(
             pixel_values, geom_labels, class_labels, aux_labels = batch_data[:4]
             if mv is not None:
                 set_ids, inst_ids, extras = batch_data[4:7]
+            elif vid is not None:
+                set_ids, inst_ids, extras = None, *batch_data[5:7]
             else:
                 set_ids, inst_ids, extras = None, None, batch_data[4] if len(batch_data) > 4 else None
             it = epoch * iters_per_epoch + step
@@ -1858,8 +1946,9 @@ def train(
             with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []), _inference_numerics():
                 torch.manual_seed(0)
                 metrics, aux_pc = validate_parts(
-                    eval_model, val_parts, device=dev, batch=batch, workers=workers, conf_thres=vcfg.conf_thres,
-                    max_det=vcfg.max_det, amp=amp, verbose=main, is_detect=is_detect, aux_iou_gate=acfg.iou_gate,
+                    eval_model, val_parts, device=dev, batch=batch * (vid.frames if vid is not None else 1), workers=workers,
+                    conf_thres=vcfg.conf_thres, max_det=vcfg.max_det, amp=amp, verbose=main, is_detect=is_detect,
+                    aux_iou_gate=acfg.iou_gate,
                     aux_class_gate=acfg.class_gate, link_group_by=link["link_group_by"], link_conf=link_conf,
                     link_score=link_score, thres=link["match_thres"], group_by=vcfg.group_by, tag=f"[epoch {epoch}]")
             eval_model.eomt.set_attn_mask_probs([0.0] * net.config.num_blocks)

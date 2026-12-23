@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from .api import EoMT, check_train
 from .config import EOMT_CONFIGS, SIZES, AuxHeadSpec
+from .data.clips import VideoConfig
 from .data.subjects import SubjectSetConfig
 from .data.transforms import AugConfig
 from .engine.train import AuxConfig, ModelConfig, MultiviewConfig, OptimConfig, ValConfig
@@ -32,6 +33,7 @@ __all__ = [
     "ValConfig",
     "MultiviewConfig",
     "SubjectSetConfig",
+    "VideoConfig",
     "AuxHeadSpec",
     "EOMT_CONFIGS",
     "SIZES",

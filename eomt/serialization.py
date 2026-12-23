@@ -504,6 +504,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "num_upscale_blocks": ckpt.get("num_upscale_blocks"),
         "fpn_scales": ckpt.get("fpn_scales"),
         "detail_branch": ckpt.get("detail_branch"),
+        "propagate": bool(ckpt.get("propagate")),
         "xview": ckpt.get("xview"),
         "matcher": ckpt.get("matcher"),
         "match_thres": ckpt.get("match_thres"),
@@ -566,6 +567,8 @@ def format_summary(summary: dict[str, Any]) -> str:
         arch.append(f"cross-view (<= {summary['xview'].get('max_views')} photos)")
     if summary.get("matcher"):
         arch.append(f"set matcher {summary['matcher'].get('layers')} x {summary['matcher'].get('dim')}-d")
+    if summary.get("propagate"):
+        arch.append("memory of the frame before (video)")
     if summary.get("match_thres") is not None:
         gate = summary.get("link_group_by")
         what = "probability" if summary.get("matcher") else "cosine"
@@ -599,4 +602,5 @@ def format_summary(summary: dict[str, Any]) -> str:
 
 #: The metrics :func:`format_summary` shows of a checkpoint's metrics row, when it has them.
 _HEADLINE = ("val/segm/mAP", "val/bbox/mAP", *(f"val/sets/{t}/{k}" for t in ("segm", "bbox") for k in (
-    "mAP_alone", "mAP_set", "mAP_linked_set")), "val/sets/match/f1", "val/sets/match/cluster_f1")
+    "mAP_alone", "mAP_set", "mAP_linked_set")), "val/sets/match/f1", "val/sets/match/cluster_f1",
+             "val/clips/idf1", "val/clips/f1", "val/clips/flicker")

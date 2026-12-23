@@ -2,9 +2,14 @@
 
 ## Unreleased: video
 
-The base for a model that follows objects through a video, for masks and for boxes. **Not trainable from `train()` yet**:
-`train(mode="video")`, and `EoMT.track()` / `EoMT.tracker()`, come next. A model without it computes what it did.
+A model of photos trained some more to follow objects through a video, for masks and for boxes. Not measured on real video
+yet. A model without it computes what it did.
 
+- **`train(mode="video")`** from a checkpoint, on the same photos, and a `video` section for its clips. It keeps the
+  checkpoint's architecture, loss weights, attribute heads and `inference` settings; `batch` counts clips. Each validation
+  adds `clips/{idf1,f1,kept,new,flicker}` to the mAP of the photos, with the memory and without, and `best.pt` is the best
+  `clips/idf1`.
+- **`EoMT.track()`** (a file, a folder or any frames: one result a frame, with `track_ids`) and **`EoMT.tracker()`** (live).
 - **A memory of the frame before** (`build_model(propagate=True)`, as VidEoMT): each query starts a frame from its learned
   embedding plus a linear layer of what it was at the end of the one before. The layer starts at 0, so a trained model of
   photos predicts the same until it is trained. `forward(memory=...)` for a frame, `forward(clip=T)` for clips. With the
@@ -13,8 +18,6 @@ The base for a model that follows objects through a video, for masks and for box
 - **Clips made of annotated photos** (`eomt.data.clips`: `CocoClips`, `VideoConfig`): a camera that pans, zooms and turns,
   instances of other photos that move over it, something that hides an object for a moment, light and motion blur. The
   masks, boxes and identities of every frame are exact. An object that turns or bends is what they cannot show.
-- **`eomt.engine.video`**: `Tracker` and `track` (a `track_ids` for each object of each frame), and `evaluate_clips`
-  (IDF1, F1, identities kept, new objects found, with the memory and without).
 
 ## 3.3.0 (unreleased)
 

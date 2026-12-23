@@ -6,7 +6,7 @@ the attribute heads and every settings section; a flag beats the file.
     python scripts/train.py --data sample_data/run.yaml --epochs 1 --device 0,1  # a flag beats the file
     python scripts/train.py --data coco --size l --batch 4                       # COCO 2017 (downloaded if missing)
 
-Any setting of a section (model, optim, aux, aug, val, multiview, inference) or train() keyword, as ``--set``
+Any setting of a section (model, optim, aux, aug, val, multiview, video, inference) or train() keyword, as ``--set``
 (repeatable, the value read as YAML):
 
     python scripts/train.py --data run.yaml --set optim.lr0=5e-5 --set aug.rotate_prob=0 --set val.interval=1
@@ -22,6 +22,7 @@ Check a run without training it (the config, its keys and values, the files it r
     python scripts/train.py --data run.yaml --weights runs/train/eomt-l/weights/best.pt --check
 
 A multi-view post-training (sets of photos of one subject) is a warm start with a ``multiview`` section in the YAML.
+A training on video, clips made of the photos, is a warm start with ``--set mode=video`` (or ``train: {mode: video}``).
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import yaml
 from eomt import EoMT, check_train
 from eomt.config import read_numbers
 
-_SECTIONS = ("model", "optim", "aux", "aug", "val", "multiview", "inference", "attributes")
+_SECTIONS = ("model", "optim", "aux", "aug", "val", "multiview", "video", "inference", "attributes")
 
 
 def parse_sets(items: list[str]) -> dict:

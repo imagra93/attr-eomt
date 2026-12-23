@@ -25,6 +25,7 @@ optional; each is one settings section of :func:`eomt.engine.train.train`::
     aux: {class_weights: true}     # AuxConfig: how the attribute heads train
     val: {interval: 1}             # ValConfig: validation and best.pt
     multiview: {trainable: new}    # MultiviewConfig: a post-training on sets of photos of one subject
+    video: {frames: 5}             # VideoConfig: a training on clips made of the photos, with `mode: video` in `train`
     train:                         # train() keywords: epochs, batch, imgsz, init_weights, project, name, ...
       epochs: 20
       init_weights: ../runs/base/weights/best.pt
@@ -55,7 +56,7 @@ _TRAIN_PATH_KEYS = ("init_weights", "project")
 #: are chosen when the model is built.
 _TRAIN_RESERVED = ("train_images", "train_json", "val_images", "val_json", "size", "device")
 #: The settings sections (the keyword of train() each one is passed as).
-_SECTIONS = ("attributes", "aug", "model", "optim", "aux", "val", "multiview", "train", "inference")
+_SECTIONS = ("attributes", "aug", "model", "optim", "aux", "val", "multiview", "video", "train", "inference")
 _KEYS = {"path", "train_images", "train_json", "val_images", "val_json", "download", *_SECTIONS}
 
 

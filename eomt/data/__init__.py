@@ -1,5 +1,6 @@
 """COCO-format data loading, augmentation and autodownload for EoMT."""
 
+from .clips import CocoClips, VideoConfig, collate_clips
 from .coco import (
     CocoDetection,
     CocoInstanceSeg,
@@ -20,6 +21,9 @@ __all__ = [
     "CocoInstanceSeg",
     "CocoValImages",
     "CocoSubjectSets",
+    "CocoClips",
+    "VideoConfig",
+    "collate_clips",
     "SubjectSetConfig",
     "subjects_from_file_names",
     "collate_sets",

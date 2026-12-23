@@ -280,6 +280,7 @@ inference: {conf_thres: 0.3}             # saved with the model: defaults of pre
 | `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default); `ignore_px` leaves out of the loss the instances that come out of a crop under that many px; `multi_until` (0.5) is the share of the epochs with mosaic, copy-paste and mixup, when they are on |
 | `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `photo/f1`, `subject/f1`, ...) |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, [below](#training-on-several-photos)); also `trunk` (cross-view attention in the ViT blocks before the queries too), `match_rel_pos` (relative positions in the set matcher, on) and `match_deep` (its loss on every layer) |
+| `video` | with `train: {mode: video}`, a training on clips made of the photos (`VideoConfig`, [below](#video)) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
 
 </details>
@@ -587,29 +588,38 @@ What is different without masks:
 
 ## Video
 
-**In progress.** What follows works from Python, for masks and for boxes. `train(mode="video")`, `EoMT.track()` and
-`EoMT.tracker()` come next, and no model trained this way has been measured yet. For a model of photos on a video there
-is [`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py) (ByteTrack).
+A model of photos, trained some more to follow what it finds through a video, for masks and for boxes:
+
+```python
+model = EoMT("runs/train/photos")                       # a model already trained, on photos
+model.train("run.yaml", mode="video", epochs=4, batch=2, video={"frames": 5})   # the same photos; batch counts clips
+
+for r in model.track("video.mp4", plot=True):           # a file (pip install "attr-eomt[track]"), a folder or any frames
+    r["track_ids"], r["boxes"], r["classes"], r["scores"], r["masks"], r.get("aux")
+tracker = model.tracker()                               # or live, a frame at a time
+result = tracker(frame)                                 # tracker.reset() before another video
+```
+
+**New, and not measured on real video yet.** For a model of photos on a video there is
+[`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py) (ByteTrack).
 
 A model of photos predicts each frame on its own, so an object near the threshold flickers and nothing says who is who. A
 model for video starts each query from what it was at the end of the frame before (`propagate`, as
 [VidEoMT](https://github.com/tue-mps/videomt)): an object stays with its query, and its query is its identity. That memory
-is one linear layer which starts at 0, so a model trained on photos predicts the same until it learns to use it.
+is one linear layer which starts at 0, so a model trained on photos predicts the same until it learns to use it. The
+training keeps the checkpoint's architecture, loss weights, attribute heads and `inference` settings, and the first frame
+of each clip is a photo as before, so that the model goes on predicting photos. In a run config: `train: {mode: video,
+init_weights: ...}` and, for the clips, a `video` section.
 
-```python
-from eomt.engine.video import Tracker, track
-
-for r in track(model, "video.mp4"):                     # a model with propagate; a file, a folder or any frames in order
-    r["track_ids"], r["boxes"], r["classes"], r["scores"]
-tracker = Tracker(model)                                # or a frame at a time: tracker(frame), and tracker.reset()
-```
+A clip takes the memory of as many photos as it has frames: for L at 644 px, one of 5 frames does not fit in 24 GB, and with
+`recompute_masks: true` it takes 14 GB.
 
 ### Video out of photos
 
-Annotated video is scarce, so the clips to train on are made of annotated photos (`eomt.data.clips.CocoClips`): each is one
-photo seen by a camera that moves. The masks, boxes and identities of every frame are exact, because the motion is ours.
+Annotated video is scarce, so the clips to train on are made of annotated photos (`eomt.data.clips`): each is one photo seen
+by a camera that moves. The masks, boxes and identities of every frame are exact, because the motion is ours.
 
-| `VideoConfig` | default | what it teaches | seen in |
+| `video` | default | what it teaches | seen in |
 |---|---|---|---|
 | `frames` | 5 | the frames of a clip | [MOTR](https://arxiv.org/abs/2105.03247) |
 | `pan`, `zoom`, `rotate` | 0.15, 1.15, 5° | the same object elsewhere; objects that enter, leave and are cut | [CenterTrack](https://arxiv.org/abs/2004.01177), [CTVIS](https://arxiv.org/abs/2307.12616), [MASA](https://arxiv.org/abs/2406.04221) |
@@ -621,9 +631,11 @@ photo seen by a camera that moves. The masks, boxes and identities of every fram
 The photo's own augmentation (`aug`: scale, crop, flips, colours) is drawn once for the clip, the same in all its frames.
 What a photo cannot show is an object that turns, bends or changes: that takes real video.
 
-`eomt.engine.video.evaluate_clips` scores a model on such clips, with the memory and with each frame alone: `clips/idf1`
-(objects found, with the right identity), `clips/f1`, `clips/kept` (identities kept) and `clips/new` (objects found in the
-frame they enter). They are made-up clips: a guide between models, not the result on real video.
+Each validation scores the model on fixed clips of `val_clips` (200) of the validation photos, with the memory and
+(`..._alone`) with each frame on its own: `clips/idf1` (objects found, with the right identity: what `best.pt` is the best
+of), `clips/f1`, `clips/kept` (identities kept), `clips/new` (objects found in the frame they enter) and `clips/flicker`
+(objects found in one of two frames in a row and not in the other, the lower the better). The mAP of the photos is there
+too. They are made-up clips: a guide between models, not the result on real video.
 
 ## Inference
 

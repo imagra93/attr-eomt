@@ -1,13 +1,15 @@
 """Video: clips made of photos, the memory of the frame before, identities through a clip, the tracker. CPU, no network."""
 
+import csv
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 
-from eomt import EoMT
+from eomt import EoMT, check_train
 from eomt.box_loss import box_cxcywh_to_xyxy
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.predict import predict_image
@@ -161,7 +163,8 @@ def test_clips_with_a_seed_are_the_same_each_time(data):
 def test_a_checkpoint_keeps_the_memory(family, tmp_path):
     m = _remember(_model(family))
     save_checkpoint(wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, names=["a", "b"], propagate=True,
-                                    family="detect" if family == "detect" else "eomt", box_maps=family == "detect" or None), tmp_path / "v.pt")
+                                    task=family, loss_weights=m.loss_weights,
+                                    box_maps=family == "detect" or None), tmp_path / "v.pt")
     EoMT(str(tmp_path / "v.pt"), device="cpu").save(tmp_path / "again.pt")
     again = EoMT(str(tmp_path / "again.pt"), device="cpu").model
     assert again.propagate and torch.equal(again.eomt.propagate.weight, m.eomt.propagate.weight)
@@ -210,6 +213,7 @@ def test_clip_scores_by_hand():
     s.close()
     m = s.metrics(s.n)
     assert s.n["tp"] == 5 and m["f1"] == pytest.approx(10 / 12) and m["kept"] == pytest.approx(1 / 3) and m["new"] == 0
+    assert m["flicker"] == pytest.approx(1 / 4)  # of 2 + 2 pairs of frames, one instance goes from found to missed
     assert m["idf1"] == pytest.approx(2 * 3 / 12)  # 0 with 6 (twice), 1 with 5 (once)
 
 
@@ -218,7 +222,85 @@ def test_the_score_of_clips(family, data):
     ds = CocoClips(*data, imgsz=112, boxes=family == "detect", seed=0, augment=False, video={"frames": 3})
     out = evaluate_clips(_model(family), ds, device="cpu", num_workers=0, conf_thres=0.0, max_det=20, verbose=False)
     assert list(out) == clip_metric_keys()
-    for k in ("idf1", "f1", "kept", "new"):  # a memory at 0: a clip is its photos
+    for k in ("idf1", "f1", "kept", "new", "flicker"):  # a memory at 0: a clip is its photos
         assert out[f"clips/{k}"] == pytest.approx(out[f"clips/{k}_alone"], nan_ok=True)
     with pytest.raises(ValueError, match="CocoClips"):
         evaluate_clips(_model(family), CocoClips(*data, imgsz=112, boxes=family != "detect"), device="cpu")
+
+
+FAST = {"model": {"quality_weight": 0.0}, "optim": {"warmup_steps": (0, 0), "ema_tau": 1.0, "lr0": 1e-4}, "workers": 0, "batch": 2,
+        "nominal_batch": 2, "device": "cpu", "seed": 0}
+
+
+def _run_yaml(data, tmp_path, start, **sections):
+    import yaml
+
+    img_dir, jf = data
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump({"train_images": str(img_dir), "train_json": str(jf), "val_images": str(img_dir),
+                                    "val_json": str(jf), **sections}))
+    ck = tmp_path / "start.pt"
+    save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, names=["a", "b"],
+                                    task=start.family, box_maps=start.box_maps or None,
+                                    loss_weights=start.loss_weights, inference={"conf_thres": 0.0, "score": "class"}), ck)
+    return path, ck
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_training_on_video_from_a_model_of_photos(family, data, tmp_path):
+    start = _model(family, propagate=False)
+    path, ck = _run_yaml(data, tmp_path, start, video={"frames": 3, "val_clips": 2}, train={"mode": "video"})
+    kw = {**FAST, "project": str(tmp_path / "runs"), "name": "v"}
+    check = check_train(str(path), str(ck), **kw)
+    assert check["mode"] == "video" and check["video"]["frames"] == 3
+    m = EoMT(str(ck), device="cpu")
+    out = m.train(str(path), epochs=2, video={"val_clips": 3}, **kw)
+    assert out["best_key"] == "clips/idf1" and m.model.propagate
+    run = Path(out["weights_dir"]).parent
+    rows = list(csv.DictReader((run / "metrics.csv").open()))
+    assert len(rows) == 2 and all(rows[-1][f"val/{k}"] for k in (*clip_metric_keys()[:2], "bbox/mAP"))
+    trained = EoMT(str(run / "weights" / "final.pt"), device="cpu").model
+    assert trained.eomt.propagate.weight.abs().sum() > 0  # it learned to use its memory
+    assert trained.loss_weights == start.loss_weights and trained.inference["score"] == "class"  # the checkpoint's own
+    assert trained.meta["run_config"]["video"]["val_clips"] == 3 and trained.meta["run_config"]["mode"] == "video"
+
+    photos = [Image.open(p) for p in sorted(data[0].iterdir())]
+    results = list(EoMT(str(run), device="cpu").track(photos, max_det=4))
+    live = EoMT(str(run), device="cpu").tracker(max_det=4)
+    assert len(results) == 4 and all(len(r["track_ids"]) == 4 for r in results)
+    assert all(torch.equal(live(p)["track_ids"], r["track_ids"]) for p, r in zip(photos, results))
+    with pytest.raises(ValueError, match="mode='video'"):  # a resume is of the same kind
+        EoMT(str(run / "weights" / "last.pt"), device="cpu").train(str(path), resume=True, epochs=3, mode="photos", video=None,
+                                                                    **kw)
+
+
+def test_a_video_training_cut_short_goes_on_as_if_it_had_not(data, tmp_path):
+    path, ck = _run_yaml(data, tmp_path, _model(propagate=False), video={"frames": 2, "val_clips": 0}, train={"mode": "video"})
+    kw = {**FAST, "project": str(tmp_path / "runs"), "epochs": 2}
+    whole = EoMT(str(ck), device="cpu").train(str(path), name="whole", **kw)
+    assert whole["best_key"] == "segm/mAP"  # no clips to validate on
+    EoMT(str(ck), device="cpu").train(str(path), name="cut", stop_after_epochs=1, **kw)
+    last = tmp_path / "runs" / "cut" / "weights" / "last.pt"
+    EoMT(str(last), device="cpu").train(str(path), resume=True, **{k: v for k, v in kw.items() if k != "project"})
+    a, b = (torch.load(tmp_path / "runs" / n / "weights" / "last.pt", weights_only=False)["model"] for n in ("whole", "cut"))
+    assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+
+
+@pytest.mark.parametrize("kw, error", [
+    ({"video": {"frames": 3}}, "needs mode='video'"),
+    ({"mode": "film"}, "one of photos, video"),
+    ({"mode": "video", "multiview": {}}, "two trainings"),
+    ({"mode": "video", "video": {"frame": 3}}, "unknown keys"),
+    ({"mode": "video", "video": {"frames": 1}}, "2 or more"),
+    ({"mode": "video", "val": {"best_key": "clips/idf"}}, "clips/idf1"),
+])
+def test_a_wrong_video_setting_stops_the_run(data, tmp_path, kw, error):
+    path, ck = _run_yaml(data, tmp_path, _model(propagate=False))
+    with pytest.raises(ValueError, match=error):
+        check_train(str(path), str(ck), **kw)
+
+
+def test_video_goes_on_from_a_checkpoint(data, tmp_path):
+    path, _ = _run_yaml(data, tmp_path, _model(propagate=False))
+    with pytest.raises(ValueError, match="goes on from a model of photos"):
+        check_train(str(path), "s", mode="video")
