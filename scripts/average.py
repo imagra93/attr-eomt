@@ -5,11 +5,14 @@ trainings from one start (a model soup). It runs at the cost of one.
     python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5              # a multi-view post-training goes last
     python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5 --calibrate  # and thresholds of its own
     python scripts/average.py soup.pt runs/a runs/b runs/c                      # all alike
+    python scripts/average.py mixed.pt runs/post:0.5 runs/new:0.5 --alone       # for photos predicted one by one
 
 Each checkpoint is a .pt or a run folder (best.pt preferred), with its share after a colon (all or none; they sum to 1).
-Everything but the weights is the last one's. --calibrate validates the average as the last one's run did (on its
-validation data, or on --data's) and saves the thresholds it finds, as those the last checkpoint holds are of other weights:
-that of the links of a multi-view post-training, and that of the detections when the run fits it (conf_thres: auto).
+Everything but the weights is the last one's, which may have attribute heads that the others lack.
+--alone leaves out what multi-view post-trainings have for sets of photos: then they need not go last.
+--calibrate validates the average as the last one's run did (on its validation data, or on --data's) and saves the
+thresholds it finds, as those the last checkpoint holds are of other weights: that of the links of a multi-view
+post-training, and that of the detections when the run fits it (conf_thres: auto).
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", help="The checkpoint to write.")
     p.add_argument("weights", nargs="+", metavar="WEIGHTS[:SHARE]", help="Checkpoints or run folders, two or more.")
+    p.add_argument("--alone", action="store_true", help="Without the multi-view parts: each photo by itself.")
     p.add_argument("--calibrate", action="store_true", help="Then fit its thresholds on the validation data.")
     p.add_argument("--data", default=None, help="Run config YAML of that data (default: the last checkpoint's own run).")
     p.add_argument("--device", default="auto")
@@ -44,7 +48,7 @@ def main(argv: list[str] | None = None) -> None:
     paths, shares = zip(*map(share_of, args.weights))
     if len({x is None for x in shares}) > 1:
         raise SystemExit("give a share to every checkpoint, or to none")
-    ckpt = average_checkpoints(paths, None if shares[0] is None else shares)
+    ckpt = average_checkpoints(paths, None if shares[0] is None else shares, alone=args.alone)
     linked, run = bool(ckpt.get("xview") or ckpt.get("matcher")), ckpt.get("run_config") or {}
     fit_conf = (run.get("inference") or {}).get("conf_thres") == AUTO
     if args.calibrate and not (linked or fit_conf):
@@ -53,10 +57,11 @@ def main(argv: list[str] | None = None) -> None:
     save_checkpoint(ckpt, args.out)
     print(f"[average] {args.out}: " + ", ".join(f"{x:.3g} x {path}" for path, x in ckpt["averaged"]))
     if args.calibrate:
-        model = EoMT(args.out, device=args.device)
-        metrics, keys = model.val(data=args.data, multiview=linked, workers=args.workers), ["segm/mAP", "photo/f1"]
+        model, best_key = EoMT(args.out, device=args.device), (run.get("val") or {}).get("best_key")
+        metrics = model.val(data=args.data, multiview=linked, workers=args.workers)
+        keys = dict.fromkeys(["segm/mAP", "photo/f1", *([best_key] if best_key in metrics else [])])
         if fit_conf:
-            conf = fitted_conf(metrics, (run.get("val") or {}).get("best_key"))
+            conf = fitted_conf(metrics, best_key)
             if conf is not None:
                 model.model.inference["conf_thres"] = conf
             print(f"conf_thres: {model.model.inference.get('conf_thres')}")

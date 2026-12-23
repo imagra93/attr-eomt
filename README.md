@@ -382,7 +382,12 @@ its start knew. The average of the two models' weights can keep most of both, at
 
 ```bash
 python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5 --calibrate   # --calibrate: fit its thresholds again
+python scripts/average.py mixed.pt runs/post:0.5 runs/new:0.5 --alone        # for photos predicted one by one
 ```
+
+What only the last model has stays in the average: attribute heads, the multi-view parts of a
+post-training. `--alone` leaves the multi-view parts out: a post-training on sets then averages with any model of its
+start, in any order.
 
 **Frozen blocks**: on a ViT-L, the patch embedding and the first 8 ViT blocks stay frozen by default
 (`optim.freeze_blocks`, `0` trains them all): +9-18 % steps/s and 2.8 GiB less, with the same or a slightly better mAP

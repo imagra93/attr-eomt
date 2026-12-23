@@ -10,6 +10,7 @@ import torch
 
 from eomt import EoMT
 from eomt.api import _public_meta
+from eomt.config import AuxHeadSpec
 from eomt.model import build_model
 from eomt.serialization import (average_checkpoints, format_summary, load_model, load_raw, save_checkpoint,
                                 summarize_checkpoint, wrap_checkpoint)
@@ -69,6 +70,31 @@ def test_a_post_training_averages_with_its_start_and_keeps_what_only_it_has(tmp_
     assert model.xview_cfg == post.xview_cfg and model.matcher is not None and model.match_thres == 0.7
     with pytest.raises(ValueError, match="goes last"):    # the start has not what the post-training added
         average_checkpoints([tmp_path / "post.pt", tmp_path / "start.pt"])
+
+
+def test_models_of_one_start_that_have_grown_apart(tmp_path):
+    """A multi-view model, and one with a head it lacks: their average, for photos predicted alone."""
+    torch.manual_seed(1)
+    side, grade = AuxHeadSpec("side", 2, {0: "left", 1: "right"}), AuxHeadSpec("grade", 3)
+    post = build_model("s", nc=2, imgsz=112, aux_heads=[side], xview={"trunk": [6, 7]}, matcher={})
+    new = build_model("s", nc=2, imgsz=112, aux_heads=[side, grade])
+    for name, m, more in (("post", post, dict(xview=post.xview_cfg, matcher=post.matcher_cfg, match_thres=0.7)),
+                          ("new", new, {})):
+        save_checkpoint(wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, loss_weights=m.loss_weights, **more,
+                                        aux_heads=m.aux_specs, aux_head_arch=m.aux_head_arch), tmp_path / f"{name}.pt")
+    paths, a, b = [tmp_path / "post.pt", tmp_path / "new.pt"], post.state_dict(), new.state_dict()
+    with pytest.raises(ValueError, match="alone=True"):
+        average_checkpoints(paths, [0.25, 0.75])
+    with pytest.raises(ValueError, match=r"attribute heads \['grade'\]"):
+        average_checkpoints(paths[::-1], alone=True)
+    ck = average_checkpoints(paths, [0.25, 0.75], alone=True)
+    assert ck["model"].keys() == b.keys() and not {"xview", "matcher", "match_thres"} & ck.keys()
+    for name, v in ck["model"].items():
+        lacks = 1
+        assert torch.allclose(v, 0.25 * a[name] + 0.75 * b[name] if name in a else lacks * b[name], atol=1e-6), name
+    save_checkpoint(ck, tmp_path / "mean.pt")
+    mean = load_model(tmp_path / "mean.pt", device="cpu")
+    assert [s.name for s in mean.aux_specs] == ["side", "grade"] and mean.matcher is None
 
 
 def test_checkpoints_with_nothing_to_average_are_refused(tmp_path):

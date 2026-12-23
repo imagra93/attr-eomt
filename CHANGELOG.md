@@ -101,6 +101,10 @@ it did):
   its cross-view attention and its set matcher. `--calibrate` fits the average's own thresholds on the validation data:
   its links', and its detections' when its run fits it (`conf_thres: auto`, below). The checkpoint records whose average
   it is.
+  - The last one may have attribute heads that the others lack.
+  - `--alone` (`alone=True`) leaves out what a multi-view post-training has for sets of photos, for a model that predicts
+    each photo by itself. Half of one and half of a fine-tune on its data and its start's gained 1.9 points of F1 per
+    subject over the first (one dataset).
 - **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and `metrics.csv`;
   instance family): the different labels of a photo's instances (the class and every categorical attribute) found
   whatever their masks, at the `presence` threshold of the best F1 (`photo/conf`). It is what an application that lists

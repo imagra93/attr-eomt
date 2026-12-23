@@ -301,33 +301,48 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     return ck
 
 
-def average_checkpoints(paths, shares=None) -> dict[str, Any]:
+#: What a multi-view model has for the photos of a set: no part of these plays in a photo predicted alone.
+_MULTIVIEW_WEIGHTS = ("eomt.xview.", "eomt.xview_trunk.", "matcher.")
+_MULTIVIEW_KEYS = ("xview", "matcher", "match_thres", "link_group_by")
+
+
+def average_checkpoints(paths, shares=None, *, alone: bool = False) -> dict[str, Any]:
     """One checkpoint with the average of the weights of several, each with its share (``shares``; default: alike): a
     fine-tuned model and the one it started from (WiSE-FT), or several trainings from one start (a model soup). It costs
     no more to run than one of them. Models that do not come from one start have nothing to average.
 
-    ``paths``: checkpoints or run folders, of one size, input size, classes and attribute heads. The last one gives all
-    a checkpoint records but the weights (the inference settings, the links' calibration, the run), without its metrics,
-    which are not of these weights; what only it has, as the cross-view attention and the set matcher of a multi-view
-    post-training, stays as it is. The links' threshold is of that model too: :meth:`eomt.EoMT.val` with
-    ``multiview=True`` gives the one of the average (``scripts/average.py --calibrate``)."""
+    ``paths``: checkpoints or run folders, of one size, input size and classes. The last one gives all a checkpoint
+    records but the weights (the inference settings, the links' calibration, the run), without its metrics, which are not
+    of these weights. What only it has stays as it is: an attribute head, or the cross-view attention and the set matcher
+    of a multi-view post-training.
+    The links' threshold is of that model too: :meth:`eomt.EoMT.val` with ``multiview=True`` gives the one of the average
+    (``scripts/average.py --calibrate``). With ``alone``, the average predicts each photo by itself: it has none of the
+    multi-view parts of any of them, and a multi-view post-training need not go last."""
     paths = [resolve_checkpoint(p) for p in paths]
     shares = [1 / len(paths)] * len(paths) if shares is None else [float(x) for x in shares]
     if len(paths) < 2 or len(shares) != len(paths) or min(shares) < 0 or abs(sum(shares) - 1) > 1e-6:
         raise ValueError(f"average_checkpoints: two checkpoints or more, with shares that sum to 1 (got {shares})")
     cks = [migrate_checkpoint(load_raw(p, mmap=True)) for p in paths]
+    if alone:
+        cks = [{**{k: v for k, v in ck.items() if k not in _MULTIVIEW_KEYS},
+                "model": {k: v for k, v in ck["model"].items() if not k.startswith(_MULTIVIEW_WEIGHTS)}} for ck in cks]
     last, state = cks[-1], {}
+    heads = aux_specs_from_meta(last.get("aux_heads"))
     for path, ck in zip(paths, cks):
         if "optimizer" in ck:
             raise ValueError(f"{path} is a trainer state: average best.pt or final.pt")
-        for key in ("size", "task", "imgsz", "patch_size", "names", "aux_heads"):
-            a, b = (aux_specs_from_meta(c.get(key)) if key == "aux_heads" else c.get(key) for c in (ck, last))
-            if a != b:
-                raise ValueError(f"{path} and {paths[-1]} differ in {key}: {a} / {b}")
+        other = [h.name for h in aux_specs_from_meta(ck.get("aux_heads")) if h not in heads]
+        if other:
+            raise ValueError(f"{path} and {paths[-1]} differ in the attribute heads {other}: the last checkpoint has "
+                             "every one of the others'")
+        for key in ("size", "task", "imgsz", "patch_size", "names"):
+            if ck.get(key) != last.get(key):
+                raise ValueError(f"{path} and {paths[-1]} differ in {key}: {ck.get(key)} / {last.get(key)}")
         for name, v in ck["model"].items():
             if name not in last["model"] or last["model"][name].shape != v.shape:
-                raise ValueError(f"{name} of {path} is not in {paths[-1]} with that shape: the last checkpoint has every "
-                                 "weight of the others (a multi-view post-training goes last)")
+                raise ValueError(f"{name} of {path} is not in {paths[-1]} with that shape: the last one has every weight "
+                                 "of the others (a multi-view post-training goes last, or alone=True leaves out what "
+                                 "it has for sets of photos)")
     for name, v in last["model"].items():
         have = [(ck["model"][name], x) for ck, x in zip(cks, shares) if name in ck["model"]]
         whole = len(have) == len(cks) and v.is_floating_point()
