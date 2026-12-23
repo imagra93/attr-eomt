@@ -172,7 +172,8 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
   data, a `val.group_by` that none of its photos has (it gave nothing, in silence), an `optim.freeze_blocks` past the
   blocks a size can freeze, an unknown key of an attribute (`attributes: {side: {flipaware: ...}}`) and a misspelt section
   of the YAML (`optmi:`, only a warning before; a key like no other still is one). An `imgsz_mix`, a `balance` or an
-  `aux.per_head` that is not made of numbers and an on / off setting given as text (`"no"` was on) say so.
+  `aux.per_head` that is not made of numbers and an on / off setting given as text (`"no"` was on) say so, and so does a
+  `model.mal_gamma` without `iou_aware_cls`, which it needs (it did nothing).
 - **Fix**: `train()` takes `pathlib.Path` objects for its data and its project. It stopped when it wrote `args.yaml`.
 - **Fix**: a resume without its run config stops and says so (`train(resume=True)`, `scripts/train.py --resume` without
   `--data`). It took COCO for the run's data: a download of 19 GB, then a training on it.

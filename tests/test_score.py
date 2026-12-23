@@ -141,7 +141,7 @@ def test_tta_and_sets_take_the_score(photo):
     from eomt.engine.predict import predict_image, predict_set
 
     torch.manual_seed(0)
-    m = EoMT("s", device="cpu", pretrained=False, nc=NC, imgsz=IMGSZ).model
+    m = EoMT("s", device="cpu", pretrained=False, nc=NC, imgsz=IMGSZ, loss_weights={"iou_aware_cls": True}).model
     image = Image.fromarray(photo)
     kw = dict(device=torch.device("cpu"), imgsz=IMGSZ, conf_thres=0.0, max_det=500, amp=False)
     p, q = _queries(m, photo)
@@ -162,7 +162,7 @@ def test_val_ranks_by_the_score_asked_for(tmp_path):
     data.write_text(yaml.safe_dump({"path": str(tmp_path), "train_images": img_dir.name, "train_json": jf.name,
                                     "val_images": img_dir.name, "val_json": jf.name}))
     torch.manual_seed(0)
-    m = EoMT("s", device="cpu", pretrained=False, nc=1, imgsz=112)  # the data's one class
+    m = EoMT("s", device="cpu", pretrained=False, nc=1, imgsz=112, loss_weights={"iou_aware_cls": True})  # the data's one class
     seen = []
     import eomt.engine.validate as V
 
@@ -224,7 +224,7 @@ def test_the_training_of_the_links_takes_the_detections_inference_keeps():
 
     trainer = importlib.import_module("eomt.engine.train")  # eomt.engine.train is also the function's name
     torch.manual_seed(0)
-    m = EoMT("s", device="cpu", pretrained=False, nc=NC, imgsz=IMGSZ).model
+    m = EoMT("s", device="cpu", pretrained=False, nc=NC, imgsz=IMGSZ, loss_weights={"iou_aware_cls": True}).model
     cl, ml, ql = _logits()
     out = {"class_queries_logits": cl[None], "masks_queries_logits": ml[None], "quality_logits": ql[None]}
     matched = [(torch.tensor([2]), torch.tensor([0]))]

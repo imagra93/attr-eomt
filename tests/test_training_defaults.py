@@ -97,7 +97,7 @@ def test_a_spawned_persistent_worker_sees_the_progress_the_trainer_sets():
 
 def test_mal_trains_a_matched_query_towards_iou_to_the_gamma_and_lets_easy_negatives_go():
     assert _model().eomt.criterion.mal_gamma == 0.0  # off by default
-    crit = _model(loss_weights={"mal_gamma": 1.5}).eomt.criterion
+    crit = _model(loss_weights={"iou_aware_cls": True, "mal_gamma": 1.5}).eomt.criterion
     best = []
     for iou in (0.4, 0.8):
         x = torch.zeros(1, 1, NC + 1, requires_grad=True)
@@ -110,7 +110,7 @@ def test_mal_trains_a_matched_query_towards_iou_to_the_gamma_and_lets_easy_negat
         best.append(float(x.softmax(-1)[0, 0, 0]))
     assert abs(best[0] - 0.4 ** 1.5) < 0.02 and abs(best[1] - 0.8 ** 1.5) < 0.02
     # an unmatched query: a confident false detection weighs (almost) as without MAL, an easy negative almost nothing
-    plain = _model(loss_weights={"mal_gamma": 0.0}).eomt.criterion
+    plain = _model(loss_weights={"iou_aware_cls": True, "mal_gamma": 0.0}).eomt.criterion
     matched = [(torch.tensor([0]), torch.tensor([0]))]
 
     def loss(c, objectness):

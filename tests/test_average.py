@@ -103,10 +103,11 @@ def test_models_that_run_in_another_way_average_with_a_warning(tmp_path):
     _checkpoint(a, 1)
     _checkpoint(rect, 2, rect=True)
     ck = load_raw(a)
-    save_checkpoint({**ck, "loss_weights": {**ck["loss_weights"], "iou_aware_cls": False}}, apart)
     with pytest.warns(UserWarning, match=r"a.pt was trained with \{'rect': False\}, unlike .*rect.pt"):
         assert average_checkpoints([a, rect])["rect"] is True  # the last one's
-    with pytest.warns(UserWarning, match=r"a.pt was trained with \{'iou_aware_cls': True\}, unlike .*apart.pt"):
+    save_checkpoint({**ck, "loss_weights": {**ck["loss_weights"], "iou_aware_cls": False}}, a)
+    save_checkpoint({**ck, "loss_weights": {**ck["loss_weights"], "iou_aware_cls": True}}, apart)
+    with pytest.warns(UserWarning, match=r"a.pt was trained with \{'iou_aware_cls': False\}, unlike .*apart.pt"):
         average_checkpoints([a, apart])
     with warnings.catch_warnings():
         warnings.simplefilter("error")

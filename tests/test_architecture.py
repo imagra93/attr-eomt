@@ -200,7 +200,7 @@ def test_checkpoints_of_dropped_matcher_options_still_load(tmp_path):
 
 
 def test_iou_aware_class_targets_reduce_to_the_weighted_ce_and_follow_mask_quality():
-    crit = _model(loss_weights={"mal_gamma": 0.0}).eomt.criterion             # the (1 + IoU) / 2 target, without MAL
+    crit = _model(loss_weights={"iou_aware_cls": True}).eomt.criterion  # the (1 + IoU) / 2 target, without MAL
     assert crit.iou_aware_cls and not _model(loss_weights={"iou_aware_cls": False}).eomt.criterion.iou_aware_cls
     g = torch.Generator().manual_seed(0)
     logits = torch.randn(2, 5, NC + 1, generator=g)

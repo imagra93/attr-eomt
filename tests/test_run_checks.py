@@ -36,6 +36,7 @@ def _with(run, **sections):
     ({"balance": "a"}, "balance='a': a share of the photos"),
     ({"balance": True}, "balance=True: a share of the photos"),
     ({"model": {"mal_gamma": -1}}, "model.mal_gamma=-1"),
+    ({"model": {"mal_gamma": 1.5, "iou_aware_cls": False}}, "model.mal_gamma=1.5 needs model.iou_aware_cls: true"),
     ({"rect": "no"}, "rect='no': true or false"),
     ({"compile": "no"}, "compile='no': true or false"),
     ({"recompute_masks": "off"}, "recompute_masks='off': true or false"),
@@ -73,7 +74,7 @@ def check_train_kw(kw):
 
 def test_right_settings_pass_the_checks(run):
     kw = _with(run, imgsz_mix={140: 0.3}, balance=0.2, rect=False, compile=False, recompute_masks=True, amp=1,
-               model={"mal_gamma": 1.5}, aux={"per_head": {"kind": 0}},
+               model={"mal_gamma": 1.5, "iou_aware_cls": True}, aux={"per_head": {"kind": 0}},
                attributes={"kind": None}, optim={"freeze_blocks": 8}, val={"group_by": "file_name"})
     got = check_train_kw(kw)
     assert got["model"]["mal_gamma"] == 1.5 and got["aux"]["per_head"] == {"kind": 0}

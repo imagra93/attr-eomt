@@ -166,6 +166,8 @@ class ModelConfig:
             raise ValueError(f"model.near_points={self.near_points}: a share of the points, 0 to 1")
         if self.mal_gamma < 0:
             raise ValueError(f"model.mal_gamma={self.mal_gamma}: 0 (off) or more")
+        if self.mal_gamma and not self.iou_aware_cls:
+            raise ValueError(f"model.mal_gamma={self.mal_gamma} needs model.iou_aware_cls: true, the class target it changes")
 
     def detail_branch(self, fpn_scales: tuple[float, ...] | None = None,
                       num_upscale_blocks: int | None = None) -> dict | None:

@@ -161,7 +161,7 @@ def test_mal_has_finite_gradients_where_no_object_is_certain(gamma):
     from eomt import build_model
 
     torch.manual_seed(0)
-    m = build_model("s", nc=NC, imgsz=56, loss_weights={"mal_gamma": gamma})
+    m = build_model("s", nc=NC, imgsz=56, loss_weights={"iou_aware_cls": True, "mal_gamma": gamma})
     with torch.no_grad():
         m.eomt.class_predictor.bias[-1] = 60.0  # p("no object") rounds to 1: every query's objectness is 0
     mask = torch.zeros(1, 56, 56)
