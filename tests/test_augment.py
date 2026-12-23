@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F  # noqa: N812
 import yaml
 from PIL import Image
 from torchvision import tv_tensors
 
-from eomt.data import AugConfig, CocoDetection, CocoInstanceSeg, TrainAugment, build_train_transform
+from eomt.data import (AugConfig, CocoDetection, CocoInstanceSeg, CocoValImages, TrainAugment, build_train_transform,
+                       init_worker, collate_train)
 from eomt.data.transforms import _MEAN, _STD, build_val_transform
 
 # every photometric / sensor op off: geometry tests then compare pure colours
@@ -19,8 +22,12 @@ PHOTO_OFF = dict(color_jitter_prob=0, gamma_prob=0, grayscale_prob=0, blur_prob=
 GEOM_OFF = dict(flip_prob=0, vflip_prob=0, rot90_prob=0, rotate_prob=0, shear_prob=0, perspective_prob=0)
 
 
+#: the multi-image ops a test of one photo leaves out (off by default too; explicit, should that change)
+MULTI_OFF = {"mosaic_prob": 0.0, "copy_paste_prob": 0.0}
+
+
 def _cfg(**kw) -> AugConfig:
-    return AugConfig(**{**PHOTO_OFF, **GEOM_OFF, **kw})
+    return AugConfig(**{**PHOTO_OFF, **GEOM_OFF, **MULTI_OFF, **kw})
 
 
 def _unnormalise(x: torch.Tensor) -> torch.Tensor:
@@ -61,7 +68,10 @@ def test_augconfig_defaults():
     assert (c.flip_prob, c.min_scale, c.max_scale) == (0.5, 0.1, 2.0)  # the original recipe is kept
     # structured / orientation-changing ops are opt-in
     assert c.vflip_prob == c.rot90_prob == 0.0
-    assert c.mosaic_prob == c.mixup_prob == c.copy_paste_prob == 0.0
+    # the multi-image ops are off (with them, only the first half of the training: multi_until); none in legacy either
+    assert (c.mosaic_prob, c.copy_paste_prob, c.mixup_prob, c.multi_until) == (0.0, 0.0, 0.0, 0.5)
+    legacy = AugConfig.preset("legacy")
+    assert legacy.mosaic_prob == legacy.copy_paste_prob == legacy.mixup_prob == 0.0
     assert c.instance_crop_prob == 0.0 and c.instance_crop_empty_prob == 0.0  # instance-aware crop: off
     assert c.mask_resize == "area"
 
@@ -272,6 +282,50 @@ def test_uint8_masks_are_resized_bit_for_bit_as_float_masks(mode, tmp_path):
             outs.append(tf(tv_tensors.Image(img), tv_tensors.Mask(m)))
         for out in outs[1:]:
             assert torch.equal(out[0], outs[0][0]) and torch.equal(out[1], outs[0][1]), seed
+
+
+def test_an_enlargement_samples_the_photo_as_resizing_then_cropping_would():
+    """A close-up reads the photo's own pixels in the window only; the whole photo is not resized first. Same result."""
+    g = torch.Generator().manual_seed(0)
+    img = torch.randint(0, 256, (3, 90, 120), dtype=torch.uint8, generator=g)
+    masks = torch.zeros(3, 90, 120, dtype=torch.uint8)
+    masks[0, 10:60, 20:90], masks[1, 70:72, 5:110], masks[2, 40:44, 60:64] = 1, 1, 1
+    for seed in range(8):
+        torch.manual_seed(seed)
+        tf = TrainAugment(96, _cfg(min_scale=2.0, max_scale=4.0))  # r = 96 / 120 x U(2, 4): always larger
+        out, m = tf(tv_tensors.Image(img), tv_tensors.Mask(masks))
+        (y0, x0), r = tf.last_info["origin"], tf.last_info["eff_scale"]
+        size = (round(90 * r), round(120 * r))
+        want_m = F.interpolate(masks[None].float(), size=size, mode="bilinear", align_corners=False)[0]
+        want_i = F.interpolate(img[None].float() / 255, size=size, mode="bilinear", align_corners=False)[0]
+        want_i = (want_i - torch.tensor(_MEAN).view(3, 1, 1)) / torch.tensor(_STD).view(3, 1, 1)
+        # (a window over the photo's border differs in the outer half pixel of the photo: it fades to the padding there)
+        assert y0 >= 0 and x0 >= 0
+        ya, xa, yb, xb = max(y0, 3), max(x0, 3), min(y0 + 96, size[0] - 3), min(x0 + 96, size[1] - 3)
+        inner = (slice(None), slice(ya - y0, yb - y0), slice(xa - x0, xb - x0))
+        assert torch.allclose(m[inner], want_m[:, ya:yb, xa:xb], atol=1e-3), seed
+        assert torch.allclose(out[inner], want_i[:, ya:yb, xa:xb], atol=1e-2), seed
+
+
+def test_masks_warped_in_their_own_boxes_are_those_of_the_whole_grid():
+    from eomt.data.transforms import _apply_h, _homography, _map_pixels, _warp_masks
+
+    masks = torch.zeros(4, 60, 80, dtype=torch.uint8)
+    masks[0, 5:30, 10:50], masks[1, 58:60, 78:80], masks[2, 0:60, 33:34] = 1, 1, 1  # masks[3]: empty
+    rng = np.random.default_rng(0)
+    corners = np.array([[0, 0], [80, 0], [80, 60], [0, 60]], dtype=np.float64)
+    ys, xs = np.mgrid[0:60, 0:80] + 0.5
+    for k in range(20):
+        fwd = _homography(corners, corners * 0.9 + rng.uniform(-25, 25, (4, 2)))  # from mild to strong perspective
+        gx, gy = _map_pixels(np.linalg.inv(fwd), range(70), range(50))
+        grid = torch.from_numpy(np.stack([2 * gx / 80 - 1, 2 * gy / 60 - 1], -1)).float()
+        out, share = _warp_masks(masks, grid, fwd)
+        full = F.grid_sample(masks[None].float(), grid[None], padding_mode="zeros", align_corners=False)[0].clamp(0, 1)
+        assert torch.equal(out, full), k
+        p = _apply_h(fwd, np.stack([xs.ravel(), ys.ravel()], 1))
+        inside = torch.from_numpy((p[:, 0] >= 0) & (p[:, 0] < 70) & (p[:, 1] >= 0) & (p[:, 1] < 50)).view(60, 80)
+        want = [float((m * inside).sum() / m.sum()) if m.any() else 0.0 for m in masks.float()]
+        assert np.allclose(share.numpy(), want, atol=1e-6), k
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -526,7 +580,7 @@ def test_keep_empty_keeps_negatives_as_zero_target_samples(tmp_path):
     img_dir, jf = _mini_coco(tmp_path, n_images=4, n_negatives=3)
     assert len(CocoInstanceSeg(img_dir, jf, imgsz=112)) == 4  # default: images without annotations are dropped
     aug = {"rotate_prob": 1.0, "shear_prob": 1.0, "perspective_prob": 1.0, "erasing_prob": 1.0,
-           "instance_crop_prob": 1.0, "instance_crop_empty_prob": 0.5, "instance_crop_rarity_attr": "kind"}
+           "instance_crop_prob": 1.0, "instance_crop_empty_prob": 0.5, "instance_crop_rarity_attr": "kind", **MULTI_OFF}
     custom = lambda image, masks: build_val_transform(112)(image, masks)  # noqa: E731
     for ds in (CocoInstanceSeg(img_dir, jf, imgsz=112, aug=aug, keep_empty=True),
                CocoInstanceSeg(img_dir, jf, imgsz=112, transform=custom, keep_empty=True)):
@@ -544,10 +598,8 @@ def test_keep_empty_keeps_negatives_as_zero_target_samples(tmp_path):
 
 
 def test_collate_and_train_handle_negatives(tmp_path):
-    from eomt.data import collate_train
-
     img_dir, jf = _mini_coco(tmp_path, n_images=2, n_negatives=6)
-    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True)
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True, aug=MULTI_OFF)
     px, masks, classes, aux = collate_train([ds[2], ds[3]])  # an all-negative batch
     assert px.shape == (2, 3, 112, 112) and [m.shape[0] for m in masks] == [0, 0] and aux["kind"][0].numel() == 0
     # the real trainer: batch 2 over 2 positives + 6 negatives (so all-negative micro-batches occur), with the aux head
@@ -555,7 +607,7 @@ def test_collate_and_train_handle_negatives(tmp_path):
 
     res = train(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, batch=2, nominal_batch=2,
                 workers=0, device="cpu", amp=False, pretrained=False, optim={"ema": False}, seed=0, keep_empty=True,
-                project=str(tmp_path / "runs"), name="neg")
+                aug=MULTI_OFF, project=str(tmp_path / "runs"), name="neg")
     args = yaml.safe_load((tmp_path / "runs" / "neg" / "args.yaml").read_text())
     assert args["keep_empty"] is True and res["last"].endswith("last.pt")
     with pytest.raises(ValueError, match="keep_empty"):
@@ -579,6 +631,94 @@ def test_explicit_keywords_beat_the_aug_mapping_in_the_dataset(tmp_path):
     img_dir, jf = _mini_coco(tmp_path)
     ds = CocoInstanceSeg(img_dir, jf, imgsz=112, flip_prob=0.0, aug={"flip_prob": 1.0, "min_scale": 0.7})
     assert ds.aug.flip_prob == 0.0 and ds.aug.min_scale == 0.7
+
+
+def test_close_ups_of_small_instances_happen_in_the_dataset(tmp_path):
+    """``zoom_small_px`` on the masks the dataset itself decodes: the close-up fires, and on the small instance."""
+    img_dir, jf = _mini_coco(tmp_path)  # per photo an instance of 38 px (the root of its area) at 96 px and one of 16
+    off = CocoInstanceSeg(img_dir, jf, 96, aug=_cfg(zoom_prob=1.0, zoom_scale=(2.0, 3.0), zoom_small_px=2.0))
+    on = CocoInstanceSeg(img_dir, jf, 96, aug=_cfg(zoom_prob=1.0, zoom_scale=(2.0, 3.0), zoom_small_px=32.0))
+    for i in range(len(on)):
+        off[i], on[i]
+        assert off.transform.last_info["mode"] == "random"  # nothing under 2 px in it
+        assert (on.transform.last_info["mode"], on.transform.last_info["focus"]) == ("zoom", 1)
+
+
+class _Worker(torch.utils.data.Dataset):
+    """What each item of ``ds`` leaves the process that made it with: its threads and its private memory (MB)."""
+
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        self.ds[i]
+        with open("/proc/self/smaps_rollup") as f:
+            private = next(int(line.split()[1]) for line in f if line.startswith("Private_Dirty"))
+        return len(os.listdir("/proc/self/task")), private / 1024
+
+    def run(self):
+        loader = torch.utils.data.DataLoader(self, batch_size=None, num_workers=1, multiprocessing_context="fork",
+                                             worker_init_fn=init_worker)
+        return [(int(n), float(mb)) for n, mb in loader]
+
+
+linux_only = pytest.mark.skipif(not os.path.exists("/proc/self/smaps_rollup"), reason="reads /proc")
+
+
+@linux_only
+def test_a_data_worker_wakes_no_blas_threads(tmp_path):
+    """numpy's BLAS splits a large product over every CPU, in every worker, and its threads keep spinning after it."""
+    img_dir, jf = _mini_coco(tmp_path)
+    ds = CocoInstanceSeg(img_dir, jf, 644, aug={"rotate_prob": 1.0, "perspective_prob": 1.0})
+    assert max(threads for threads, _ in _Worker(ds).run()) <= 4  # the worker's own, its queue's
+
+
+@linux_only
+def test_a_data_worker_does_not_copy_the_annotations(tmp_path):
+    """Reading the photos of an epoch leaves the worker's own memory where it was: the annotations stay shared, also
+    through its garbage collections (unpickling the photos' annotations sets off a full one here)."""
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    for i in range(200):
+        Image.new("RGB", (16, 16), (i, 80, 80)).save(img_dir / f"{i}.png")
+    square = [[2, 2, 12, 2, 12, 12, 2, 12]]
+    note = {"text": "x" * 40, "tags": list(range(300, 330))}  # an annotation's own fields, read by nobody
+    anns = [{"id": k + 1, "image_id": k % 200, "category_id": 1, "iscrowd": int(k % 200 != k), "bbox": [2, 2, 10, 10],
+             "area": 100, "segmentation": square, "note": note} for k in range(40_000)]
+    jf = tmp_path / "many.json"
+    jf.write_text(json.dumps({"images": [{"id": i, "file_name": f"{i}.png", "width": 16, "height": 16} for i in range(200)],
+                              "categories": [{"id": 1, "name": "object"}], "annotations": anns}))
+    ds = CocoInstanceSeg(img_dir, jf, 28, aug=_cfg())
+    private = [mb for _, mb in _Worker(ds).run()]
+    # 20 MB of its own from the first photo to the last; 100 with a full collection of the index's 40,000 annotations
+    assert private[-1] - private[0] < 45, private[::20]
+
+
+def test_a_dataset_goes_to_a_spawned_worker_without_its_index(tmp_path):
+    import copy
+    import pickle
+    from multiprocessing import context
+
+    img_dir, jf = _mini_coco(tmp_path)
+    for ds in (CocoInstanceSeg(img_dir, jf, 64, aug=_cfg()), CocoDetection(img_dir, jf, 64, aug=_cfg()),
+               CocoValImages(img_dir, jf, 64)):
+        assert copy.copy(ds).coco is ds.coco and pickle.loads(pickle.dumps(ds)).coco is not None
+        context.set_spawning_popen(object())  # what multiprocessing does while it starts a process
+        try:
+            there = pickle.loads(pickle.dumps(ds))
+        finally:
+            context.set_spawning_popen(None)
+        assert there.coco is None and ds.coco is not None
+        for i in (0, -1):
+            torch.manual_seed(0)
+            here = ds[i]
+            torch.manual_seed(0)
+            assert all(torch.equal(a, b) for a, b in zip(here, there[i]) if torch.is_tensor(a))
+        with pytest.raises(IndexError):
+            there[len(there)]
 
 
 def test_custom_transform_is_still_honoured(tmp_path):
@@ -688,7 +828,132 @@ def test_cli_set_parsing():
     spec.loader.exec_module(mod)
     out = mod.parse_sets(["aug.rotate_prob=0.5", "aug.blur_sigma=[0.3,1.0]", "optim.mask_anneal=false", "epochs=3"])
     assert out == {"aug": {"rotate_prob": 0.5, "blur_sigma": [0.3, 1.0]}, "optim": {"mask_anneal": False}, "epochs": 3}
+    # YAML 1.1 takes a number without a dot before its exponent for text
+    out = mod.parse_sets(["optim.lr0=5e-5", "balance=2E-1", "aug.blur_sigma=[3e-1,1]", "name=v1e5", "imgsz_mix={966: 3e-1}"])
+    assert out == {"optim": {"lr0": 5e-5}, "balance": 0.2, "aug": {"blur_sigma": [0.3, 1]}, "name": "v1e5", "imgsz_mix": {966: 0.3}}
     with pytest.raises(SystemExit):
         mod.parse_sets(["oops"])
     with pytest.raises(SystemExit):
         mod.parse_sets(["optimizer.lr0=1"])
+
+
+def test_a_number_that_yaml_takes_for_text_is_read_and_any_other_text_stops_the_run(tmp_path):
+    from eomt.data import load_data_config
+    from eomt.engine.train import check_train
+
+    img_dir, jf = _mini_coco(tmp_path)
+    (tmp_path / "run.yaml").write_text(f"path: {tmp_path}\ntrain_images: images\ntrain_json: {jf.name}\ntrain: {{balance: 2e-1}}\n"
+                                       "optim: {lr0: 5e-5}\naug: {noise_std: [5e-3, 3e-2]}\n")
+    cfg = load_data_config(tmp_path / "run.yaml")
+    assert cfg["optim"] == {"lr0": 5e-5} and cfg["train"] == {"balance": 0.2} and cfg["aug"] == {"noise_std": [5e-3, 3e-2]}
+    kw = dict(train_images=str(img_dir), train_json=str(jf))
+    got = check_train(**kw, optim={"lr0": "5e-5"}, aug={"noise_std": ["5e-3", 0.03]}, aux={"per_head": {"kind": "1e-1"}})
+    assert got["optim"]["lr0"] == 5e-5 and got["aug"]["noise_std"] == [5e-3, 0.03] and got["aux"]["per_head"] == {"kind": 0.1}
+    for bad, msg in (({"optim": {"lr0": "fast"}}, "optim.lr0='fast': text"), ({"aug": {"zoom_prob": "30 %"}}, "aug.zoom_prob"),
+                     ({"model": {"iou_aware_cls": "no thanks"}}, "model.iou_aware_cls")):
+        with pytest.raises(ValueError, match=msg):
+            check_train(**kw, **bad)
+
+
+# ------------------------------------------------------------------------------------------- regions to leave out
+
+
+def _with_crowds(tmp_path, **kw):
+    """The mini COCO with the thin instance of images 1 and 2 as a crowd, and image 4 with nothing else."""
+    img_dir, jf = _mini_coco(tmp_path, **kw)
+    coco = json.loads(jf.read_text())
+    for a in coco["annotations"]:
+        a["iscrowd"] = int(a["image_id"] == 4 or a["image_id"] < 3 and a["attributes"]["kind"] == 1)
+    jf.write_text(json.dumps(coco))
+    return img_dir, jf
+
+
+def test_a_crowd_is_a_region_to_leave_out_not_an_instance(tmp_path):
+    img_dir, jf = _with_crowds(tmp_path)
+    kw = dict(imgsz=112, transform=build_val_transform(112))
+    ds = CocoInstanceSeg(img_dir, jf, **kw)
+    assert len(ds) == 3  # the photo with only a crowd is a negative
+    x, masks, classes, attrs, region = ds[0]
+    assert masks.shape == (1, 112, 112) and classes.tolist() == [0] and attrs["kind"].tolist() == [0]
+    # the line x 20-140, y 80-86 of the 160 x 120 photo, at 112 px
+    assert region.shape == (112, 112) and region[56:60, 14:98].mean() > 0.9 and region.sum() == region[55:61, 13:99].sum()
+    assert ds[2][4] is None and len(ds[2][1]) == 2  # a photo without a crowd
+    (tmp_path / "b").mkdir()
+    plain = CocoInstanceSeg(*_mini_coco(tmp_path / "b"), **kw)
+    assert len(plain[0]) == 4 and len(collate_train([plain[0], plain[1]])) == 4
+    negatives = CocoInstanceSeg(img_dir, jf, keep_empty=True, **kw)
+    assert len(negatives) == 4 and len(negatives[3][1]) == len(negatives[3][3]["kind"]) == 0 and negatives[3][4].sum() > 0
+    # rectangular inputs: cut and padded with the photo
+    rect = CocoInstanceSeg(img_dir, jf, rect=True, **kw)
+    assert rect[0][4].shape == (84, 112) and torch.equal(rect[0][4], region[:84])
+    batch = collate_train([rect[0], tuple(torch.zeros(3, 112, 112) if i == 0 else v for i, v in enumerate(ds[2]))])
+    assert torch.equal(batch[4]["ignore"][0], region) and batch[4]["ignore"][1] is None and batch[4]["neg_weight"] is None
+    assert len(collate_train([ds[2]])) == 4  # no region in the batch
+
+
+def test_no_crop_close_up_or_paste_picks_a_crowd(tmp_path):
+    img_dir, jf = _with_crowds(tmp_path)
+    torch.manual_seed(0)
+    aug = {"instance_crop_prob": 1.0, "zoom_prob": 0.5, "zoom_small_px": 200.0, "min_scale": 2.0, "max_scale": 3.0, "flip_prob": 0.0}
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug=aug)
+    for i in (0, 1) * 15:
+        x, masks, classes, _, region = ds[i]
+        assert classes.tolist() == [0] and masks[0].sum() > 500, ds.transform.last_info  # the window is on the instance
+        assert region is None or region.shape == (112, 112)
+    crowds = CocoInstanceSeg(img_dir, jf, imgsz=112, keep_empty=True, aug={"copy_paste_prob": 1.0, "multi_until": 1.0})
+    crowds.ids, crowds._records = [crowds.ids[3]] * 2, [crowds._records[3]] * 2  # only a crowd to paste
+    assert all(len(crowds[i][1]) == 0 for i in (0, 1) * 5)
+    mosaic = CocoInstanceSeg(img_dir, jf, imgsz=112, aug={"mosaic_prob": 1.0, "multi_until": 1.0})
+    got = [mosaic[i] for i in range(3)]
+    assert all((g[2] >= 0).all() and len(g[1]) == len(g[2]) for g in got) and any(g[4] is not None for g in got)
+
+
+def test_a_training_leaves_the_crowds_out_of_the_no_object_loss(tmp_path, monkeypatch):
+    from eomt.engine.train import train
+    from eomt.loss import EoMTLoss
+
+    img_dir, jf = _with_crowds(tmp_path)
+    seen, plain = [], EoMTLoss.negative_weights
+    monkeypatch.setattr(EoMTLoss, "negative_weights",
+                        lambda self, masks, ignore, neg: seen.append(ignore) or plain(self, masks, ignore, neg))
+    train(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, batch=1, nominal_batch=1, workers=0,
+          device="cpu", amp=False, pretrained=False, seed=0, optim={"ema": False, "warmup_steps": (1, 1)},
+          aug={"min_scale": 0.9, "max_scale": 1.0}, project=str(tmp_path / "runs"), name="c")
+    given = [ig is not None for ig in seen]
+    assert 0 < sum(given) < len(given)  # the photos with one in view, at each supervised prediction
+    assert all(m.shape == (84, 112) and set(m.unique().tolist()) == {0.0, 1.0} for ig in seen if ig for m in ig)
+
+
+def test_an_instance_too_small_to_learn_from_is_left_out(tmp_path):
+    """``aug.ignore_px``: neither an instance nor background where it comes out under that size, an instance where a
+    larger view shows it, and what a photo has when nothing in it is larger."""
+    from eomt.engine.train import check_train
+
+    img_dir, jf = _mini_coco(tmp_path)
+    still = {"preset": "legacy", "flip_prob": 0.0, "color_jitter_prob": 0.0, "mask_resize": "area", "min_scale": 1.0, "max_scale": 1.0}
+
+    def first(**aug):
+        torch.manual_seed(0)  # the same place in the square
+        return CocoInstanceSeg(img_dir, jf, imgsz=112, aug={**still, **aug})[0]
+
+    plain = first()
+    assert len(plain) == 4 and plain[3]["kind"].tolist() == [0, 1]
+    image, masks, classes, attrs, region = first(ignore_px=20)
+    # at 112 px the blob is 56 x 35 and the line 84 x 4: the side of a square of its area is 19 px
+    assert attrs["kind"].tolist() == [0] and torch.equal(masks[0], plain[1][0]) and len(classes) == 1
+    assert (region[plain[1][1] > 0] == 1).all() and set(region.unique().tolist()) == {0.0, 1.0}
+    assert region.sum() <= (84 + 6) * (6 + 4) and (region * plain[1][0]).sum() == 0  # and 2 px around it
+    enlarged = {**still, "min_scale": 2.0, "max_scale": 2.0, "instance_crop_prob": 1.0, "ignore_px": 20}
+    ds = CocoInstanceSeg(img_dir, jf, imgsz=112, aug=enlarged)
+    assert any(1 in ds[0][3]["kind"].tolist() for _ in range(20))
+    coco = json.loads(jf.read_text())
+    coco["annotations"] = [a for a in coco["annotations"] if a["attributes"]["kind"] == 1]
+    jf.write_text(json.dumps(coco))
+    alone = first(ignore_px=20)
+    assert alone[3]["kind"].tolist() == [1] and alone[4] is None
+    kw = dict(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, pretrained=False)
+    assert check_train(**kw, aug={"ignore_px": 6})["aug"]["ignore_px"] == 6
+    with pytest.raises(ValueError, match="ignore_px"):
+        check_train(**kw, aug={"ignore_px": 6}, family="detect")
+    with pytest.raises(ValueError, match="ignore_px"):
+        AugConfig(ignore_px=-1)

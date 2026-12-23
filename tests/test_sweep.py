@@ -101,3 +101,51 @@ def test_sweep_returns_one_row_per_grid_point(tmp_path):
     assert len(rows) == 3
     assert all("segm/mAP" in r and r["conf_thres"] == g["conf_thres"]
                for r, g in zip(rows, grid))
+
+
+@pytest.mark.parametrize("kind", ["bbox", "segm"])
+def test_coco_evaluation_shared_over_processes_gives_the_same_numbers(tmp_path, monkeypatch, kind):
+    """Many detections share their categories over processes: the numbers of one process, also with a category without
+    detections, one without annotations and photos without either."""
+    from pycocotools import mask as mask_utils
+    from pycocotools.coco import COCO
+
+    import eomt.engine.validate as v
+
+    rng = np.random.default_rng(0)
+
+    def box(jitter=0.0):
+        x, y, w, h = rng.uniform((0, 0, 4, 4), (60, 60, 40, 40))
+        return [float(max(k + jitter * rng.normal(), 1.0)) for k in (x, y, w, h)]
+
+    images = [{"id": i, "width": 100, "height": 100, "file_name": f"{i}.png"} for i in range(1, 13)]
+    anns = [{"image_id": int(rng.integers(1, 11)), "category_id": int(rng.choice([2, 5, 7])), "bbox": box(), "iscrowd": 0}
+            for _ in range(80)]
+
+    def polygon(b):
+        return [b[0], b[1], b[0] + b[2], b[1], b[0] + b[2], b[1] + b[3], b[0], b[1] + b[3]]
+
+    for k, a in enumerate(anns):
+        a.update(id=k + 1, area=a["bbox"][2] * a["bbox"][3], segmentation=[polygon(a["bbox"])])
+    path = tmp_path / "gt.json"
+    path.write_text(json.dumps({"images": images, "annotations": anns, "categories": [
+        {"id": c, "name": str(c)} for c in (2, 5, 7, 9)]}))
+    gt = COCO(str(path))
+    dets = [{"image_id": a["image_id"], "category_id": c, "score": float(rng.random()),
+             "bbox": [float(max(k + rng.normal(), 1.0)) for k in a["bbox"]]}
+            for a in anns for c in (a["category_id"], 9) if c != 7]  # nothing found of 7, nothing annotated of 9
+    if kind == "segm":
+        for d in dets:
+            d["segmentation"] = mask_utils.frPyObjects([polygon(d.pop("bbox"))], 100, 100)[0]
+
+    alone = v._cocoeval(gt, [dict(d) for d in dets], gt.getImgIds(), kind, False)
+    monkeypatch.setattr(v, "_PARALLEL_FROM", 1)
+    shared = v._cocoeval(gt, [dict(d) for d in dets], gt.getImgIds(), kind, False)
+    assert 0 < alone[f"{kind}/mAP"] < 1 and str(shared) == str(alone)  # str: NaN where nothing was annotated
+
+    # a process evaluates several categories: the one without detections borrows a result the process has already used
+    of = {c: [dict(d) for d in dets if d["category_id"] == c] for c in (dets[0]["category_id"], 9)}
+    monkeypatch.setattr(v, "_shared_eval", (gt, of, gt.getImgIds(), kind))
+    first, _ = v._category_curves(dets[0]["category_id"])
+    none, _ = v._category_curves(7)
+    assert first.max() > 0 and none.max() == 0

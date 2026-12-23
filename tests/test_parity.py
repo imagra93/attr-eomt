@@ -37,11 +37,11 @@ def _use_reference_attention_mask(enc):
         nq = enc.config.num_queries
         start = nq + enc.embeddings.num_prefix_tokens
         b, n = hidden_states.shape[:2]
-        mask = torch.ones(b, n, n, dtype=torch.bool)
+        mask = torch.ones(b, nq, n, dtype=torch.bool)
         logits = F.interpolate(masks_queries_logits, size=grid_size or enc.grid_size, mode="bilinear")
-        mask[:, :nq, start:] = logits.flatten(2) > 0
+        mask[:, :, start:] = logits.flatten(2) > 0
         if prob < 1:
-            mask[:, :nq, start:][torch.rand(b, nq) > prob] = True
+            mask[torch.rand(b, nq) > prob] = True
         return mask[:, None]
     enc._build_attention_mask = build
 

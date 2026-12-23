@@ -16,6 +16,8 @@ import math
 import torch
 import torch.nn.functional as F  # noqa: N812
 
+from .config import check_score
+
 #: Bytes of float32 full-resolution mask logits upsampled at once (the masks are binarized chunk by chunk).
 _UPSAMPLE_BUDGET = 1 << 28
 
@@ -89,20 +91,26 @@ def boxes_from_masks(masks: torch.Tensor) -> torch.Tensor:
     return boxes * nonempty[:, None]
 
 
+def _canvas(preprocess_meta: dict) -> tuple[int, int]:
+    """The ``(height, width)`` of the input a letterboxed photo was predicted on."""
+    h, w = preprocess_meta.get("canvas_hw") or (preprocess_meta["input_size"],) * 2
+    return int(h), int(w)
+
+
 def _masks_to_original(mask_logits, orig_h, orig_w, preprocess_meta):
     """Upsample low-res mask logits ``(N, h, w)`` back to the original image size.
 
     For **stretch** preprocessing (no meta, or ``letterbox=False``) the logits cover
     the whole square input, so we resize straight to ``(orig_h, orig_w)``. For
-    **letterbox** we first upscale to the square canvas, crop off the bottom/right
+    **letterbox** we first upscale to the canvas (the square, or what
+    :func:`eomt.preprocess.rect_inputs` left of it), crop off the bottom/right
     padding (keeping only the real content region), then resize to the original —
     exactly inverting :func:`eomt.preprocess.preprocess_numpy`.
     """
     if preprocess_meta and preprocess_meta.get("letterbox"):
-        size = int(preprocess_meta["input_size"])
         ch, cw = (int(v) for v in preprocess_meta["content_hw"])
         canvas = F.interpolate(
-            mask_logits.unsqueeze(0), size=(size, size), mode="bilinear", align_corners=False
+            mask_logits.unsqueeze(0), size=_canvas(preprocess_meta), mode="bilinear", align_corners=False
         )[0]
         content = canvas[:, :ch, :cw]
         return F.interpolate(
@@ -120,8 +128,8 @@ def masks_to_original(mask_logits: torch.Tensor, orig_h: int, orig_w: int, prepr
     out = torch.empty((mask_logits.shape[0], orig_h, orig_w), dtype=torch.bool, device=mask_logits.device)
     t = min(max(float(mask_thresh), 0.0), 1.0)
     cut = -math.inf if t <= 0 else math.inf if t >= 1 else math.log(t / (1 - t))
-    side = int(preprocess_meta["input_size"]) if preprocess_meta and preprocess_meta.get("letterbox") else 0
-    chunk = max(1, _UPSAMPLE_BUDGET // (4 * max(orig_h * orig_w, side * side)))
+    canvas = math.prod(_canvas(preprocess_meta)) if preprocess_meta and preprocess_meta.get("letterbox") else 0
+    chunk = max(1, _UPSAMPLE_BUDGET // (4 * max(orig_h * orig_w, canvas)))
     for i in range(0, mask_logits.shape[0], chunk):
         out[i:i + chunk] = _masks_to_original(mask_logits[i:i + chunk], orig_h, orig_w, preprocess_meta) > cut
     return out
@@ -220,11 +228,31 @@ def slice_batch(output: dict, b: int) -> dict:
     }
 
 
-def query_scores(class_logits, mask_logits, quality_logits, mask_thresh: float = 0.5):
-    """Per-query ``(scores, classes)`` ``(Q,)`` of one image: the best non-background class probability times the mask
-    score, from ``class_logits`` ``(Q, C+1)``, ``mask_logits`` ``(Q, h, w)`` and ``quality_logits`` ``(Q,)`` or None."""
+def is_iou_aware(model) -> bool:
+    """Whether ``model`` was trained with the class target ``(1 + mask IoU) / 2`` (``iou_aware_cls``): what the
+    ``presence`` score takes back out (:func:`query_scores`). False for a model, or a wrapper of one, that does not
+    say, and for one trained with the MAL class loss (``mal_gamma``), whose target ``IoU ** gamma`` has no floor to
+    divide by: its ``presence`` is the class probability."""
+    weights = getattr(model, "loss_weights", None) or {}
+    return bool(weights.get("iou_aware_cls", False)) and not float(weights.get("mal_gamma", 0.0) or 0.0) > 0
+
+
+def query_scores(class_logits, mask_logits, quality_logits, mask_thresh: float = 0.5, score: str = "quality",
+                 iou_aware: bool = False):
+    """Per-query ``(scores, classes)`` ``(Q,)`` of one image, from ``class_logits`` ``(Q, C+1)``, ``mask_logits``
+    ``(Q, h, w)`` and ``quality_logits`` ``(Q,)`` or None. ``score`` (:data:`eomt.config.SCORES`): ``"quality"``, the
+    best non-background class probability times the mask score; ``"class"``, that probability alone; ``"presence"``,
+    how likely the object is there whatever its mask: ``2p / (1 + q)`` (at most 1) for a model trained with the class
+    target ``(1 + mask IoU) / 2`` (``iou_aware``, :func:`is_iou_aware`) that predicts that IoU (``q``), the class
+    probability for any other."""
     # Last column is the "no-object" class — drop it.
     cls_scores, classes = class_logits.float().softmax(dim=-1)[:, :-1].max(dim=-1)  # (Q,)
+    if check_score(score) != "quality":
+        if score == "presence" and iou_aware and quality_logits is not None:
+            # the class target of a matched query was (1 + IoU) / 2: dividing by it with the predicted IoU leaves
+            # the probability that there is an object at all
+            cls_scores = (2.0 * cls_scores / (1.0 + quality_logits.float().sigmoid())).clamp(max=1.0)
+        return cls_scores, classes
 
     # Mask2Former-style score: weight the class confidence by mask "objectness"
     # (mean sigmoid over the binarized region), computed on the low-res logits.
@@ -249,13 +277,16 @@ def postprocess_instance(
     min_mask_area: float = 0.0,
     preprocess_meta: dict | None = None,
     aux_scopes: dict | None = None,
+    score: str = "quality",
+    iou_aware: bool = False,
 ) -> dict:
     """Convert raw EoMT output to the canonical instance-seg dict.
 
     Args:
         output: ``{"masks_queries_logits": (1, Q, h, w),
                    "class_queries_logits": (1, Q, C+1)}``.
-        conf_thres: minimum class confidence to keep a query.
+        conf_thres: minimum score to keep a query.
+        score, iou_aware: what the score is (:func:`query_scores`).
         original_size: ``(width, height)`` of the source image.
         max_det: cap on returned instances; they are returned highest score first.
         mask_thresh: sigmoid threshold for binarizing masks.
@@ -279,7 +310,8 @@ def postprocess_instance(
     aux_values = output.get("aux_queries_values")  # {name: (1, Q)} real values of the regression heads, or None
     quality = output.get("quality_logits")
     scores, classes = query_scores(
-        output["class_queries_logits"][0], mask_logits, None if quality is None else quality[0], mask_thresh
+        output["class_queries_logits"][0], mask_logits, None if quality is None else quality[0], mask_thresh,
+        score=score, iou_aware=iou_aware,
     )
 
     orig_w, orig_h = original_size

@@ -110,6 +110,11 @@ def test_hub_push_leaves_out_local_paths():
     pub = _public_meta(meta)
     assert pub["run_config"] == {"epochs": 3, "multiview": {"matching": True}}
     assert pub["metrics"] == {"segm/mAP": 0.5} and meta["run_config"]["train_json"] == "/data/x.json"
+    # what the model started from: a name, or a folder of this machine
+    for start in (True, False, "dinov2", "coco", "org/eomt-l"):
+        assert _public_meta({"run_config": {"pretrained": start}})["run_config"] == {"pretrained": start}
+    for start in ("/home/me/eomt", "../models/eomt", "~/eomt", "a/b/c", r"C:\models\eomt"):
+        assert _public_meta({"run_config": {"pretrained": start}})["run_config"] == {}
 
 
 def test_resume_continues_in_the_resumed_runs_folder(tmp_path):
@@ -125,3 +130,55 @@ def test_resume_continues_in_the_resumed_runs_folder(tmp_path):
     again = train(resume=first["last"], project=str(tmp_path / "elsewhere"), **kw)  # no name: the run's own folder
     assert again["last"] == first["last"] and load_raw(again["last"])["epoch"] == 1
     assert not (tmp_path / "elsewhere").exists()
+
+
+def test_a_set_matcher_from_before_the_relative_positions_loads_without_them(tmp_path):
+    from eomt import build_model
+    from eomt.serialization import load_model, save_checkpoint, wrap_checkpoint
+
+    torch.manual_seed(0)
+    shape = {"dim": 32, "layers": 1, "heads": 2}
+    m = build_model("s", nc=NC, imgsz=56, matcher={**shape, "rel_pos": False})
+    for recorded, rel_pos in ((shape, False), ({**shape, "rel_pos": True}, True)):  # 3.2.0 wrote no rel_pos
+        save_checkpoint(wrap_checkpoint(m.state_dict(), size="s", nc=NC, imgsz=56, matcher=recorded,
+                                        num_upscale_blocks=2, loss_weights=m.loss_weights), tmp_path / "m.pt")
+        loaded = load_model(tmp_path / "m.pt", device="cpu")
+        assert loaded.matcher_cfg["rel_pos"] is loaded.matcher.rel_pos is rel_pos
+
+
+def test_every_family_compiles_its_blocks():
+    from eomt import build_model
+
+    for family in ("instance", "detect"):
+        m = build_model("s", nc=NC, imgsz=56, family=family)
+        keys = list(m.state_dict())
+        m.compile_blocks()  # lazy: nothing compiles until a forward
+        assert list(m.state_dict()) == keys
+
+
+@pytest.mark.parametrize("gamma", [0.5, 1.0, 1.5])
+def test_mal_has_finite_gradients_where_no_object_is_certain(gamma):
+    from eomt import build_model
+
+    torch.manual_seed(0)
+    m = build_model("s", nc=NC, imgsz=56, loss_weights={"mal_gamma": gamma})
+    with torch.no_grad():
+        m.eomt.class_predictor.bias[-1] = 60.0  # p("no object") rounds to 1: every query's objectness is 0
+    mask = torch.zeros(1, 56, 56)
+    mask[0, 10:40, 10:40] = 1
+    m.train()(torch.randn(1, 3, 56, 56), mask_labels=[mask], class_labels=[torch.tensor([1])])["loss"].backward()
+    assert all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)
+
+
+def test_a_machine_where_torch_compile_cannot_build_is_told_apart(monkeypatch):
+    from eomt.device import compile_error
+
+    def compile(fn):  # noqa: A001 - torch.compile's name
+        def run(*_):
+            raise RuntimeError("no Triton here\nand a long trace")
+        return run
+
+    monkeypatch.setattr(torch, "compile", compile)
+    assert compile_error(torch.device("cpu")) == "RuntimeError: no Triton here"
+    monkeypatch.setattr(torch, "compile", lambda fn: fn)
+    assert compile_error(torch.device("cpu")) is None

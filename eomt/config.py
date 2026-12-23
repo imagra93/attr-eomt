@@ -20,15 +20,63 @@ DINOv2-with-registers patch grid loads 1:1 with no kernel interpolation
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 
 #: Default square input size (patch-14 aligned: 644 = 14 x 46).
 DEFAULT_IMAGE_SIZE = 644
 #: DINOv2 / EoMT patch size.
 PATCH_SIZE = 14
+#: What a detection's score can be (``inference.score``): the number ``conf_thres`` cuts and the detections are ranked
+#: by. ``quality``: the class probability times the mask score (the predicted mask IoU of a model with the quality
+#: head, else the mask's mean probability), which ranks the better masks first (what COCO mAP rewards). ``class``: the
+#: class probability alone. ``presence``: how likely it is that the object is there, however good its mask: for a
+#: model whose class target carries the mask IoU (``iou_aware_cls``: ``(1 + IoU) / 2``) and that predicts it, the class
+#: probability with the predicted IoU taken back out, ``2p / (1 + q)``; for any other model (trained without it, with
+#: the MAL class loss or without the quality head) the class probability.
+SCORES = ("quality", "class", "presence")
+#: ``inference.conf_thres`` of a run config: the threshold that lists what the validation photos have best, fitted at each
+#: validation and saved with the weights.
+AUTO = "auto"
+
 #: The inference settings a run config may save in a checkpoint (``inference:``), with the defaults of predict() /
-#: track() for a checkpoint that saves none.
-INFERENCE_DEFAULTS = {"conf_thres": 0.3, "max_det": 100, "mask_thresh": 0.5}
+#: match() for a checkpoint that saves none.
+INFERENCE_DEFAULTS = {"conf_thres": 0.3, "max_det": 100, "mask_thresh": 0.5, "score": "quality"}
+
+
+def read_numbers(value):
+    """``value`` (a setting as YAML gives it) with the numbers YAML takes for text as numbers, also inside lists and
+    mappings: ``5e-5``, to which YAML 1.1 wants a dot (``5.0e-5``)."""
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+\.?\d*[eE][+-]?\d+", value.strip()):
+        return float(value)
+    if isinstance(value, Mapping):
+        return {k: read_numbers(v) for k, v in value.items()}
+    return type(value)(map(read_numbers, value)) if isinstance(value, (list, tuple)) else value
+
+
+def read_settings(cls, values: Mapping, name: str) -> dict:
+    """The ``values`` of the settings dataclass ``cls``, its numbers read (:func:`read_numbers`); text where the field
+    takes none raises here, not hours or minutes into a run."""
+    values, types = read_numbers(values), {f.name: str(f.type) for f in fields(cls)}
+    for k, v in values.items():
+        if isinstance(v, str) and "str" not in types.get(k, "str"):
+            raise ValueError(f"{name}.{k}={v!r}: text, where it takes {types[k]}")
+    return values
+
+
+def check_score(score: str) -> str:
+    """``score`` if it names one of :data:`SCORES` (a ``ValueError`` otherwise)."""
+    if score not in SCORES:
+        raise ValueError(f"score={score!r}: one of {', '.join(SCORES)}")
+    return score
+
+
+def check_name(name: str) -> str:
+    """``name`` if an attribute can have it (a ``ValueError`` otherwise): it is part of its head's weights' names."""
+    if not isinstance(name, str) or not name or "." in name:
+        raise ValueError(f"attribute {name!r}: a name, without a dot")
+    return name
 
 
 @dataclass
@@ -79,6 +127,9 @@ class AuxHeadSpec:
     min_visible: float = 0.9
     flip_aware: dict[int, int] | None = None
     bins: tuple[float, ...] | None = None
+
+    def __post_init__(self) -> None:
+        check_name(self.name)
 
     def flip_perm(self):
         """``(num_classes,)`` long tensor: index it by a mirrored view's class probabilities' columns to get the original
@@ -194,20 +245,34 @@ HIDDEN_TO_SIZE = {cfg.hidden_size: code for code, cfg in EOMT_CONFIGS.items()}
 DEFAULT_LOSS_WEIGHTS: dict = {
     "no_object_weight": 0.1,
     "class_weight": 2.0,
+    # The class loss times this, with the matching as it is (class_weight counts in both). That loss is an average over
+    # all the queries, the mask losses one over the instances: with 1.5 instances per photo it counts against them a
+    # fifth of what it does with 10.
+    "class_scale": 1.0,
     "mask_weight": 5.0,
     "dice_weight": 5.0,
     # Class target of a matched query = (1 + mask IoU) / 2 instead of 1 (scores rank masks by quality).
     "iou_aware_cls": True,
     # Mask-quality head: predicts each matched query's mask IoU (BCE); postprocess scores class x predicted IoU. 0 = off.
     "quality_weight": 2.0,
+    # MAL (DEIM's matchability-aware loss) on the softmax: a matched query's class target is IoU**gamma (not
+    # (1 + IoU) / 2), and an unmatched query's "no object" term is weighted by its objectness**gamma, so the confident
+    # false detections dominate the negatives. 0 = off (the IoU-aware target above). Needs iou_aware_cls. Off: in
+    # fine-tuning tests it lost a lot, with and without mosaic and copy-paste. An adaptation of DEIM's loss, not a copy
+    # (EoMTLoss.loss_labels).
+    "mal_gamma": 0.0,
+    # The share of the mask BCE's 12,544 points drawn around each object (its box at twice its size) instead of over the
+    # whole photo, where a small object gets a handful. 0 = off.
+    "near_points": 0.0,
 }
 
 #: Detection (box-head) criterion weights. The shared ``no_object_weight`` /
-#: ``class_weight`` keep the same meaning as for masks; the mask/dice terms are
+#: ``class_weight`` / ``class_scale`` keep the same meaning as for masks; the mask/dice terms are
 #: replaced by DETR's box ``l1_weight`` and ``giou_weight`` (see :mod:`eomt.box_loss`).
 DETECT_LOSS_WEIGHTS: dict = {
     "no_object_weight": 0.1,
     "class_weight": 2.0,
+    "class_scale": 1.0,
     "l1_weight": 5.0,
     "giou_weight": 2.0,
 }

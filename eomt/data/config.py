@@ -16,7 +16,7 @@ model is trained on it and how it is to be run (``sample_data/run.yaml`` is a co
 optional; each is one settings section of :func:`eomt.engine.train.train`::
 
     attributes:                    # the per-instance heads to train (an attribute of the data left out is not) and how
-      laterality: {flip_aware: {left: right}}       # each one learns (eomt.data.coco.BEHAVIOR_KEYS); without the
+      side: {flip_aware: {left: right}}             # each one learns (eomt.data.coco.BEHAVIOR_KEYS); without the
       area: {log: true, range: [0, 50000], crop: scale}   # section, every attribute as the data declares it
       pose:
     aug: {min_scale: 0.6}          # AugConfig
@@ -32,18 +32,21 @@ optional; each is one settings section of :func:`eomt.engine.train.train`::
       conf_thres: 0.25
 
 Explicit arguments (code, command line) beat the YAML, which beats ``train()``'s defaults. Relative paths (``path``,
-``train.init_weights``, ``train.project``, ``multiview.val_sets``) are relative to the YAML. The model size and the
-device are not part of it (``EoMT("l")`` / ``--size``, ``--device``): a warm start takes the size from its checkpoint.
+``train.init_weights``, ``train.project``, ``train.pretrained`` when it is a folder, ``multiview.val_sets``) are relative
+to the YAML. The model size and the device are not part of it (``EoMT("l")`` / ``--size``, ``--device``): a warm start
+takes the size from its checkpoint.
 """
 
 from __future__ import annotations
 
+import difflib
 import warnings
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from ..config import read_numbers
 from .download import ensure_coco
 
 #: Path-valued keys of the ``train`` section, resolved against the YAML.
@@ -59,14 +62,19 @@ _KEYS = {"path", "train_images", "train_json", "val_images", "val_json", "downlo
 def _read_config(yaml_path: Path) -> dict:
     """The YAML with its sections checked and its relative paths made absolute against its folder."""
     with open(yaml_path) as f:
-        cfg = yaml.safe_load(f) or {}
+        cfg = read_numbers(yaml.safe_load(f) or {})
     here = yaml_path.parent
     for key in _SECTIONS:
         if cfg.get(key) is not None and not isinstance(cfg[key], dict):
             raise ValueError(f"`{key}` in {yaml_path} must be a mapping, got {type(cfg[key]).__name__}")
-    unknown = set(cfg) - _KEYS
+    unknown = sorted(map(str, set(cfg) - _KEYS))
+    for key in unknown:
+        near = {*difflib.get_close_matches(key, _SECTIONS, 3, 0.6), *difflib.get_close_matches(key, _KEYS, 1, 0.8)}
+        near = sorted(k for k in near if abs(len(k) - len(key)) < 2)
+        if near:  # a misspelt one; another program's key only warns
+            raise ValueError(f"{yaml_path}: unknown key {key!r}; near it: {', '.join(near)}")
     if unknown:
-        warnings.warn(f"{yaml_path}: unknown keys {sorted(unknown)} ignored", stacklevel=3)
+        warnings.warn(f"{yaml_path}: unknown keys {unknown} ignored", stacklevel=3)
     reserved = set(cfg.get("train") or {}) & set(_TRAIN_RESERVED)
     if reserved:
         raise ValueError(f"{yaml_path}: `train` cannot set {sorted(reserved)} (the data paths go at the top level; the size "
@@ -76,6 +84,9 @@ def _read_config(yaml_path: Path) -> dict:
     for key in _TRAIN_PATH_KEYS:
         if isinstance((cfg.get("train") or {}).get(key), str):
             cfg["train"][key] = str((here / cfg["train"][key]).resolve())
+    start = (cfg.get("train") or {}).get("pretrained")
+    if isinstance(start, str) and start not in ("dinov2", "coco") and (here / start).is_dir():  # else a Hub repository
+        cfg["train"]["pretrained"] = str((here / start).resolve())
     if isinstance((cfg.get("multiview") or {}).get("val_sets"), str):
         cfg["multiview"]["val_sets"] = str((here / cfg["multiview"]["val_sets"]).resolve())
     return cfg

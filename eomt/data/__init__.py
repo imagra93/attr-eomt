@@ -6,6 +6,7 @@ from .coco import (
     CocoValImages,
     collate_train,
     collate_val,
+    init_worker,
 )
 from .config import load_data_config
 from .download import ensure_coco
@@ -24,6 +25,7 @@ __all__ = [
     "collate_sets",
     "collate_train",
     "collate_val",
+    "init_worker",
     "load_data_config",
     "ensure_coco",
     "build_train_transform",

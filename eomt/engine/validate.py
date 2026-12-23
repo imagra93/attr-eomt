@@ -18,16 +18,20 @@ import contextlib
 import copy
 import io
 import math
+import multiprocessing
+import os
+import sys
 import warnings
 
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
-from ..data import collate_val
+from ..data import collate_val, init_worker
 from ..matcher import link_probabilities, mask_boxes
-from ..postprocess import postprocess_detection, postprocess_instance, slice_batch
+from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, query_scores, slice_batch
+from ..preprocess import rect_canvas, rect_inputs
 from ..progress import progress
 from ..tta import TTAConfig, predict_views
 from .distributed import broadcast, gather, shard, shard_groups, sum_over_processes
@@ -39,7 +43,29 @@ LOADER_TIMEOUT = 900
 
 def _loader(ds, batch_size: int, num_workers: int, collate_fn) -> DataLoader:
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_fn,
-                      pin_memory=torch.cuda.is_available(), timeout=LOADER_TIMEOUT if num_workers > 0 else 0)
+                      pin_memory=torch.cuda.is_available(), timeout=LOADER_TIMEOUT if num_workers > 0 else 0,
+                      worker_init_fn=init_worker)
+
+
+def _by_canvas(val_ds, model):
+    """``val_ds``, for a model of rectangular inputs with the photos of each input shape together (:func:`_forwards`
+    then runs whole batches of one)."""
+    if not getattr(model, "rect", False):
+        return val_ds
+    canvas = [rect_canvas(i.get("height", 1), i.get("width", 1), val_ds.imgsz) for i in val_ds.coco.loadImgs(val_ds.ids)]
+    return Subset(val_ds, sorted(range(len(canvas)), key=canvas.__getitem__))
+
+
+def _forwards(model, loader, device, amp: bool, matched: MatchedAttributes | None = None):
+    """``(out, image_ids, sizes, metas)`` of each forward over ``loader``'s batches (one per input shape in the batch).
+    ``matched`` is given each forward's output with its photos' targets."""
+    for x, image_ids, sizes, metas, *targets in loader:
+        for idx, part, part_metas in rect_inputs(x.to(device, non_blocking=True), metas, model):
+            with _autocast(device, amp):
+                out = model(part)
+            if matched is not None:
+                matched.add(out, [targets[0][i] for i in idx], part.shape[-2:])
+            yield out, [image_ids[i] for i in idx], [sizes[i] for i in idx], part_metas
 
 
 def amp_dtype(device, amp: bool):
@@ -252,20 +278,151 @@ def _count_attrs(res, rles, val_ds, img_id, specs, iou_gate, hits, tot, reg) -> 
                 tot[s.name] += 1
 
 
-def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool) -> dict:
+def _presence(out: dict, b: int, query_idx: torch.Tensor, aware: bool) -> list[float]:
+    """The ``presence`` score (:data:`eomt.config.SCORES`) of the detections ``query_idx`` of photo ``b`` of a forward."""
+    quality = out.get("quality_logits")
+    scores, _ = query_scores(out["class_queries_logits"][b], None, None if quality is None else quality[b],
+                             score="presence", iou_aware=aware)
+    return scores[query_idx.to(scores.device)].tolist()
+
+
+def _instance_labels(classes, attributes: dict, specs) -> list[tuple]:
+    """``(class, attribute, ...)`` of each instance of a photo, over the categorical heads ``specs``: ``-1`` where a
+    head does not apply to the class, ``-100`` where the attribute is not annotated."""
+    cols = [[-1 if s.applies_to is not None and int(c) not in s.applies_to else int(v)
+             for c, v in zip(classes, attributes[s.name])] for s in specs]
+    return list(zip([int(c) for c in classes], *cols))
+
+
+def _found_labels(labels: list[tuple], scores: list[float]) -> dict[tuple, float]:
+    """The different labels of a photo's detections, each at the score of the best one that has it."""
+    found: dict[tuple, float] = {}
+    for label, s in zip(labels, scores):
+        found[label] = max(s, found.get(label, 0.0))
+    return found
+
+
+def _label_hits(found: dict[tuple, float], there, crowd=()) -> tuple[list[tuple[float, bool]], int]:
+    """What a photo has, against what was found in it: ``(score, right)`` of the labels ``found`` and the number of
+    different ones ``there`` (:func:`_instance_labels` of its instances; ``crowd``: of its crowd regions). A label whose
+    attributes are not all annotated is right with any value of them, and is one more to find only if no other label of
+    the photo can be it; a found one that only such a label or a crowd region could explain takes no part."""
+    agree = lambda a, b: all(x == y or -100 in (x, y) for x, y in zip(a, b))  # noqa: E731
+    wanted: list[tuple] = []
+    for label in sorted(set(there), key=lambda x: (x.count(-100), x)):  # the fully annotated ones first
+        if not any(agree(label, w) for w in wanted):
+            wanted.append(label)
+    unsure = [x for x in there if -100 in x] + list(crowd)
+    left, hits = list(wanted), []
+    for label, s in sorted(found.items(), key=lambda x: -x[1]):
+        same = next((w for w in left if agree(label, w)), None)
+        if same is not None:
+            left.remove(same)
+        elif any(agree(label, u) for u in unsure):
+            continue
+        hits.append((s, same is not None))
+    return hits, len(wanted)
+
+
+def _photo_labels(val_ds, img_id: int, specs) -> tuple[list[tuple], list[tuple]]:
+    """:func:`_instance_labels` of the annotated instances of a photo, and of its crowd regions."""
+    from ..data.coco import _attr_label
+
+    out: tuple[list, list] = ([], [])
+    for a in val_ds.coco.imgToAnns.get(img_id, []):
+        c = val_ds.cat2contig[a["category_id"]]
+        labels = {s.name: [_attr_label(s, val_ds._attr_id_maps, a.get("attributes") or {}, c)] for s in specs}
+        out[bool(a.get("iscrowd"))].extend(_instance_labels([c], labels, specs))
+    return out
+
+
+#: The metrics of what each photo has (``photo/<name>`` of :func:`evaluate`).
+_PHOTO_KEYS = ("f1", "precision", "recall", "conf")
+
+
+def photo_subjects(val_ds) -> dict:
+    """``{image id: subject}`` of the photos of ``val_ds`` that say theirs (``subject_id``); empty unless a subject has two."""
+    of = {i["id"]: i["subject_id"] for i in val_ds.coco.loadImgs(val_ds.ids) if i.get("subject_id") is not None}
+    return of if len(set(of.values())) < len(of) else {}
+
+
+def _subject_counts(photos: list[tuple]) -> list[tuple[list, int]]:
+    """:func:`_label_hits` of each subject from ``(subject, labels found, there, crowd)`` of its photos: a label at the
+    score of the photo that shows it best, against the labels its photos have between them."""
+    subjects: dict = {}
+    for subject, found, there, crowd in photos:
+        seen = subjects.setdefault(subject, ({}, [], []))
+        for label, s in found.items():
+            seen[0][label] = max(s, seen[0].get(label, 0.0))
+        seen[1].extend(there)
+        seen[2].extend(crowd)
+    return [_label_hits(*seen) for seen in subjects.values()]
+
+
+def _photo_metrics(counts: list[tuple[list, int]]) -> dict[str, float]:
+    """F1, precision and recall of the labels found in the photos (:func:`_label_hits` of each) at the score of the
+    best F1 (``conf``)."""
+    best = _link_f1([h for hits, _ in counts for h in hits], sum(n for _, n in counts))
+    return {k: best["thres" if k == "conf" else k] for k in _PHOTO_KEYS}
+
+
+#: Detections from which :func:`_cocoeval` shares its categories over processes (below, starting them costs more).
+_PARALLEL_FROM = 20_000
+
+
+def _coco_curves(coco_gt, results: list[dict], img_ids, iou_type: str, cat_ids: list | None = None):
+    """The evaluated ``COCOeval`` of ``results`` (all of its categories, or ``cat_ids``), not summarized."""
     from pycocotools.cocoeval import COCOeval
+
+    ev = COCOeval(coco_gt, coco_gt.loadRes(results), iouType=iou_type)
+    ev.params.imgIds = img_ids
+    if cat_ids is not None:
+        ev.params.catIds = cat_ids
+    ev.evaluate()
+    ev.accumulate()
+    return ev
+
+
+#: What the processes of a shared evaluation inherit when they are forked (nothing is pickled to them).
+_shared_eval: tuple = ()
+
+
+def _category_curves(cat_id):
+    """One category's precision and recall arrays, in a process of :func:`_cocoeval`."""
+    coco_gt, by_category, img_ids, iou_type = _shared_eval
+    results = by_category.get(cat_id) or next(iter(by_category.values()))[:1]  # none of it: loadRes wants one, of any
+    results = [dict(r) for r in results]  # loadRes writes into them, and a process may meet that one again
+    with contextlib.redirect_stdout(io.StringIO()):
+        ev = _coco_curves(coco_gt, results, img_ids, iou_type, [cat_id])
+    return ev.eval["precision"], ev.eval["recall"]
+
+
+def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool) -> dict:
+    """pycocotools' COCO metrics of ``results``. A category is evaluated on its own, so with many detections the
+    categories are shared over the CPU's cores (forked processes, where the platform has them): the same numbers."""
+    global _shared_eval
 
     if not results:
         return {f"{iou_type}/{k}": 0.0 for k in _SEGM_KEYS}
 
-    buf = io.StringIO()
-    ctx = contextlib.nullcontext() if verbose else contextlib.redirect_stdout(buf)
-    with ctx:
-        coco_dt = coco_gt.loadRes(results)
-        ev = COCOeval(coco_gt, coco_dt, iouType=iou_type)
-        ev.params.imgIds = img_ids
-        ev.evaluate()
-        ev.accumulate()
+    with contextlib.nullcontext() if verbose else contextlib.redirect_stdout(io.StringIO()):
+        cats = sorted(coco_gt.getCatIds())
+        workers = min(16, os.cpu_count() or 1, len(cats))
+        if len(results) < _PARALLEL_FROM or workers < 2 or not sys.platform.startswith("linux"):
+            ev = _coco_curves(coco_gt, results, img_ids, iou_type)
+        else:
+            by_category: dict[int, list] = {}
+            for r in results:
+                by_category.setdefault(r["category_id"], []).append(r)
+            _shared_eval = (coco_gt, by_category, img_ids, iou_type)
+            try:
+                with multiprocessing.get_context("fork").Pool(workers, init_worker) as pool:
+                    parts = pool.map(_category_curves, cats, chunksize=1)
+            finally:
+                _shared_eval = ()
+            ev = _coco_curves(coco_gt, results[:1], img_ids[:1], iou_type)  # the whole evaluation's frame, filled in
+            ev.eval.update(precision=np.concatenate([p for p, _ in parts], axis=2),
+                           recall=np.concatenate([r for _, r in parts], axis=1))
         ev.summarize()
     return {f"{iou_type}/{k}": float(v) if v >= 0 else float("nan") for k, v in zip(_SEGM_KEYS, ev.stats)}  # -1: no GT
 
@@ -319,11 +476,14 @@ def evaluate(
     attributes: bool = False,
     attr_iou: float = 0.5,
     group_by: str | list[str] | None = None,
+    score: str = "quality",
+    matched: MatchedAttributes | None = None,
 ) -> dict[str, float]:
     """Evaluate ``model`` on ``val_ds`` and return a COCO metrics dict.
 
     ``augment`` / ``tiles`` (see :mod:`eomt.tta`) evaluate with test-time augmentation / tiled inference: each image is
-    predicted alone from its views, at ``val_ds.imgsz`` with its letterbox and normalisation.
+    predicted alone from its views, at ``val_ds.imgsz`` with its letterbox and normalisation. ``score``: what the
+    detections are kept and ranked by (:data:`eomt.config.SCORES`); a training run validates with ``"quality"``.
 
     ``attributes`` adds the secondary heads' metrics, scored on the same predictions as the mAP (so also under
     ``augment`` / ``tiles``): ``aux_acc/<head>`` accuracy, or for a regression head ``aux_mae/<head>`` mean absolute
@@ -332,17 +492,30 @@ def evaluate(
     population is the deployed one (kept detections), not the trainer's matched queries, so the numbers are close to the
     ``val/aux_*`` columns of ``metrics.csv`` but not equal. ``val_ds`` needs the attribute definitions (it builds them
     from its JSON) and the model the same heads and categories. ``group_by`` adds ``<field>=<value>/segm/mAP`` and
-    ``.../bbox/mAP`` per value of an image field.
+    ``.../bbox/mAP`` per value of an image field. ``matched`` collects the trainer's attribute metrics on the way, from
+    the same forwards (``val_ds`` with ``targets="masks"``).
+
+    ``photo/{f1,precision,recall}``: what each photo has, whatever the masks, as an application that lists it counts it:
+    the different labels of its instances, a label being the class and every categorical attribute ``val_ds`` reads and
+    the model has, found by the detections scoring at least ``photo/conf``, the score of the best F1 (an optimistic
+    number, as any threshold chosen on the photos it is scored on). The score is ``presence``
+    (:data:`eomt.config.SCORES`), however the detections are ranked for the mAP; under ``augment`` / ``tiles``, theirs.
+    ``subject/...``: the same of each subject (its photos' ``subject_id``), every photo predicted by itself: a label counts
+    once, at the score of the photo that shows it best, against those its photos have between them. Only with photos that
+    say their subject.
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
     _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
+    aware = is_iou_aware(model)
     cfg = TTAConfig.resolve(augment, tiles)
+    if matched is not None and (cfg is not None or getattr(val_ds, "targets", None) != "masks"):
+        raise ValueError("matched needs val_ds with targets='masks', and no augment / tiles")
     if cfg is not None and not getattr(val_ds, "raw", False):  # the views are cut from the original image
         val_ds = copy.copy(val_ds)
         val_ds.raw = True
-    loader = _loader(shard(val_ds), batch_size, num_workers, collate_val)
+    loader = _loader(shard(_by_canvas(val_ds, model)), batch_size, num_workers, collate_val)
 
     segm_results: list[dict] = []
     bbox_results: list[dict] = []
@@ -352,52 +525,51 @@ def evaluate(
     attr_hits = {s.name: 0 for s in attr_specs if not s.regression}
     attr_tot = {s.name: 0 for s in attr_specs if not s.regression}
     attr_reg = {s.name: ([], []) for s in attr_specs if s.regression}
+    heads = {s.name: s for s in getattr(model, "aux_specs", []) if not s.regression}
+    label_specs = [s for s in getattr(val_ds, "aux_specs", []) if s.name in heads and s.names == heads[s.name].names]
+    photo_counts: list[tuple[list, int]] = []
+    subjects, by_subject = photo_subjects(val_ds), []
 
-    for pixel_values, image_ids, sizes, metas in progress(
-        loader, desc="val", unit="batch", leave=False, disable=not verbose
-    ):
-        if cfg is not None:
-            batch_results = [
-                predict_views(
-                    model, image, cfg, imgsz=val_ds.imgsz, conf_thres=conf_thres, max_det=max_det,
-                    mask_thresh=mask_thresh, min_mask_area=min_mask_area, letterbox=val_ds.letterbox,
-                    mean=val_ds.mean, std=val_ds.std, amp_dtype=amp_dtype(device, amp),
-                )
-                for image in pixel_values
-            ]
-        else:
-            pixel_values = pixel_values.to(device, non_blocking=True)
-            with _autocast(device, amp):
-                out = model(pixel_values)
-            mql = out["masks_queries_logits"]
-            cql = out["class_queries_logits"]
-            batch_results = [
-                postprocess_instance(
-                    {
-                        "masks_queries_logits": mql[b : b + 1],
-                        "class_queries_logits": cql[b : b + 1],
-                        **({"quality_logits": out["quality_logits"][b : b + 1]} if "quality_logits" in out else {}),
-                        **({k: {n: v[b : b + 1] for n, v in out[k].items()}
-                            for k in ("aux_queries_logits", "aux_queries_values") if k in out} if attr_specs else {}),
-                    },
-                    conf_thres,
-                    (orig_w, orig_h),
-                    max_det=max_det,
-                    mask_thresh=mask_thresh,
-                    min_mask_area=min_mask_area,
-                    preprocess_meta=meta,
-                )
-                for b, ((orig_w, orig_h), meta) in enumerate(zip(sizes, metas))
-            ]
+    bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
+    if cfg is not None:
+        predicted = ((image_ids, [
+            predict_views(
+                model, image, cfg, imgsz=val_ds.imgsz, conf_thres=conf_thres, max_det=max_det,
+                mask_thresh=mask_thresh, min_mask_area=min_mask_area, letterbox=val_ds.letterbox,
+                mean=val_ds.mean, std=val_ds.std, amp_dtype=amp_dtype(device, amp), score=score,
+            )
+            for image in images
+        ]) for images, image_ids, _, _ in bar)
+    else:
+        kept = ("masks_queries_logits", "class_queries_logits", "quality_logits",
+                *(("aux_queries_logits", "aux_queries_values") if attr_specs or label_specs else ()))
 
-        for img_id, res in zip(image_ids, batch_results):
+        def one(out, b, size, meta):  # noqa: E306
+            res = postprocess_instance(
+                slice_batch({k: out[k] for k in kept if k in out}, b), conf_thres, size, max_det=max_det,
+                mask_thresh=mask_thresh, min_mask_area=min_mask_area, preprocess_meta=meta, score=score, iou_aware=aware,
+            )
+            return {**res, "presence": _presence(out, b, res["query_idx"], aware)}
+
+        predicted = ((image_ids, [one(out, b, size, meta) for b, (size, meta) in enumerate(zip(sizes, metas))])
+                     for out, image_ids, sizes, metas in _forwards(model, bar, device, amp, matched))
+
+    for image_ids, results in predicted:
+        for img_id, res in zip(image_ids, results):
             seg, box, rles = _records(img_id, res, contig2cat, bbox=also_bbox)
             segm_results += seg
             bbox_results += box
             if attr_specs:
                 _count_attrs(res, rles, val_ds, int(img_id), attr_specs, attr_iou, attr_hits, attr_tot, attr_reg)
+            found = _found_labels(
+                _instance_labels(res["classes"].tolist(), {s.name: res["aux"][s.name]["ids"].tolist() for s in label_specs},
+                                 label_specs), res["presence"] if "presence" in res else res["scores"].tolist())
+            there = _photo_labels(val_ds, int(img_id), label_specs)
+            photo_counts.append(_label_hits(found, *there))
+            if int(img_id) in subjects:
+                by_subject.append((subjects[int(img_id)], found, *there))
 
-    parts = gather((segm_results, bbox_results, attr_hits, attr_tot, attr_reg))
+    parts = gather((segm_results, bbox_results, attr_hits, attr_tot, attr_reg, photo_counts, by_subject))
     if parts is None:  # several GPUs: the main process scores the results of all
         return {}
     segm_results = [r for p in parts for r in p[0]]
@@ -413,6 +585,10 @@ def evaluate(
         else:
             hit, tot = sum(p[2][s.name] for p in parts), sum(p[3][s.name] for p in parts)
             metrics[f"aux_acc/{s.name}"] = hit / tot if tot else float("nan")
+    metrics.update({f"photo/{k}": v for k, v in _photo_metrics([c for p in parts for c in p[5]]).items()})
+    if subjects:
+        counts = _subject_counts([x for p in parts for x in p[6]])
+        metrics.update({f"subject/{k}": v for k, v in _photo_metrics(counts).items()})
     metrics.update(_group_metrics(val_ds.coco, val_ds.ids, group_by,
                                   {"segm": segm_results, **({"bbox": bbox_results} if also_bbox else {})}))
     return metrics
@@ -433,16 +609,19 @@ def evaluate_detection(
     augment: bool | dict = False,
     tiles: bool | int | dict = False,
     group_by: str | list[str] | None = None,
+    matched: MatchedAttributes | None = None,
 ) -> dict[str, float]:
     """Evaluate a ``family="detect"`` model on ``val_ds`` -> COCO **bbox** metrics.
 
     Mirrors :func:`evaluate` but reads the box head (``pred_boxes``) via
     :func:`~eomt.postprocess.postprocess_detection` and scores only ``bbox`` mAP
     (there are no masks). Returns a metrics dict keyed ``bbox/<metric>`` (and ``<field>=<value>/bbox/mAP`` per value of
-    a ``group_by`` image field).
+    a ``group_by`` image field). ``matched`` as in :func:`evaluate` (``val_ds`` with ``targets="boxes"``).
     """
     if TTAConfig.resolve(augment, tiles) is not None:
         raise NotImplementedError("augment / tiles support the instance family only.")
+    if matched is not None and getattr(val_ds, "targets", None) != "boxes":
+        raise ValueError("matched needs val_ds with targets='boxes'")
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
     _check_class_vocab(model, val_ds)
@@ -450,12 +629,8 @@ def evaluate_detection(
     loader = _loader(shard(val_ds), batch_size, num_workers, collate_val)
 
     bbox_results: list[dict] = []
-    for pixel_values, image_ids, sizes, metas in progress(
-        loader, desc="val", unit="batch", leave=False, disable=not verbose
-    ):
-        pixel_values = pixel_values.to(device, non_blocking=True)
-        with _autocast(device, amp):
-            out = model(pixel_values)
+    bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
+    for out, image_ids, sizes, metas in _forwards(model, bar, device, amp, matched):
         pb = out["pred_boxes"]
         cql = out["class_queries_logits"]
 
@@ -504,18 +679,14 @@ def sweep(
     model.eval()
     _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
-    loader = _loader(val_ds, batch_size, num_workers, collate_val)
+    loader = _loader(_by_canvas(val_ds, model), batch_size, num_workers, collate_val)
 
     # One result accumulator per grid point.
     segm_results: list[list[dict]] = [[] for _ in grid]
     bbox_results: list[list[dict]] = [[] for _ in grid]
 
-    for pixel_values, image_ids, sizes, metas in progress(
-        loader, desc="sweep", unit="batch", leave=False, disable=not verbose
-    ):
-        pixel_values = pixel_values.to(device, non_blocking=True)
-        with _autocast(device, amp):
-            out = model(pixel_values)
+    bar = progress(loader, desc="sweep", unit="batch", leave=False, disable=not verbose)
+    for out, image_ids, sizes, metas in _forwards(model, bar, device, amp):
         mql = out["masks_queries_logits"]
         cql = out["class_queries_logits"]
 
@@ -549,95 +720,66 @@ def sweep(
     return rows
 
 
-@torch.no_grad()
-def aux_evaluate(
-    model,
-    val_seg_ds,
-    *,
-    device,
-    batch_size: int = 4,
-    num_workers: int = 4,
-    amp: bool = False,
-    verbose: bool = True,
-    iou_gate: float = 0.5,
-    class_gate: bool = True,
-) -> tuple[dict[str, float], dict[str, dict[int, tuple[int, int]]]]:
-    """Held-out matched-query accuracy per secondary head, plus a per-primary breakdown.
+class MatchedAttributes:
+    """The attribute metrics of the matched queries: per secondary head, its accuracy on the queries that EoMT's matcher
+    gives to the GT instances, over the forwards of a validation (``matched`` of :func:`evaluate` and
+    :func:`evaluate_detection`, over a :class:`~eomt.data.coco.CocoValImages` with ``targets``).
 
-    ``val_seg_ds`` is a :class:`~eomt.data.coco.CocoInstanceSeg` over the val split
-    (deterministic val transform, sharing train's attribute id map). Runs the model
-    as given (the trainer sets its masked-attention regime), matches predictions to GT with EoMT's matcher, and reports top-1
-    accuracy on matched queries (ignoring ``-100`` labels); for a regression head the mean absolute error in real
-    units instead (ignoring NaN) and the other :func:`attr_metric_names`, and the per-primary pairs hold its summed
-    absolute error in place of ``correct``.
-
-    The scalar accuracy uses the same gate as training (``iou_gate`` + ``class_gate``)
-    so it reflects the trained population. The per-primary diagnostic uses an
-    IoU-only gate (no class gate) so primary classes the model often *misclassifies*
-    still show up. Returns ``({metric: value}, {name: {primary_cls: (correct, total)}})``, the metrics keyed as
-    :func:`attr_metric_names` names them (``aux_acc/<head>``, ``aux_mae/<head>``, ...).
+    The scalar metrics use the same gate as training (``iou_gate`` + ``class_gate``), so they reflect the trained
+    population. The per-primary diagnostic uses an IoU-only gate (no class gate), so primary classes the model often
+    *misclassifies* still show up. Ignored labels (``-100``, NaN) do not count.
     """
-    from ..aux_cls import aux_accuracy, aux_accuracy_by_primary, aux_regression_pairs, gate_indices, match_queries
-    from ..data import collate_train
 
-    device = torch.device(device) if not isinstance(device, torch.device) else device
-    model.eval()
-    _check_class_vocab(model, val_seg_ds)  # the class gate compares the model's classes with the val labels
-    loader = _loader(shard(val_seg_ds), batch_size, num_workers, collate_train)
-    hits = {s.name: 0 for s in val_seg_ds.aux_specs}
-    tot = {s.name: 0 for s in val_seg_ds.aux_specs}
-    per_class: dict[str, dict[int, list[int]]] = {s.name: {} for s in val_seg_ds.aux_specs}
-    reg: dict[str, tuple[list, list]] = {s.name: ([], []) for s in val_seg_ds.aux_specs if s.regression}
+    def __init__(self, model, specs, *, iou_gate: float = 0.5, class_gate: bool = True):
+        self.model, self.specs, self.iou_gate, self.class_gate = model, specs, iou_gate, class_gate
+        self.hits = {s.name: 0 for s in specs}
+        self.tot = {s.name: 0 for s in specs}
+        self.per_class: dict[str, dict[int, list]] = {s.name: {} for s in specs}
+        self.reg: dict[str, tuple[list, list]] = {s.name: ([], []) for s in specs if s.regression}
 
-    for pixel_values, mask_labels, class_labels, aux_labels in progress(
-        loader, desc="val-aux", unit="batch", leave=False, disable=not verbose
-    ):
-        pixel_values = pixel_values.to(device, non_blocking=True)
-        mask_labels = [m.to(device) for m in mask_labels]
-        class_labels = [c.to(device) for c in class_labels]
-        aux_labels = {k: [t.to(device) for t in v] for k, v in aux_labels.items()}
-        with _autocast(device, amp):
-            out = model(pixel_values)
-        indices = match_queries(model, out, mask_labels, class_labels)
-        gated = gate_indices(
-            out, indices, mask_labels, class_labels,
-            iou_thr=iou_gate, require_class=class_gate,
-        )
-        for name, (hit, t) in aux_accuracy(
-            model, out, mask_labels, class_labels, aux_labels, indices=gated
-        ).items():
-            hits[name] += hit
-            tot[name] += t
-        for name, (pred, gt) in aux_regression_pairs(model, out, aux_labels, gated).items():
-            reg[name][0].extend(pred.tolist())
-            reg[name][1].extend(gt.tolist())
-        # per-primary diagnostic: IoU-gated only (keep misclassified primaries)
-        iou_only = gate_indices(
-            out, indices, mask_labels, class_labels,
-            iou_thr=iou_gate, require_class=False,
-        )
-        for name, buckets in aux_accuracy_by_primary(
-            model, out, mask_labels, class_labels, aux_labels, indices=iou_only
-        ).items():
-            for cls_id, (c, t) in buckets.items():
-                acc = per_class[name].setdefault(cls_id, [0, 0])
-                acc[0] += c
-                acc[1] += t
+    @torch.no_grad()
+    def add(self, out: dict, targets: list[tuple], hw: tuple[int, int]) -> None:
+        """One forward's output and its photos' ``targets`` (of the square input: the masks are cut to ``hw``)."""
+        from ..aux_cls import aux_accuracy, aux_accuracy_by_primary, aux_regression_pairs, gate_indices, match_queries
 
-    counts = sum_over_processes((hits, tot, per_class))
-    regs = gather(reg)
-    if counts is None:  # several GPUs: the main process reports the counts of all
-        return {}, {}
-    hits, tot, per_class = counts
-    scalar = {}
-    for s in val_seg_ds.aux_specs:
-        if s.regression:
-            scalar.update(regression_metrics(s, [x for r in regs for x in r[s.name][0]],
-                                             [x for r in regs for x in r[s.name][1]]))
-        else:
-            scalar[f"aux_acc/{s.name}"] = hits[s.name] / tot[s.name] if tot[s.name] else float("nan")
-    pc = {n: {c: (v[0], v[1]) for c, v in buckets.items()} for n, buckets in per_class.items()}
-    return scalar, pc
+        dev = out["class_queries_logits"].device
+        on_gpu = [g.to(dev, non_blocking=True) for g, _, _ in targets]
+        geometry = [g if g.dim() == 2 else g[:, :hw[0], :hw[1]].float() for g in on_gpu]
+        classes = [c.to(dev, non_blocking=True) for _, c, _ in targets]
+        labels = {s.name: [t[s.name].to(dev, non_blocking=True) for _, _, t in targets] for s in self.specs}
+        indices = match_queries(self.model, out, geometry, classes)
+        by_iou = gate_indices(out, indices, geometry, classes, iou_thr=self.iou_gate)
+        gated = gate_indices(out, by_iou, geometry, classes, iou_thr=0.0, require_class=True) if self.class_gate else by_iou
+        for name, (hit, n) in aux_accuracy(self.model, out, geometry, classes, labels, indices=gated).items():
+            self.hits[name] += hit
+            self.tot[name] += n
+        for name, (pred, gt) in aux_regression_pairs(self.model, out, labels, gated).items():
+            self.reg[name][0].extend(pred.tolist())
+            self.reg[name][1].extend(gt.tolist())
+        for name, buckets in aux_accuracy_by_primary(self.model, out, geometry, classes, labels, indices=by_iou).items():
+            for c, (hit, n) in buckets.items():
+                acc = self.per_class[name].setdefault(c, [0, 0])
+                acc[0] += hit
+                acc[1] += n
+
+    def result(self) -> tuple[dict[str, float], dict[str, dict[int, tuple]]]:
+        """``({metric: value}, {head: {primary class: (correct, total)}})``, the metrics keyed as
+        :func:`attr_metric_names` names them (``aux_acc/<head>``, ``aux_mae/<head>``, ...); for a regression head the
+        per-primary pairs hold the summed absolute error in place of ``correct``. On several GPUs, the counts of all,
+        in the main process (the others: empty)."""
+        counts = sum_over_processes((self.hits, self.tot, self.per_class))
+        regs = gather(self.reg)
+        if counts is None:
+            return {}, {}
+        hits, tot, per_class = counts
+        scalar = {}
+        for s in self.specs:
+            if s.regression:
+                scalar.update(regression_metrics(s, [x for r in regs for x in r[s.name][0]],
+                                                 [x for r in regs for x in r[s.name][1]]))
+            else:
+                scalar[f"aux_acc/{s.name}"] = hits[s.name] / tot[s.name] if tot[s.name] else float("nan")
+        return scalar, {n: {c: tuple(v) for c, v in buckets.items()} for n, buckets in per_class.items()}
 
 
 class _Indexed(torch.utils.data.Dataset):
@@ -831,6 +973,7 @@ def set_metric_keys(prefix: str, specs, *, gated: bool = False, groups: dict | N
     keys = [f"segm/{k}_{m}" for k in ("mAP", "mAP50", "mAP_small", "AR100") for m in _MODES]
     keys += [f"segm/{k}_{sub}_{m}" for sub in ("linked", "unlinked") for k in ("mAP", "AR100") for m in _MODES]
     keys += [f"{n}_{m}" for s in specs for n in attr_metric_names(s) for m in _MODES]
+    keys += [f"{unit}/{n}_{m}" for unit in ("photo", "subject") for n in _PHOTO_KEYS for m in _MODES]
     keys += [f"{src}{v}/{n}" for src in LINK_SOURCES for v in ("", "_gated")[: 1 + gated] for n in _LINK_STATS]
     keys += [f"{src}_oracle/{n}" for src in LINK_SOURCES for n in _LINK_STATS]
     keys += ["match/f1_stored"]
@@ -856,6 +999,7 @@ def evaluate_sets(
     amp: bool = False,
     max_det: int = 100,
     link_conf: float = 0.3,
+    link_score: str = "quality",
     iou_gate: float = 0.5,
     verbose: bool = True,
     prefix: str = "sets",
@@ -879,9 +1023,12 @@ def evaluate_sets(
       ``_unlinked_`` the rest.
     * ``aux_acc/<head>_{alone,set}`` (``aux_mae`` and the others of :func:`attr_metric_names` for a regression head): the
       scored photos' attributes on their GT instances matched to a same-class detection (mask IoU >= ``iou_gate``).
+    * ``photo/{f1,precision,recall,conf}_{alone,set}``: what each scored photo has, whatever the masks (:func:`evaluate`);
+      ``subject/...``: what the scored photos of a set have between them.
     * ``<source>/{f1,precision,recall,thres}`` for each of :data:`LINK_SOURCES`: the links between the photos of each set
-      (Hungarian per photo pair, as at inference) of the detections scoring at least ``link_conf``, at the similarity
-      threshold of the best F1 (``thres``). With ``link_group_by`` (gate keys: ``"class"`` and categorical heads) also
+      (Hungarian per photo pair, as at inference) of the detections scoring at least ``link_conf`` (by ``link_score``,
+      :data:`eomt.config.SCORES`: the two inference keeps them by), at the similarity threshold of the best F1
+      (``thres``). With ``link_group_by`` (gate keys: ``"class"`` and categorical heads) also
       ``<source>_gated/*``: the links only within each gate group.
     * ``<source>_oracle/{f1,precision,recall,thres}``: the same links between the instances themselves (oracle
       detections: the queries matched to the annotated instances of known id, as in training), ungated: how well the
@@ -903,7 +1050,10 @@ def evaluate_sets(
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
     size = sets_ds.imgsz
+    aware = is_iou_aware(model)
     specs = _check_attr_vocab(model, sets_ds)
+    label_specs = [s for s in specs if not s.regression]
+    labels: dict[tuple, list] = {(unit, m): [] for unit in ("photo", "subject") for m in _MODES}  # their _label_hits
     gate_keys = validate_group_by(link_group_by, getattr(model, "aux_specs", []))
     variants = (False, True) if gate_keys else (False,)
     deployed = bool(gate_keys)  # the variant the stored threshold, the clusters and the groups use
@@ -926,7 +1076,7 @@ def evaluate_sets(
     indexed = _Indexed(sets_ds)
     mine = shard_groups(indexed, [sets_ds.subject_of_set(i) for i in range(len(sets_ds))])
     loader = DataLoader(mine, batch_size=1, shuffle=False, num_workers=num_workers, collate_fn=_only,
-                        timeout=LOADER_TIMEOUT if num_workers > 0 else 0)
+                        timeout=LOADER_TIMEOUT if num_workers > 0 else 0, worker_init_fn=init_worker)
     max_views = sets_ds.sets.max_views
     images, anns, img_group = [], [], {}
     dets: dict[str, list] = {m: [] for m in _MODES}
@@ -966,13 +1116,14 @@ def evaluate_sets(
         records = {src: [] for src in LINK_SOURCES}
         oracle = {src: [] for src in LINK_SOURCES}
         out = None
+        own = {"canvas": item["canvas"]} if "canvas" in item else {}  # each photo's own input (a model of rectangular ones)
         with _autocast(device, amp):  # the blocks below the queries: the same for the photos alone and in their set
-            trunk = model.eomt.encode_trunk(pv)
+            trunk = model.eomt.encode_trunk(pv, **own)
         for m in _MODES:  # one forward at a time, each photo's masks dropped once used (validation memory)
             if out is None or cross_view:  # without cross-view sublayers a photo's prediction is the same in its set
                 with _autocast(device, amp):
-                    out = (model(pv, trunk=trunk) if m == "alone"
-                           else model(pv, set_ids=torch.zeros(len(views), dtype=torch.long), trunk=trunk))
+                    out = (model(pv, trunk=trunk, **own) if m == "alone"
+                           else model(pv, set_ids=torch.zeros(len(views), dtype=torch.long), trunk=trunk, **own))
             src = "reid" if m == "alone" else "match"
             embeds = {src: out["query_embed"]}
             # oracle detections: the queries matched to the annotated instances (each its own detection)
@@ -984,6 +1135,7 @@ def evaluate_sets(
                 oracle[src].append({"emb": F.normalize(feat, dim=-1).cpu(), "feat": feat.cpu(),
                                     "box": mask_boxes(out["masks_queries_logits"][k][q_i.to(device)]).cpu(),
                                     "ids": rec_ids, "keys": [() for _ in rec_ids]})
+            seen: tuple[dict, list] = ({}, [])  # the labels found in the scored photos of the set, and theirs
             for k in range(len(views)):
                 r = postprocess_instance(slice_batch(out, k), 0.0, (size, size), max_det=max_det, aux_scopes=aux_scopes)
                 # the detections that may be an instance nobody annotated: all of a photo not fully annotated, else
@@ -1002,6 +1154,14 @@ def evaluate_sets(
                     iou[np.array(classes)[:, None] != a_cls.numpy()[None]] = 0.0
                     aux_ids = {s.name: r["aux"][s.name]["ids"].tolist() for s in specs if not s.regression}
                     aux_vals = {s.name: r["aux_values"][s.name].tolist() for s in specs if s.regression}
+                    presence = _presence(out, k, r["query_idx"], aware)
+                    of_det = _instance_labels(classes, aux_ids, label_specs)
+                    found = _found_labels([of_det[i] for i in counted.tolist()], [presence[i] for i in counted.tolist()])
+                    there = _instance_labels(a_cls.tolist(), {s.name: a_attrs[s.name].tolist() for s in label_specs},
+                                             label_specs)
+                    labels["photo", m].append(_label_hits(found, there))
+                    seen[0].update({x: max(s, seen[0].get(x, 0.0)) for x, s in found.items()})
+                    seen[1].extend(there)
                     for d, g in _greedy_pairs(iou, iou_gate):
                         for s in specs:
                             label = a_attrs[s.name][g]
@@ -1011,11 +1171,16 @@ def evaluate_sets(
                             elif not s.regression and int(label) != -100:
                                 hits[m][s.name] += aux_ids[s.name][d] == int(label)
                                 tot[m][s.name] += 1
-                sel = (r["scores"] >= link_conf).nonzero().flatten()
+                kept_by = r["scores"] if link_score == "quality" else query_scores(
+                    out["class_queries_logits"][k], None, out["quality_logits"][k] if "quality_logits" in out else None,
+                    score=link_score, iou_aware=aware)[0][r["query_idx"]]
+                sel = (kept_by >= link_conf).nonzero().flatten()
                 d_ids = _det_ids(r, sel, gt_masks[k], gt_ids[k], iou_gate, unsure)
                 for src, e in embeds.items():
                     records[src].append(_link_record(r, e[k], sel, d_ids, gate_keys, out["masks_queries_logits"][k]))
                 del r
+            if gt_of:
+                labels["subject", m].append(_label_hits(*seen))
             del embeds
         del out, trunk
         for src, recs in records.items():
@@ -1025,7 +1190,7 @@ def evaluate_sets(
             links[(f"{src}_oracle", False)] += [(sim, ok, grp) for sim, ok in _record_links(oracle[src], False, sim_fn)]
             anchors.setdefault(sets_ds.subject_of_set(idx), {}).setdefault(src, []).append(recs[0])
 
-    parts = gather((images, anns, dets, hits, tot, reg, links, n_true, img_group))
+    parts = gather((images, anns, dets, hits, tot, reg, links, n_true, img_group, labels))
     metrics: dict[str, float] = {}
     cluster_thres = None
     if parts is not None:  # the main process scores the sets of all
@@ -1081,6 +1246,9 @@ def _score_sets(sets_ds, parts, specs, prefix, variants, deployed, thres, fields
             else:
                 hit, tot = sum(p[3][m][s.name] for p in parts), sum(p[4][m][s.name] for p in parts)
                 metrics[f"{prefix}/aux_acc/{s.name}_{m}"] = hit / tot if tot else float("nan")
+        for unit in ("photo", "subject"):
+            got = _photo_metrics([c for p in parts for c in p[9][unit, m]])
+            metrics.update({f"{prefix}/{unit}/{k}_{m}": v for k, v in got.items()})
     best = {}
     for (src, gated), pairs in links.items():
         res = _link_f1(pairs, n_all)

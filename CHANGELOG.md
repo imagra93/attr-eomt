@@ -1,5 +1,220 @@
 # Changelog
 
+## 3.3.0 (unreleased)
+
+New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as
+it did).
+
+**A checkpoint written by 3.3.0 needs 3.3.0**: 3.2.0 and earlier refuse it ("unknown loss_weights keys"), also one of
+theirs that 3.3.0 saved again. Upgrade first where the models are served.
+
+- **`torch.compile`** (`train(compile=True)`, on a GPU): the blocks a step repeats are compiled in place
+  (`EoMTModel.compile_blocks()`); the checkpoints are the same. On an RTX 5090: 8-11 % per step in `scripts/bench.py`,
+  4 % with real photos (the first steps of each input shape are slower).
+- **Cross-view attention in the trunk for a new multi-view post-training, as an option** (`multiview.trunk`, default
+  `0`: none; `4`: after the 4 ViT blocks right below the queries, blocks 16-19 of L): a sublayer of patches only, so a
+  photo's queries are born on features that already saw the other photos of its set. Each starts closed (the identity) as
+  a copy of its block's attention and trains with the `xview` group. A post-training from a checkpoint with cross-view
+  attention keeps its own. Not a default: no full-length training has shown it better yet.
+- **Multi-image augmentations only in the first part of the training** (`aug.multi_until`, default 0.5: DEIM): with
+  `aug.mosaic_prob` / `copy_paste_prob` / `mixup_prob` set, they stop after that share of the epochs, and the photos
+  are seen as they are for the rest. The trainer moves `TrainAugment.progress` on at each epoch, in shared memory so
+  the data workers see it. Still off by default; never in the sets of a multi-view post-training.
+- **MAL class loss, as an option** (`model.mal_gamma`, default 0: the `(1 + IoU) / 2` target): DEIM's
+  matchability-aware loss on the softmax with "no object": a matched query's target is `IoU ** gamma`, an unmatched
+  query's "no object" term is weighted by its objectness `** gamma`. Inference is unchanged, but the scores come out
+  lower: retune a threshold. A multi-view post-training keeps its checkpoint's class loss. Not a default: in
+  fine-tuning tests it lost a lot, with and without mosaic and copy-paste. It is an adaptation of DEIM's loss, not a
+  copy: DEIM's is a BCE on the sigmoid scores whose negatives are weighted by the detached score alone; here it is the
+  softmax CE, the weight keeps its gradient and it multiplies `no_object_weight`.
+- **Set matcher**: relative positions in the attention within a photo (2D rotary on the box centres, LightGlue; no
+  parameters: `multiview.match_rel_pos`, on for a new matcher, off for one trained without them) and, as an option,
+  its loss on every layer (`multiview.match_deep`, LightGlue's deep supervision, off by default: not shown better in a
+  full-length training yet); the links still read the last layer.
+- **Loss weights of its own for a multi-view post-training** (`multiview.loss_weights`, default none: its
+  checkpoint's, as before): the keys given replace the checkpoint's in a new post-training, e.g.
+  `{iou_aware_cls: false}` for a class target without the mask overlap. They act on what `multiview.trainable` trains,
+  and `quality_weight` cannot go to or from 0 (the quality head is the checkpoint's). The run's log now says when the
+  `model` section's loss weights, or `imgsz`, differ from the checkpoint's: a post-training does not read them.
+- **Rectangular inputs for new models** (`train(rect=...)`; `rect=False`: the squares of before): each photo in its own
+  shape, `imgsz` along its long side and 9/16, 3/4 or 1 of it along the other, not in a padded square. 30 % fewer patches
+  with 4:3 and 16:9 photos, 30 % less time per training step (L, 644 px, RTX 3090, without `compile`) and the same mAP or
+  slightly better (S trained both ways, one dataset and one seed).
+  - A batch takes photos of one shape, the same on every GPU; the few left over at the end of an epoch are padded. An
+    epoch begins by its largest input, so a batch that does not fit in memory stops the run at its first step.
+  - A multi-view post-training takes them from its checkpoint. The photos of a set mix shapes: each goes through the
+    network in its own (`EoMTModel.forward(canvas=...)`), and they meet in the cross-view attention only, each photo
+    reading every token of the others. 14 % less time per step with 23 % fewer patches (L with LoRA, sets of 2 photos at
+    644 px, RTX 3090), without `torch.compile`, which these steps do not go through. Its effect on the mAP is not
+    measured yet. Validation, `predict_set` and `predict(subject=True)` do the same.
+  - The checkpoint keeps it: its model is validated and predicts so too, and a photo's result does not depend on the
+    photos beside it. A checkpoint trained on squares keeps them, and so does a training that starts from it unless
+    `rect=True`: without their padding it loses mAP.
+  - TensorRT: an engine for 4:3, 16:9, 3:4 and square inputs, instead of one (each holds its own weights); a photo of
+    another shape goes in the smallest that holds it. The photos of a set (`compile(sets=True)`) take an engine of the
+    ViT blocks before the queries for each shape, and the rest of their pass runs in PyTorch: 25 % less time for a set
+    of 4 (L, 644 px, RTX 3090), where the engines of a whole set of squares save more.
+  - Instance family with the built-in augmentation; the detect family keeps square inputs.
+- **A new model can start from EoMT trained on COCO** (`pretrained: coco`, `EoMT("l", pretrained="coco")`; default: the
+  DINOv2 backbone alone, as before): the authors' weights of each size on the Hugging Face Hub (MIT licence; instance
+  segmentation for L, panoptic for S and B, the only ones of them), or any EoMT in Hugging Face's format (a repository
+  or a folder). The queries, the mask head and its upscaling start trained too; the classes
+  and what that model has not (the pyramid, the pixel-detail branch, the attribute heads) start fresh. Its 16 px patch
+  embedding is converted to this model's 14 px: each patch gives the token it gave enlarged to 16 px.
+- **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
+  each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
+  Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.
+- **The photos of rare classes more often, as an option** (`train(balance=0.2)`, default off): repeat factor sampling, as
+  LVIS does. A class that fewer than that share of the photos hold brings its photos `sqrt(balance / share)` times as
+  often as the others, each time with another augmentation; an epoch has as many photos as before. The log says each
+  class's factor. Photo by photo (masks or boxes), not for the sets of a multi-view post-training.
+- **Instances too small to learn from left out, as an option** (`aug.ignore_px`, default 0: off): an instance that comes
+  out of a crop smaller than this (the side of a square of its area, in input pixels) is neither an instance nor
+  background there; the samples that show it larger still teach it (SNIP). Instance family, photo by photo.
+- **A heavier class loss, as an option** (`model.class_scale`, default 1): the class loss times that, with the matching as
+  it is (`class_weight` counts in both). That loss is an average over all the queries, the mask losses one over the
+  instances, so with few instances per photo it counts little: 8 % of the gradient with 1.5 per photo, 20 % with 12.
+  With 4, on photos of 1-2 instances, the F1 of what each photo has, and that of what each subject has over all its
+  photos, went up by about a point (one dataset, one seed).
+- **More of the mask loss for small objects, as an option** (`model.near_points`, default 0: off): that share of the
+  12,544 points of the mask BCE is drawn around each object (its box at twice its size) instead of over the whole
+  photo, where a 16 px object gets about a dozen. The same cost.
+- **The pixel-detail branch on a finer photo, as an option** (`model.patch_size`, default 14): the input pixels a token of
+  the ViT covers. With 21 at `imgsz` 966, the ViT gets the tokens it has with 14 at 644 px, at the same cost, and the
+  detail branch and the mask loss see the photo at 1.5 times the size. DINOv2, COCO and a checkpoint to start from are
+  resized to it, so a warm start begins as its checkpoint; the checkpoint keeps it.
+- **Less training memory, as an option** (`train(recompute_masks=True)`, default off): the query blocks' masks are
+  recomputed in the backward pass, not kept. The same gradients; 29.9 -> 22.4 GiB in a multi-view post-training of sets
+  of 4 photos at 770 px, about 10 % slower.
+- **`torch.compile` for inference too** (`EoMT.compile("torch")`): the blocks compiled in place, warmed up on the passes
+  the arguments describe (as `compile()` builds TensorRT engines for them). About 15 % less time per photo for L and 25 %
+  for S (batches of 8, 644 px, bf16, RTX 3090), the same precision, nothing to install; `uncompile()` takes it back.
+- **The score of a detection, by name** (`inference.score`, `predict(score=...)`, `match(score=...)`,
+  `val(score=...)`; default `quality`, as before: the class probability times the mask score): `class` is the class
+  probability alone and `presence` how likely the object is there however good its mask (`2p / (1 + q)` for a model
+  trained with the mask IoU in its class target, the class probability for any other). It is what `conf_thres` cuts
+  and the detections are ranked by, also across the views of `augment` / `tiles`; saved in the checkpoint with the
+  other inference settings. A multi-view post-training trains and calibrates its links on the detections they keep; the
+  mAP of a training run is that of `quality`.
+- **The average of several checkpoints' weights** (`scripts/average.py OUT WEIGHTS:SHARE ...`,
+  `eomt.average_checkpoints`): of a fine-tuned model and the one it started from (WiSE-FT), or of several trainings from
+  one start (a model soup), at the cost of one model. A multi-view post-training averages with its start too: it keeps
+  its cross-view attention and its set matcher. `--calibrate` fits the average's own thresholds on the validation data:
+  its links', and its detections' when its run fits it (`conf_thres: auto`, below). The checkpoint records whose average
+  it is.
+  - The last one may have attribute heads that the others lack.
+  - `--alone` (`alone=True`) leaves out what a multi-view post-training has for sets of photos, for a model that predicts
+    each photo by itself. The average of one and of a fine-tune of the same start on the data of both had a better F1 per
+    subject than the first (one dataset).
+- **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and `metrics.csv`;
+  instance family): the different labels of a photo's instances (the class and every categorical attribute) found
+  whatever their masks, at the `presence` threshold of the best F1 (`photo/conf`). It is what an application that lists
+  the objects of a photo reports, and the mAP of a model can go one way and this the other. `val.best_key: photo/f1`
+  keeps the best epoch by it. A validation of sets adds `sets/photo/*` and `sets/subject/*` (what a whole set has), of
+  the photos alone and with their set. A label with an attribute nobody annotated is right with any value of it.
+- **The threshold of the best F1, saved with the weights, as an option** (`inference: {score: presence, conf_thres: auto}`):
+  each validation fits it on what its photos have (`photo/conf`, or `subject/conf` when that is the `best_key`), and
+  `best.pt`, `final.pt` and the kept epochs carry it as the default of `predict()`. A fixed one suits one model: the best
+  can differ by 0.2 between two models of the same objects, and one far from a model's own costs it several points of F1.
+  A multi-view post-training starts from its checkpoint's, and its links follow it.
+- **Fix**: `train(resume=...)` without the `inference` section of its run keeps it. The checkpoints written after the resume
+  lost it.
+- **Fix**: a resume with another `val.best_key` compares each epoch with what `best.pt` scored by it. It compared them with
+  the best of the metric before, and `best.pt` could stay as it was to the end.
+- **What each subject has, its photos predicted one by one** (`subject/{f1,precision,recall,conf}`; validation photos with
+  their `subject_id`, some subject with two): each label once, at the score of the photo that shows it best, against
+  those its photos have between them. It is the number of an application that predicts each photo alone and lists what
+  the subject has, and a photo-by-photo training can keep its best epoch by it (`val.best_key: subject/f1`).
+- **Fix**: the attribute gate's class check (`aux.class_gate`) reads the most likely real class, not "no object".
+- **Fix**: close-ups of small instances (`aug.zoom_small_px`) never happened. The instances' size was measured on masks
+  taken as 0 / 255, and the datasets decode them to 0 / 1: every instance measured 0 px, so none was small. A run of
+  3.2.0 with it trained without close-ups.
+- **Data workers take a fraction of the CPU, for the same samples** (rotated and sheared ones bit for bit too):
+  - The warp of a crop was a matrix product large enough to wake every thread of numpy's BLAS in every worker, and
+    those keep spinning: 5 times the CPU time of the sample itself, taken from the other workers. A worker runs on its
+    own thread now.
+  - Each mask is warped only where it lands, and an enlargement (a close-up) samples the photo's own pixels in the
+    window, once: it no longer enlarges the whole photo and every mask first. 257 -> 78 ms per close-up, 106 -> 83 ms
+    for any other sample (644 px, one core of an i9-14900KF).
+- **Data workers no longer copy the annotations**: a forked worker copied the whole index of the annotation file, page by
+  page, as it read it (2.2 GB each with a large file), and all at once in a full garbage collection.
+  The photos' annotations are packed in one array of bytes that stays shared (`eomt.data.coco.PhotoRecords`), and the
+  workers' collections leave the inherited objects alone (`eomt.data.init_worker`, for a data loader of your own too):
+  8 MB each. A spawned worker (macOS, Windows, Python 3.14) gets the dataset without its index (`dataset.coco` is
+  `None` there).
+- **`iscrowd` annotations are left out of a photo-by-photo training**, as COCO's evaluation and the multi-view sets
+  leave them out: neither instances nor background. A query whose mask lies mostly in such a region is not taught to be
+  "no object", and no crop, close-up or copy-paste picks one. They were taught as background. Data without `iscrowd`
+  trains as before. When the data has any, `CocoInstanceSeg` gives a fifth element, the photo's region map or `None`.
+- **A run cut short loses half an hour at most** (`train(save_minutes=30)`): `last.pt` is written within an epoch too, not
+  only at its end, and a resume goes on from there with the photos, the augmentations and the random numbers it would
+  have had: on the CPU, the same weights bit for bit as a run that never stopped. A validation that was cut short is
+  done first (the last one of a run was lost, and its `final.pt` with it), and a checkpoint is on the disk before it
+  takes the old one's place.
+- **A seed gives the same photos and augmentations with any number of `workers`**: a photo's random numbers come from the
+  seed, the epoch and the photo, not from the worker that reads it. The draws are others than 3.2.0's for the same seed.
+- **COCO evaluation on every core**: with 20,000 detections or more, the categories are shared over up to 16 processes
+  (Linux). The same numbers in a quarter of the time (35 -> 8 s for several hundred thousand detections).
+- **A validation takes one pass over the photos, not two**: the attribute metrics of the matched queries (`aux_acc/*`,
+  `aux_mae/*`) come from the same forwards as the mAP. 43 % less time (L, 644 px, 200 photos), and the annotation file
+  is read once. The mAP is the same; the attribute metrics may move in the fourth decimal, as they now read the photos
+  resized as in prediction. `eomt.engine.validate.MatchedAttributes` replaces `aux_evaluate` (`CocoValImages` gives a
+  photo's annotations with `targets="masks"` or `"boxes"`).
+- **Drawings that show small objects** (`predict(plot=True)`, `match()`): a label goes beside its object, where it hides the
+  least of any object and no other label, and a line joins the two when there is no room beside it. It was drawn over the
+  object's corner, and hid a small one. In the grid of `match()`, the links stop at the edge of a small object and pass
+  under the labels. The results are the same, and drawing them takes as long as before.
+- **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
+- **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
+- **Fix**: `check_train` and `scripts/train.py --check` take the settings of the `model` section (`--set model.…`), as the
+  training does. The start (a size or a checkpoint) is `check_train`'s second argument, and `model="s"` still says it.
+- **`check_train` and `--check` find more before a training starts**: a `val.best_key` that is no metric of the validation
+  data, a `val.group_by` that none of its photos has (it gave nothing, in silence), an `optim.freeze_blocks` past the
+  blocks a size can freeze, an unknown key of an attribute (`attributes: {side: {flipaware: ...}}`) and a misspelt section
+  of the YAML (`optmi:`, only a warning before; a key like no other still is one). An `imgsz_mix`, a `balance` or an
+  `aux.per_head` that is not made of numbers and an on / off setting given as text (`"no"` was on) say so.
+- **Fix**: `train()` takes `pathlib.Path` objects for its data and its project. It stopped when it wrote `args.yaml`.
+- **Fix**: a resume without its run config stops and says so (`train(resume=True)`, `scripts/train.py --resume` without
+  `--data`). It took COCO for the run's data: a download of 19 GB, then a training on it.
+- **Fix**: an attribute may be named as a method of PyTorch's modules (`type`, `half`...). The model could not be built. A
+  name with a dot is refused before anything is loaded.
+- **Fix**: training data without annotations stops with a message, not a `ZeroDivisionError`.
+- `average_checkpoints` warns when the models take their inputs in another shape (`rect`) or were trained with another
+  class target (`iou_aware_cls`): the average runs as the last one.
+- `scripts/predict.py`, `scripts/val.py` and `scripts/match.py` take `--score`.
+- **NOTICE**: the works this library builds on, with their licences. EoMT is MIT, not Apache-2.0 as the README said.
+- The source distribution holds the code, the tests, the scripts and the sample data, and no longer the pictures of the
+  documentation: 0.5 MB instead of 2.7.
+- **Fix**: `5e-5` in a run config or in `--set` is a number: YAML takes it for text for want of a dot (`5.0e-5`), and the
+  training stopped when it built the optimizer, once the data and the model were loaded. `check_train` names any other
+  text given where a setting takes a number.
+- **Fix**: with more than two input sizes (`imgsz_mix`), some of the compiled blocks' graphs went past PyTorch's limit and
+  ran uncompiled, in silence.
+- **Fix**: a `model.mal_gamma` between 0 and 1 gave infinite gradients once "no object" was certain for a query.
+- Where `torch.compile` cannot build, a training says so and goes on without it, instead of stopping at its first step.
+
+- **Faster training step, the same losses, matching and gradients**: 6-10 % on an RTX 5090 (6 % for L, 9 % for B, 10 %
+  for S; 8 % for L with 50 instances per photo), 6 % in a multi-view post-training, and slightly less memory. Inference is
+  unchanged. A checkpoint gives the same metrics with this version and the previous one, and the same TensorRT engines:
+  - While attention is masked, only the queries' rows go through the masked kernel: 2 % per step on L (RTX 3090).
+  - The GT masks are prepared once per step for every supervised prediction (`eomt.loss.MaskTargets`), and all their
+    Hungarian assignments are solved with one wait for the GPU (`match_predictions`), not one per prediction.
+  - The matcher's BCE cost takes one matrix product instead of two; in training, the attention's three projections are
+    one, so its input is cast to bf16 once.
+  - AdamW with its fused kernels on CUDA; the EMA updates every parameter in a few launches.
+- **Cross-view attention keeps each photo's tokens twice, not once per other photo**: the memory of a set grows with its
+  photos, not with their square. The loss on where the queries look (`multiview.attn_w`) has no loop over instances.
+- **Fix**: the points the detail branch's deformable attention samples are computed and read in fp32. bf16 moved them by
+  0.8 px on average, up to 2.3 px, at 644 px.
+- **Fix**: training with data workers no longer fails where they are spawned (macOS, Windows, Python 3.14): the
+  evaluation transform every dataset keeps is picklable.
+- `scripts/bench.py`: time and GPU memory of a training step, of inference in batches and of sets of 1 to 64 photos, on
+  made-up photos.
+- **For code that calls the functions below `EoMT`**: `eomt.loss.dice_loss` and `pair_wise_dice_loss` need
+  `labels_mass`, the mass of each target (`eomt.loss.MaskTargets` holds it), and `eomt.aux_cls.xview_attention_loss` has
+  no `grid`. `encode_trunk` stops below the first cross-view sublayer of the trunk (the part a photo has the same alone
+  and in its set), and `forward(trunk=...)` runs the rest.
+
 ## 3.2.0 (2026-12-08)
 
 - **TensorRT** (`EoMT.compile()`, `pip install "attr-eomt[tensorrt]"`): float16 engines for the passes a use makes,
@@ -167,7 +382,7 @@ whole package; no change to the models or checkpoints.
   - Attribute sidecar values that are bare numbers map to their labels.
   - `flip_aware` swaps on a mirror image (one flip, horizontal or vertical), not on a horizontal flip.
   - The set validation letterboxes with `round`, as inference does (it gave 643 for 644).
-  - `instances_val_retrain.json` is the `val` split.
+  - `instances_val_<suffix>.json` is the `val` split.
 - **Training**:
   - The Hungarian costs are computed in fp32 (under autocast their matmuls ran in bf16).
   - A dataset smaller than one batch trains on a partial batch (the sample run trained 0 steps and reported success);

@@ -18,8 +18,9 @@ from .config import EOMT_CONFIGS, SIZES, AuxHeadSpec
 from .data.subjects import SubjectSetConfig
 from .data.transforms import AugConfig
 from .engine.train import AuxConfig, ModelConfig, MultiviewConfig, OptimConfig, ValConfig
-from .model import EoMTEncoder, EoMTModel, build_model, load_dinov2_backbone
-from .serialization import get_version, load_model, migrate_checkpoint, save_checkpoint, summarize_checkpoint
+from .model import EoMTEncoder, EoMTModel, build_model, load_dinov2_backbone, load_pretrained
+from .serialization import (average_checkpoints, get_version, load_model, migrate_checkpoint, save_checkpoint,
+                            summarize_checkpoint)
 
 __all__ = [
     "EoMT",
@@ -38,7 +39,9 @@ __all__ = [
     "EoMTEncoder",
     "build_model",
     "load_dinov2_backbone",
+    "load_pretrained",
     "load_model",
+    "average_checkpoints",
     "migrate_checkpoint",
     "save_checkpoint",
     "summarize_checkpoint",

@@ -14,6 +14,7 @@ needs to map masks back to the original image (see :func:`make_preprocess_meta`)
 from __future__ import annotations
 
 import functools
+import math
 
 import numpy as np
 
@@ -143,6 +144,49 @@ def make_preprocess_meta(letterbox: bool, content_hw: tuple[int, int], input_siz
     square canvas (equal to ``(input_size, input_size)`` for stretch).
     """
     return {"letterbox": bool(letterbox), "content_hw": tuple(content_hw), "input_size": int(input_size)}
+
+
+#: The short sides of a rectangular input, as shares of its long one, before the square: 16:9 and 4:3 photos.
+RECT_SHARES = (9 / 16, 3 / 4)
+
+
+def rect_canvas(h: int, w: int, imgsz: int, patch: int = 14) -> tuple[int, int]:
+    """The ``(height, width)`` of the rectangular input of an ``h`` x ``w`` photo: ``imgsz`` along its long side and,
+    along the other, the first of 9/16, 3/4 and 1 of it (in steps of two patches, which every level of the pyramid
+    divides) that the letterboxed photo fits in. Few shapes on purpose: a training batch takes photos of one shape, and
+    each shape is compiled once."""
+    need, step = max(1, round(min(h, w) * imgsz / max(h, w))), 2 * patch
+    sides = (min(imgsz, math.ceil(imgsz * share / step - 1e-6) * step) for share in RECT_SHARES)
+    short = next((side for side in sides if side >= need), imgsz)
+    return (short, imgsz) if h < w else (imgsz, short)
+
+
+def photo_canvases(metas: list[dict | None], model) -> list[tuple[int, int]] | None:
+    """Each photo's own input (:func:`rect_canvas`) within its letterboxed square, for a model trained on rectangular
+    inputs (``model.rect``); ``None`` for any other model, a wrapper that does not say, or without a letterbox."""
+    if not getattr(model, "rect", False) or not all(m and m.get("letterbox") for m in metas):
+        return None
+    return [rect_canvas(*m["content_hw"], m["input_size"], model.patch_size) for m in metas]
+
+
+def rect_inputs(x, metas: list[dict | None], model) -> list[tuple[list[int], torch.Tensor, list[dict | None]]]:
+    """The batch ``x`` ``(B, 3, S, S)`` of letterboxed photos as ``(indices, inputs, metas)`` groups of one input shape:
+    for a model trained on rectangular inputs (``model.rect``), each photo on its own canvas (:func:`rect_canvas`),
+    without the padding it leaves in the square: a photo's result does not depend on the photos beside it. The canvas
+    goes in the photo's meta (``canvas_hw``) for postprocessing. A patch keeps its place and its position embedding
+    (:meth:`eomt.model.Embeddings.positions`). With TensorRT engines, a photo goes in the smallest input of theirs that
+    holds it. For any other model, a wrapper that does not say, or without a letterbox: the batch as it is."""
+    own = photo_canvases(metas, model)
+    if own is None:
+        return [(list(range(len(metas))), x, metas)]
+    groups: dict[tuple[int, int], list[int]] = {}
+    engines = getattr(model, "_engine_canvases", ())
+    for i, (m, canvas) in enumerate(zip(metas, own)):
+        (h, w), side = m["content_hw"], m["input_size"]
+        hold = [c for c in engines if c[0] >= h and c[1] >= w and max(c) == side]
+        groups.setdefault(min(hold, key=math.prod) if hold else canvas, []).append(i)
+    return [(idx, (x if len(groups) == 1 else x[idx])[..., :h, :w], [{**metas[i], "canvas_hw": (h, w)} for i in idx])
+            for (h, w), idx in groups.items()]
 
 
 def preprocess_numpy(
