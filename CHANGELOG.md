@@ -159,6 +159,10 @@ it did):
   is read once. The mAP is the same; the attribute metrics may move in the fourth decimal, as they now read the photos
   resized as in prediction. `eomt.engine.validate.MatchedAttributes` replaces `aux_evaluate` (`CocoValImages` gives a
   photo's annotations with `targets="masks"` or `"boxes"`).
+- **Drawings that show small objects** (`predict(plot=True)`, `match()`): a label goes beside its object, where it hides the
+  least of any object and no other label, and a line joins the two when there is no room beside it. It was drawn over the
+  object's corner, and hid a small one. In the grid of `match()`, the links stop at the edge of a small object and pass
+  under the labels. The results are the same, and drawing them takes as long as before.
 - **Fix**: a set matcher trained before its relative positions (3.2.0) loads without them. It was given them in silence.
 - **Fix**: `compile_blocks()`, and so training on a GPU, failed on the detect family.
 - **Fix**: `check_train` and `scripts/train.py --check` take the settings of the `model` section (`--set model.…`), as the
