@@ -114,6 +114,8 @@ it did):
   5 points lower than at their own. A multi-view post-training starts from its checkpoint's, and its links follow it.
 - **Fix**: `train(resume=...)` without the `inference` section of its run keeps it. The checkpoints written after the resume
   lost it.
+- **Fix**: a resume with another `val.best_key` compares each epoch with what `best.pt` scored by it. It compared them with
+  the best of the metric before, and `best.pt` could stay as it was to the end.
 - **What each subject has, its photos predicted one by one** (`subject/{f1,precision,recall,conf}`; validation photos with
   their `subject_id`, some subject with two): each label once, at the score of the photo that shows it best, against
   those its photos have between them. It is the number of an application that predicts each photo alone and lists what

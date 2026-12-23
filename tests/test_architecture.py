@@ -484,6 +484,18 @@ def test_last_pt_is_written_before_validation_and_resume_keeps_the_best(tmp_path
     assert res["best_metric"] == 0.7 and torch.load(res["best"], weights_only=True)["best_metric"] == 0.7
 
 
+def test_a_resume_by_another_best_key_goes_on_from_what_best_pt_scored_by_it(tmp_path):
+    from eomt.engine.train import _best_so_far
+
+    best, last = tmp_path / "best.pt", {"best_key": "segm/mAP", "best_metric": 0.6, "metrics": {"val/photo/f1": 0.9}}
+    assert _best_so_far(last, best, "segm/mAP") == 0.6 and _best_so_far(last, best, "photo/f1") == float("-inf")
+    torch.save({"best_key": "segm/mAP", "best_metric": 0.7,
+                "metrics": {"val/segm/mAP": 0.7, "val/photo/f1": 0.4, "val/aux_acc/kind": float("nan")}}, best)
+    assert _best_so_far(last, best, "segm/mAP") == 0.7  # the newer of the two
+    assert _best_so_far(last, best, "photo/f1") == 0.4  # not 0.7, which is of another metric
+    assert _best_so_far(last, best, "aux_acc/kind") == _best_so_far(last, best, "subject/f1") == float("-inf")
+
+
 def test_save_epochs_keeps_the_ema_weights_of_chosen_epochs(tmp_path, monkeypatch):
     """``save_epochs`` writes ``epoch<N>.pt`` (N from 0) as best.pt is written: the EMA weights, deployable, with that
     epoch's metrics row, and no trainer state."""

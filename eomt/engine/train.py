@@ -721,6 +721,17 @@ def _check_best_key(key: str, keys: list[str]) -> None:
         raise ValueError(f"val.best_key {key!r}: not a validation metric of this run ({why})")
 
 
+def _best_so_far(last: dict, best_path: Path, key: str) -> float:
+    """The best ``key`` (``val.best_key``) of a run that goes on, which no worse epoch may overwrite: what its ``last.pt``
+    and its ``best.pt`` record (this one may be newer: written after it, before a crash). When another metric chose them,
+    what the epoch of ``best.pt`` scored by this one."""
+    found = [last] + ([load_raw(best_path)] if best_path.is_file() else [])
+    if all(c.get("best_key") in (None, key) for c in found):
+        return max(float(c.get("best_metric", "-inf")) for c in found)
+    score = float((found[-1].get("metrics") or {}).get(f"val/{key}", "nan"))
+    return score if len(found) > 1 and math.isfinite(score) else float("-inf")
+
+
 def _fmt(x, nd: int = 3) -> str:
     return "-" if x is None or x != x else f"{x:.{nd}f}"
 
@@ -1478,11 +1489,6 @@ def train(
         net.load_state_dict(resume_ckpt["model"])
         optimizer.load_state_dict(resume_ckpt["optimizer"])
         start_epoch = int(resume_ckpt.get("epoch", -1)) + 1  # the first epoch not complete
-        # best.pt may be newer than last.pt (written after it, before a crash): never overwrite it with a worse one
-        best_path = weights_dir / "best.pt"
-        best_metric = max(float(resume_ckpt.get("best_metric", float("-inf"))),
-                          float(load_raw(best_path).get("best_metric", float("-inf"))) if best_path.is_file()
-                          else float("-inf"))
     cross_view = net.eomt.xview is not None
     geom_key = "box_labels" if is_detect else "mask_labels"
 
@@ -1631,6 +1637,7 @@ def train(
     # --- where a resumed run goes on: the first batch it had not trained on, or the validation it did not finish
     start_step = 0
     if resume_ckpt is not None:
+        best_metric = _best_so_far(resume_ckpt, weights_dir / "best.pt", best_key)
         done, of = resume_ckpt.get("step") or (0, 1)
         start_step = done if of == iters_per_epoch else round(done / of * iters_per_epoch / accum_steps) * accum_steps
         if not done and start_epoch and broadcast(csv_log.lacks(start_epoch - 1) if main else None):
