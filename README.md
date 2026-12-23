@@ -592,8 +592,10 @@ Any checkpoint follows what it finds through a video, masks or boxes:
 
 ```python
 model = EoMT("runs/train/photos")
-for r in model.track("video.mp4", plot=True):           # a file (pip install "attr-eomt[track]"), a folder or any frames
+video = model.track("video.mp4", plot=True)             # a file (pip install "attr-eomt[track]"), a folder or any frames
+for r in video:
     r["track_ids"], r["boxes"], r["classes"], r["scores"], r["masks"], r.get("aux")
+video.inventory()                                       # what the video has, one row an object: name, score, attributes, frames
 tracker = model.tracker()                               # or live, a frame at a time
 result = tracker(frame)                                 # tracker.reset() before another video
 ```
@@ -603,6 +605,15 @@ attribute heads read, is the object's mark: each find goes to the object of its 
 and its attributes, and that lies where it was a moment ago. So an object that something hid, or that left the frame, is the
 same one when it comes back (`max_gap`: for how many frames; by default, the whole video). Of two finds of a class on the same
 thing only one stays (`same_iou`).
+
+**What is shown** is what the frames say together. The score of an object is the mean of its last 8 (`window`), a frame that
+missed it counts as 0, and it is shown while that reaches `conf_thres`. A dip no longer hides an object, and a mark that one
+frame sees and the next ones do not, such as a reflection that slides over a surface, never shows. On two real models, not
+trained on video, and one real video of 230 frames at `conf_thres: 0.5`: with one of large objects, those that went and came
+back within 10 frames were 24 -> 7; with one of small marks, on a thing that has none, 6 false objects were 1, and none in
+`inventory()`, whose score is by all the frames of the object. On made-up clips with known objects, past their first 5 frames,
+the F1 of the second one was 37.6 -> 38.5 %. The price: a new object is shown a frame or more late. `window=1`: each frame
+by its own score.
 
 An attribute is of the object and not of the frame, so `aux` is what all the frames so far say of it (`average=False`: this
 frame's alone). Which side of its subject a part is on shows from afar and not in a close-up: past 4x of zoom, 27 % of those

@@ -5,13 +5,17 @@
 Any checkpoint follows its objects through a video, masks or boxes, and a model of photos can be trained some more to flicker
 less. Everything else computes what it did.
 
-- **`EoMT.track()`** (a file, a folder or any frames: one result a frame, with `track_ids`) and **`EoMT.tracker()`** (live),
+- **`EoMT.track()`** (a file, a folder or any frames: one result a frame as it is asked for, with `track_ids`) and **`EoMT.tracker()`** (live),
   with any checkpoint.
   - An object is known by its embedding (what its query ends a frame as), its attributes and where it was a moment ago, and
     not by the query that finds it: what comes back after something hid it is the same one. Of the objects that left the frame
     and came back in clips made of held-out photos, 94 % kept their identity with an L trained on photos (86 % by the query,
     9 % by overlap). `max_gap`: for how many frames (default: the whole video).
   - Its attributes (`aux`) are what all the frames so far say of it (`average=False`: each frame's own).
+  - What a frame shows is what the last ones say together: the score of an object is the mean of its last 8 (`window`; 1: each
+    frame's own). It blinks less, and what only a frame saw is not shown.
+  - `.inventory()`, of what `track()` returns or of a tracker: the objects of the video, one row for each, with a score by all
+    its frames, its attributes and the frames it was in.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
 - **`train(mode="video")`** from a checkpoint, on the same photos, and a `video` section for its clips. It keeps the
   checkpoint's architecture, loss weights, attribute heads and `inference` settings; `batch` counts clips. Each validation

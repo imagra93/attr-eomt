@@ -42,6 +42,8 @@ from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _sha
 _ALIKE, _AGREE, _THERE, _RECENT, _KNOWN = 0.5, 0.5, 0.3, 30, 0.2
 #: What each frame leaves of an object's embedding of before.
 _FADE = 0.9
+#: With a ``window``, the finds over this share of ``conf_thres`` count for the score of an object, though they show nothing.
+_LOW = 0.2
 #: The overlaps are measured on masks of about this many pixels a side.
 _GRID = 320
 
@@ -49,7 +51,9 @@ _GRID = 320
 @dataclass
 class _Object:
     """An object of a video: its class, the running sum of its embeddings, per attribute the sum of the logarithms of its
-    probabilities and their number, the frames it was seen in, the last of them and where it was there."""
+    probabilities and their number, the frames it was seen in, the last of them and where it was there; its scores of late (0
+    where a frame missed it) and the sum and number of all of them; and, once it was shown, its number, the first frame that
+    did, how many did and the frame of its best score."""
 
     cls: int
     embed: np.ndarray | float = 0.0
@@ -57,13 +61,31 @@ class _Object:
     seen: int = 0
     last: int = -1
     shape: torch.Tensor | None = None
+    scores: list = field(default_factory=list)
+    total: tuple[float, int] = (0.0, 0)
+    number: int | None = None
+    first: int = -1
+    shown: int = 0
+    best: tuple[float, int] = (-1.0, -1)
 
-    def add(self, frame: int, shape: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray]) -> None:
+    def add(self, frame: int, shape: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray], score: float, window: int) -> None:
+        """Seen again. The frames that missed it count as a score of 0, as far as half a window of them: it blinked, or it
+        is not there at all; one that left the frame and comes back has not to earn all of it again."""
+        missed = min(frame - self.last - 1, window // 2) if self.seen else 0
+        self.scores = [*self.scores, *[0.0] * missed, score][-window:]
+        self.total = self.total[0] + score, self.total[1] + missed + 1
+        self.best = max(self.best, (score, frame), key=lambda b: b[0])
         self.embed = _FADE * self.embed + embed
         for name, p in attrs.items():
             if p.any():  # zeros: not an attribute of its class
                 self.attrs[name] = self.attrs.get(name, 0.0) + np.append(np.log(p + 1e-4), 1.0)
         self.seen, self.last, self.shape = self.seen + 1, frame, shape
+
+    def score(self, window: int, whole: bool = False) -> float:
+        """How likely it is there: the mean of its last ``window`` scores (``whole``: of all of them), and while they are
+        fewer, with one more of 0, so that what one frame saw has to be seen again."""
+        total, n = self.total if whole else (sum(self.scores), len(self.scores))
+        return total / (n if n >= window else n + 1)
 
     def attribute(self, name: str, values: int) -> np.ndarray:
         """Its probabilities, by all the frames it was seen in: their geometric mean, so that a frame that is sure counts and
@@ -87,23 +109,30 @@ class _Objects:
 
     Two queries can come to remember the same object, and then neither lets go of it. Of the finds of a class that overlap by
     ``same_iou`` or more, only that of the query that has held something for longest stays (then the best score), and the
-    other queries forget: they look at the next frame as at a photo."""
+    other queries forget: they look at the next frame as at a photo.
 
-    def __init__(self, max_gap: int | None = None, same_iou: float = 0.7):
-        self.max_gap, self.same_iou = max_gap, same_iou
-        self.frame, self.memory = 0, None
+    ``window``: over how many frames the score of an object is taken (:meth:`_Object.score`)."""
+
+    def __init__(self, max_gap: int | None = None, same_iou: float = 0.7, window: int = 1):
+        self.max_gap, self.same_iou, self.window = max_gap, same_iou, window
+        self.frame, self.memory, self.numbers = 0, None, 0
         self.objects: list[_Object] = []
+        self._known: list[int] = []  # those a find may be
         self._since: dict[int, tuple[int, int]] = {}  # query -> the first and the last frame of what it holds
 
     def take(self, queries: list[int], classes: list[int], shapes: torch.Tensor, embed: torch.Tensor,
-             memory: torch.Tensor | None = None, attrs: dict[str, torch.Tensor] | None = None) -> tuple[list[int], list[int]]:
+             memory: torch.Tensor | None = None, attrs: dict[str, torch.Tensor] | None = None,
+             scores: list[float] | None = None, sure: float = 0.0) -> tuple[list[int], list[int]]:
         """A frame's finds, the best first: ``shapes`` their masks or ``xyxy`` boxes, ``embed`` ``(N, hidden)``, ``attrs`` the
-        probabilities ``(N, K)`` of each attribute (a row of zeros: it has none), and the frame's ``memory`` ``(1, Q, hidden)``.
+        probabilities ``(N, K)`` of each attribute (a row of zeros: it has none), the frame's ``memory`` ``(1, Q, hidden)`` and
+        their ``scores``: those under ``sure`` take only what the others leave.
         Returns the places of those that stay, and who each of them is (a place in ``objects``)."""
         if shapes.dim() == 3:
             step = max(1, round(max(shapes.shape[-2:]) / _GRID))
             shapes = shapes[:, ::step, ::step]
-        keep = self._once(queries, classes, shapes)
+        self._forget()
+        scores = [1.0] * len(queries) if scores is None else scores
+        keep = self._once(queries, classes, shapes, [x >= sure for x in scores])
         now = {q: (self._since[q][0] if self._lately(q) else self.frame, self.frame) for q in (queries[k] for k in keep)}
         copies = [q for q in queries if q not in now]
         self._since = {**{q: v for q, v in self._since.items() if self._lately(q) and q not in copies}, **now}
@@ -117,44 +146,84 @@ class _Objects:
 
         embed, attrs = _unit(of(embed)), {name: of(p) for name, p in (attrs or {}).items()}
         shapes = shapes[torch.tensor(keep, dtype=torch.long, device=shapes.device)]
-        who = self._who([classes[k] for k in keep], shapes, embed, attrs)
+        who = [-1] * len(keep)
+        for these in ([k for k, i in enumerate(keep) if (scores[i] >= sure) is first] for first in (True, False)):
+            if these:
+                found = self._who([classes[keep[k]] for k in these], shapes[these], embed[these],
+                                  {name: p[these] for name, p in attrs.items()}, taken=set(who))
+                for k, i in zip(these, found):
+                    who[k] = i
         for k, i in enumerate(who):
             if i < 0:  # one never seen
                 who[k] = i = len(self.objects)
                 self.objects.append(_Object(classes[keep[k]]))
-            self.objects[i].add(self.frame, shapes[k], embed[k], {name: p[k] for name, p in attrs.items()})
+                self._known.append(i)
+            self.objects[i].add(self.frame, shapes[k], embed[k], {name: p[k] for name, p in attrs.items()}, scores[keep[k]],
+                                self.window)
         self.frame += 1
         return keep, who
+
+    def show(self, who: list[int], conf: float) -> tuple[list[int], list[int], list[float]]:
+        """Of the objects a frame found (``who``, as :meth:`take` gives them; call it after), the places of those it shows,
+        whose score is ``conf`` or more, their numbers (in the order they were first shown) and those scores."""
+        places, numbers, scores = [], [], []
+        for k, i in enumerate(who):
+            o, score = self.objects[i], self.objects[i].score(self.window)
+            if score < conf:
+                continue
+            if o.number is None:
+                o.number, o.first = self.numbers, self.frame - 1
+                self.numbers += 1
+            o.shown += 1
+            places.append(k)
+            numbers.append(o.number)
+            scores.append(score)
+        return places, numbers, scores
 
     def attributes(self, who: list[int], name: str, values: int) -> np.ndarray:
         """The probabilities ``(N, values)`` of an attribute of each object of ``who`` (:meth:`_Object.attribute`)."""
         return np.stack([self.objects[i].attribute(name, values) for i in who])
 
+    def _forget(self) -> None:
+        """Leave out the objects that can be nobody any more, away for longer than ``max_gap`` or never shown and gone for a
+        window, and the places of those that left a while ago."""
+        known = []
+        for i in self._known:
+            o = self.objects[i]
+            away = self.frame - o.last
+            if away > _RECENT:
+                o.shape = None
+            if (self.max_gap is None or away <= self.max_gap) and (
+                    self.window == 1 or o.number is not None or away <= max(self.window, _RECENT)):
+                known.append(i)
+        self._known = known
+
     def _lately(self, query: int) -> bool:
         return query in self._since and self.frame - self._since[query][1] <= _RECENT
 
-    def _once(self, queries: list[int], classes: list[int], shapes: torch.Tensor) -> list[int]:
+    def _once(self, queries: list[int], classes: list[int], shapes: torch.Tensor, sure: list[bool]) -> list[int]:
         """The places of the finds without those that repeat another one."""
         if self.same_iou >= 1 or len(set(classes)) == len(classes):
             return list(range(len(queries)))
         iou, since = _shape_iou(shapes, shapes), [self._since[q][0] if self._lately(q) else self.frame for q in queries]
         keep: list[int] = []
-        for k in sorted(range(len(queries)), key=since.__getitem__):
+        for k in sorted(range(len(queries)), key=lambda k: (not sure[k], since[k])):
             if not any(classes[k] == classes[j] and iou[k, j] >= self.same_iou for j in keep):
                 keep.append(k)
         return sorted(keep)
 
-    def _who(self, classes: list[int], shapes: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray]) -> list[int]:
-        """The object each find is (a place in ``objects``), or -1: one never seen."""
+    def _who(self, classes: list[int], shapes: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray],
+             taken: set[int]) -> list[int]:
+        """The object each find is (a place in ``objects`` that is not ``taken``), or -1: one never seen."""
         who = [-1] * len(classes)
-        old = [i for i, o in enumerate(self.objects) if self.max_gap is None or self.frame - o.last <= self.max_gap]
+        old = [i for i in self._known if i not in taken]
         if not classes or not old:
             return who
         objects = [self.objects[i] for i in old]
         like = embed @ _unit(np.stack([o.embed for o in objects])).T
         for name, p in attrs.items():
             like = like * _agreement(p, np.stack([o.attribute(name, p.shape[1]) for o in objects])) ** _AGREE
-        near = [j for j, o in enumerate(objects) if self.frame - o.last <= _RECENT and o.shape.shape == shapes.shape[1:]]
+        near = [j for j, o in enumerate(objects) if o.shape is not None and o.shape.shape == shapes.shape[1:]]
         if near:
             like[:, near] += _THERE * _shape_iou(shapes, torch.stack([objects[j].shape for j in near]))
         like[np.array(classes)[:, None] != np.array([o.cls for o in objects])[None]] = -1.0
@@ -186,6 +255,11 @@ class Tracker:
     A model trained on video also remembers from one frame to the next, and flickers less; one of photos looks at each frame
     as at a photo, and its objects are told apart all the same.
 
+    ``window``: a frame shows an object if the mean of its scores in its last ``window`` frames (and one more of 0 while they
+    are fewer) reaches ``conf_thres``; ``scores`` is that mean. So a dip does not hide it, and what one frame took for an object and the next
+    ones do not, as a reflection that slides over a surface, is never shown; a new object waits for a frame or some (at 0.5,
+    two if it scores over 0.75). 1: each frame's own score. :meth:`inventory`: the objects of the video, once each.
+
     ``max_gap``: the frames an object can be away and still be the same one (None: the whole video). ``same_iou``: two finds of
     a class with that IoU are one object, and only one stays (1: both do). ``average``: the categorical attributes (``aux``)
     are the object's, by all the frames it was seen in so far (False: this frame's alone); the regressed ones are always the
@@ -194,13 +268,15 @@ class Tracker:
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
-                 same_iou: float = 0.7, average: bool = True):
+                 same_iou: float = 0.7, average: bool = True, window: int = 8):
+        if window < 1:
+            raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
             raise ValueError(f"max_gap={max_gap}: a number of frames, 1 or more, or None")
         if not 0 < same_iou <= 1:
             raise ValueError(f"same_iou={same_iou}: an IoU, over 0 and up to 1 (off)")
         self.model, self.max_gap, self.same_iou = model.eval(), max_gap, float(same_iou)
-        self.average = bool(average)
+        self.average, self.window = bool(average), int(window)
         self.remembers = bool(getattr(model, "propagate", False))
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
@@ -209,7 +285,7 @@ class Tracker:
 
     def reset(self) -> None:
         """Forget everything: the next frame is the first of another video."""
-        self._objects = _Objects(self.max_gap, self.same_iou)
+        self._objects = _Objects(self.max_gap, self.same_iou, self.window)
 
     @property
     def frame(self) -> int:
@@ -218,8 +294,25 @@ class Tracker:
 
     @property
     def objects(self) -> int:
-        """The objects seen, each once."""
-        return len(self._objects.objects)
+        """The objects shown, each once."""
+        return self._objects.numbers
+
+    def inventory(self) -> list[dict]:
+        """The objects of the video so far, one row for each: ``track_id``, ``class`` and ``name``, ``score`` (how likely it is
+        there, by all its frames and not only by its best ones: to list what a video has, filter by it), ``aux`` (``{name:
+        (value, probability)}``), the frames that showed it (``shown``), the ``first`` and the ``last`` and the ``best``, of its
+        highest score."""
+        model, rows = self.model, []
+        for o in sorted((o for o in self._objects.objects if o.number is not None), key=lambda o: o.number):
+            aux = {}
+            for spec in model.aux_specs:
+                if spec.name in o.attrs:
+                    p = o.attribute(spec.name, len(o.attrs[spec.name]) - 1)
+                    aux[spec.name] = ((spec.names or {}).get(int(p.argmax()), int(p.argmax())), float(p.max()))
+            rows.append({"track_id": o.number, "class": o.cls, "name": model.names[o.cls] if model.names else str(o.cls),
+                         "score": o.score(self.window, whole=True), "aux": aux, "shown": o.shown, "first": o.first,
+                         "last": o.last, "best": o.best[1]})
+        return rows
 
     @torch.no_grad()
     def __call__(self, frame) -> dict:
@@ -230,14 +323,19 @@ class Tracker:
         with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
             out = type(model).forward(model, x, **({"memory": self._objects.memory} if self.remembers else {}))
         k, at = self._keep, self.frame
-        result = _postprocess(model, out, 0, _size(frame), metas[0], k["conf_thres"], k["max_det"], k["mask_thresh"],
-                              k["score"])
+        conf = k["conf_thres"]
+        result = _postprocess(model, out, 0, _size(frame), metas[0], conf if self.window == 1 else conf * _LOW, k["max_det"],
+                              k["mask_thresh"], k["score"])
         queries = result["query_idx"]
         keep, who = self._objects.take(
             queries.tolist(), result["classes"].tolist(), result["masks" if "masks" in result else "boxes"],
-            out["query_embed"][0, queries], out.get("memory"), {n: v["probs"] for n, v in (result.get("aux") or {}).items()})
+            out["query_embed"][0, queries], out.get("memory"), {n: v["probs"] for n, v in (result.get("aux") or {}).items()},
+            result["scores"].tolist(), conf)
+        places, numbers, scores = self._objects.show(who, conf)
+        keep, who = [keep[p] for p in places], [who[p] for p in places]
         result = _to_cpu(result if len(keep) == len(queries) else _pick(result, keep))
-        result["track_ids"], result["frame"] = torch.tensor(who, dtype=torch.long), at
+        result["scores"] = torch.tensor(scores, dtype=result["scores"].dtype)
+        result["track_ids"], result["frame"] = torch.tensor(numbers, dtype=torch.long), at
         for name, said in (result.get("aux") or {}).items() if self.average and who else ():
             probs = torch.from_numpy(self._objects.attributes(who, name, said["probs"].shape[1])).to(said["probs"].dtype)
             said["probs"], said["ids"] = probs, torch.where(said["ids"] < 0, said["ids"], probs.argmax(-1))
@@ -287,13 +385,41 @@ def _frames(source):
     return (open_image(x) if isinstance(x, Path) else x for x in _sources(source)), None
 
 
+class Track:
+    """A video being followed: an iterator of its :class:`Tracker` results, one a frame, and, at any point, the
+    :meth:`Tracker.inventory` of the objects it has shown so far."""
+
+    def __init__(self, tracker: Tracker, results):
+        self.tracker, self._results = tracker, results
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> dict:
+        return next(self._results)
+
+    def inventory(self) -> list[dict]:
+        return self.tracker.inventory()
+
+    def close(self) -> None:
+        """Stop here: what was drawn so far is a whole file."""
+        self._results.close()
+
+
 def track(model, source, *, plot: bool = False, save: str = "runs/track", fps: float | None = None, verbose: bool = True,
-          alpha: float = 0.35, show_scores: bool = False, **kw):
-    """Follow the objects of a video: a generator of one :class:`Tracker` result a frame. ``source``: a video file (needs
+          alpha: float = 0.35, show_scores: bool = False, **kw) -> Track:
+    """Follow the objects of a video: one :class:`Tracker` result a frame, as they are asked for (:class:`Track`), and in
+    the end what the video has (``.inventory()``). ``source``: a video file (needs
     OpenCV, the ``track`` extra), a folder of images or a list of them, or any iterable of frames, such as a camera's.
     ``plot``: also write ``<save>/<name>.mp4`` with each object in a colour of its own (``fps``: the video's, else 10), as
     the results are read. ``kw``: the :class:`Tracker`'s."""
     tracker = Tracker(model, **kw)
+    return Track(tracker, _follow(tracker, source, plot, save, fps, verbose, alpha, show_scores))
+
+
+def _follow(tracker: Tracker, source, plot: bool, save: str, fps: float | None, verbose: bool, alpha: float, show_scores: bool):
+    """The results of :func:`track`, one a frame."""
+    model = tracker.model
     frames, own = _frames(source)
     names, aux = model.names, {s.name: s.names for s in model.aux_specs}
     writer = dst = None

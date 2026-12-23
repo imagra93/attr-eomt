@@ -201,7 +201,7 @@ def test_the_tracker_gives_a_frame_what_predict_gives_a_photo(family, data):
     frames = [Image.open(p).convert("RGB") for p in sorted(data[0].iterdir())]
     m = _model(family).eval()  # a memory at 0
     kw = {"conf_thres": 0.0, "max_det": 5}
-    results = list(track(m, frames, verbose=False, same_iou=1, **kw))  # untrained: its finds are all alike
+    results = list(track(m, frames, verbose=False, same_iou=1, window=1, **kw))  # untrained: its finds are all alike
     for t, (r, f) in enumerate(zip(results, frames)):
         p = predict_image(m, f, device="cpu", imgsz=112, **kw)
         assert r["frame"] == t and torch.equal(r["classes"], p["classes"]) and torch.allclose(r["scores"], p["scores"], atol=1e-4)
@@ -209,7 +209,7 @@ def test_the_tracker_gives_a_frame_what_predict_gives_a_photo(family, data):
     if family == "instance":  # the attributes: the frame's, or the object's
         m = _model(family, aux_heads=[AuxHeadSpec("side", 2, {0: "l", 1: "r"})]).eval()
         x = [frames[0], frames[1]]
-        own, all_ = (list(track(m, x, verbose=False, same_iou=1, average=v, **kw)) for v in (False, True))
+        own, all_ = (list(track(m, x, verbose=False, same_iou=1, window=1, average=v, **kw)) for v in (False, True))
         assert torch.equal(own[1]["aux"]["side"]["probs"], predict_image(m, x[1], device="cpu", imgsz=112, **kw)["aux"]["side"]["probs"])
         assert torch.allclose(own[0]["aux"]["side"]["probs"], all_[0]["aux"]["side"]["probs"], atol=1e-3)
         assert torch.equal(all_[1]["aux"]["side"]["ids"], all_[1]["aux"]["side"]["probs"].argmax(-1))
@@ -278,11 +278,64 @@ def test_of_two_queries_on_the_same_object_the_newer_lets_go():
     assert both.take([2, 4], [0, 0], torch.stack([one, one]), torch.stack([a, b]), memory) == ([0, 1], [0, 1])
 
 
+def test_an_object_is_shown_by_what_its_frames_say_together():
+    here, mark = _mask(1, 1, 8, 8)[None], torch.ones(1, 3)
+    objects = _Objects(window=4)
+
+    def frame(score):
+        """What a frame with a find of this score (None: with none) shows, at 0.5."""
+        found = [] if score is None else [0]
+        n = len(found)
+        _, who = objects.take(found, found, here[:n], mark[:n], scores=[score] * n, sure=0.5)
+        return objects.show(who, 0.5)
+
+    assert frame(0.9) == ([], [], [])  # one frame alone: 0.9 / 2
+    assert frame(0.9) == ([0], [0], [pytest.approx(0.6)])
+    assert frame(0.3) == ([0], [0], [pytest.approx(2.1 / 4)])  # a dip does not hide it
+    assert frame(None) == ([], [], [])
+    assert frame(0.9)[2] == [pytest.approx((0.9 + 0.3 + 0 + 0.9) / 4)]  # the frame that missed it counts, and the first is out
+    for _ in range(50):
+        frame(None)
+    assert frame(0.9)[2] == []  # away: half the window, no more
+    assert frame(0.9)[2] == [] and frame(0.9)[2] == [pytest.approx(2.7 / 4)]
+    o = objects.objects[0]
+    assert (o.number, o.first, o.shown, o.best[0]) == (0, 1, 4, 0.9) and len(objects.objects) == 1
+    # what was never shown is forgotten, and so is the place of what left long ago; not who that was
+    objects.take([1], [1], here, mark, scores=[0.2], sure=0.5)
+    for _ in range(40):
+        frame(None)
+    assert objects._known == [0] and objects.objects[0].shape is None and frame(0.9)[0] == []
+    # a find of a low score takes what the others leave
+    one, two = _mask(2, 2, 8, 8), _mask(12, 12, 18, 18)
+    a = torch.tensor([[1.0, 0, 0], [1.0, 0, 0]])
+    objects = _Objects(window=4)
+    objects.take([0], [0], one[None], a[:1], scores=[0.9], sure=0.5)
+    assert objects.take([1, 2], [0, 0], torch.stack([two, one]), a, scores=[0.8, 0.2], sure=0.5)[1] == [0, 1]
+
+
+def test_the_inventory_of_a_video():
+    m = _model(aux_heads=[AuxHeadSpec("side", 2, {0: "l", 1: "r"})], propagate=False, names={0: "a", 1: "b"})
+    t = Tracker(m, conf_thres=1e-4, max_det=5, window=3)
+    x = Image.new("RGB", (80, 60))
+    shown = [t(x) for _ in range(4)]
+    rows = t.inventory()
+    assert len(rows) == t.objects > 0 and [r["track_id"] for r in rows] == list(range(len(rows)))
+    for r in rows:
+        there = [k for k, f in enumerate(shown) if r["track_id"] in f["track_ids"].tolist()]
+        assert (r["shown"], r["first"], r["last"]) == (len(there), there[0], 3) and 0 < r["score"] <= 1 and r["best"] in range(4)
+        assert r["name"] == "ab"[r["class"]] and r["aux"]["side"][0] in "lr"
+    video = track(m, [x] * 4, conf_thres=1e-4, max_det=5, window=3, verbose=False)
+    assert video.inventory() == [] and [r["track_ids"].tolist() for r in video] == [r["track_ids"].tolist() for r in shown]
+    assert video.inventory() == rows
+    with pytest.raises(ValueError, match="window"):
+        Tracker(m, window=0)
+
+
 @pytest.mark.parametrize("remembers", (True, False))
 def test_a_reset_forgets_and_a_model_of_photos_is_followed_too(remembers):
     x = Image.new("RGB", (80, 60))
     m = _remember(_model()) if remembers else _model(propagate=False)
-    t = Tracker(m, conf_thres=0.0, max_det=5)
+    t = Tracker(m, conf_thres=0.0, max_det=5, window=1)
     first, second = t(x), t(x)
     assert torch.allclose(first["scores"], second["scores"]) != remembers
     assert t.frame == 2 and t.objects >= len(first["track_ids"])
