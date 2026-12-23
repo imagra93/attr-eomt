@@ -122,8 +122,8 @@ class ModelConfig:
     starts fresh: a new upscale step, the branch at zero output. Checkpoints from before the branch load without it.
     The loss weights are those of the reference recipe. ``class_weight`` counts in the matching and in the class loss,
     ``class_scale`` in the class loss alone: it is an average over all the queries, so with few instances per photo it
-    counts little against the mask losses. ``iou_aware_cls`` trains a matched query's class probability
-    towards ``(1 + mask IoU) / 2`` so the score ranks masks by quality, and ``quality_weight > 0`` adds a head that
+    counts little against the mask losses. ``iou_aware_cls`` (off by default) trains a matched query's class
+    probability towards ``(1 + mask IoU) / 2``, not 1, and ``quality_weight > 0`` adds a head that
     predicts each mask's IoU (Mask Scoring R-CNN). ``mal_gamma`` > 0 (with ``iou_aware_cls``) makes the class loss
     DEIM's MAL on the softmax: target ``IoU ** mal_gamma`` for a matched query, and the "no object" term of an unmatched
     one weighted by its objectness ``** mal_gamma``; 0 keeps ``(1 + IoU) / 2``. Inference is the same either way, but the
@@ -141,7 +141,7 @@ class ModelConfig:
     class_scale: float = 1.0
     mask_weight: float = 5.0
     dice_weight: float = 5.0
-    iou_aware_cls: bool = True
+    iou_aware_cls: bool = False
     quality_weight: float = 2.0
     mal_gamma: float = 0.0
     near_points: float = 0.0

@@ -282,6 +282,7 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
         # the IoU-aware class targets and the quality head became defaults in schema 2.0: off where not recorded
         ck["loss_weights"] = {"iou_aware_cls": False, "quality_weight": 0.0, **(ck.get("loss_weights") or {})}
     if ck["task"] != "detect" and isinstance(ck.get("loss_weights"), dict):
+        ck["loss_weights"].setdefault("iou_aware_cls", True)  # the default until 3.2, where a file does not say
         ck["loss_weights"].setdefault("mal_gamma", 0.0)  # the MAL class loss is an option added after 3.2.0: off before
     if ck.get("matcher"):  # so are the set matcher's relative positions: it links as it was trained
         ck["matcher"] = {"rel_pos": False, **ck["matcher"]}

@@ -251,15 +251,14 @@ DEFAULT_LOSS_WEIGHTS: dict = {
     "class_scale": 1.0,
     "mask_weight": 5.0,
     "dice_weight": 5.0,
-    # Class target of a matched query = (1 + mask IoU) / 2 instead of 1 (scores rank masks by quality).
-    "iou_aware_cls": True,
+    # Class target of a matched query = (1 + mask IoU) / 2 instead of 1: the quality head has the mask's IoU already.
+    "iou_aware_cls": False,
     # Mask-quality head: predicts each matched query's mask IoU (BCE); postprocess scores class x predicted IoU. 0 = off.
     "quality_weight": 2.0,
     # MAL (DEIM's matchability-aware loss) on the softmax: a matched query's class target is IoU**gamma (not
     # (1 + IoU) / 2), and an unmatched query's "no object" term is weighted by its objectness**gamma, so the confident
-    # false detections dominate the negatives. 0 = off (the IoU-aware target above). Needs iou_aware_cls. Off: in
-    # fine-tuning tests it lost a lot, with and without mosaic and copy-paste. An adaptation of DEIM's loss, not a copy
-    # (EoMTLoss.loss_labels).
+    # false detections dominate the negatives. Needs iou_aware_cls. 0 = off, the default: in fine-tuning tests it lost a
+    # lot, with and without mosaic and copy-paste. An adaptation of DEIM's loss, not a copy (EoMTLoss.loss_labels).
     "mal_gamma": 0.0,
     # The share of the mask BCE's 12,544 points drawn around each object (its box at twice its size) instead of over the
     # whole photo, where a small object gets a handful. 0 = off.

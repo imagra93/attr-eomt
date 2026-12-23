@@ -180,7 +180,7 @@ All on by default, and measured on real data:
   touches no patch attends to all of them, as in Mask2Former), matching scores every query on every cell of the mask
   grid, and dice is computed on every GT pixel — so instances of a few pixels are matched and supervised.
 - **A multi-scale pyramid** (ViTDet-style FPN) that the queries cross-attend to.
-- **Scores that rank masks by quality**: IoU-aware class targets and a mask-quality head (Mask Scoring R-CNN).
+- **Scores that rank masks by quality**: a mask-quality head (Mask Scoring R-CNN) and, as an option, IoU-aware class targets.
 - **A pixel-detail branch** (3.2.0): a small CNN on the pixels, at stride 2 and 4, that every mask prediction reads
   and that also feeds the pyramid's fine level; a last mask step at 8x the patch grid (368 px masks at 644 px input);
   and in every query block a deformable cross-attention (Deformable DETR) into its features, around where the query
@@ -273,7 +273,7 @@ inference: {conf_thres: 0.3}             # saved with the model: defaults of pre
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
 | `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `imgsz_mix` (`{966: 0.33}`: a third of the batches at that size), `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `pretrained` (what a new model starts from: DINOv2, or `coco` for EoMT trained on COCO), `init_weights`, `balance` (`0.2`: more often the photos with a class that fewer than 20 % of them show), `compile` (`torch.compile` on a GPU, on), `recompute_masks` (less memory, about 10 % slower), `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`), `save_minutes` (30: `last.pt` is written within an epoch too) |
-| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `patch_size` (the pixels of a ViT token, 14: with 21 at `imgsz` 966 that branch sees a finer photo at the cost of 644 px), `iou_aware_cls`, `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), `mal_gamma` (DEIM's MAL as the class loss), `near_points` (the share of the mask loss's points drawn around the objects, for small ones), the attribute heads' shape |
+| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `patch_size` (the pixels of a ViT token, 14: with 21 at `imgsz` 966 that branch sees a finer photo at the cost of 644 px), `iou_aware_cls` (`true`: the class target is `(1 + mask IoU) / 2` and not 1; off), `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), `mal_gamma` (DEIM's MAL as the class loss, with `iou_aware_cls: true`), `near_points` (the share of the mask loss's points drawn around the objects, for small ones), the attribute heads' shape |
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default); `ignore_px` leaves out of the loss the instances that come out of a crop under that many px; `multi_until` (0.5) is the share of the epochs with mosaic, copy-paste and mixup, when they are on |
@@ -556,7 +556,7 @@ standard `eomt` logger (stdout): `logging.getLogger("eomt").setLevel(logging.WAR
 |---|---|
 | `quality` (default) | the class probability times the mask score (the predicted mask IoU; without the quality head, the mask's mean probability): the better masks first, which is what COCO mAP rewards |
 | `class` | the class probability alone |
-| `presence` | how likely the object is there, however good its mask: for a model trained with the mask IoU in its class target (`iou_aware_cls`, the default) the class probability with the predicted IoU taken back out, `2p / (1 + q)`; for a model trained without it (or with `mal_gamma`, or without the quality head), the class probability |
+| `presence` | how likely the object is there, however good its mask: for a model trained with the mask IoU in its class target (`iou_aware_cls: true`, the default until 3.2) the class probability with the predicted IoU taken back out, `2p / (1 + q)`; for a model trained without it (or with `mal_gamma`, or without the quality head), the class probability |
 
 ```python
 m.predict("photo.jpg", score="presence", conf_thres=0.5)   # is it there? (its own threshold)

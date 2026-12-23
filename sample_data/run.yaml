@@ -58,10 +58,10 @@ aug:
   # multi_until: 0.5               # ...in the first half of the epochs
 
 # --- the other sections, at their defaults (eomt.engine.train: ModelConfig, OptimConfig, AuxConfig, ValConfig)
-# model: {fpn_scales: [2.0, 1.0, 0.5], iou_aware_cls: true, quality_weight: 2.0, aux_head_dropout: 0.0,
+# model: {fpn_scales: [2.0, 1.0, 0.5], iou_aware_cls: false, quality_weight: 2.0, aux_head_dropout: 0.0,
 #         class_scale: 1.0,        # above 1, a heavier class loss: for photos with few objects
 #         near_points: 0.0,        # the share of the mask loss's points drawn around the objects: for small ones
-#         mal_gamma: 0.0,          # above 0, DEIM's MAL as the class loss
+#         mal_gamma: 0.0,          # above 0, DEIM's MAL as the class loss (with iou_aware_cls: true)
 #         patch_size: 14}          # 21 with imgsz 966: finer masks, the ViT at the cost of 644 px
 # optim: {lr0: 1.0e-4, llrd: 0.8, warmup_steps: [500, 1000], ema_decay: 0.9999, mask_anneal: true}
 # aux: {w: 1.0, iou_gate: 0.5, class_gate: true, class_weights: false}

@@ -8,6 +8,13 @@ it did).
 **A checkpoint written by 3.3.0 needs 3.3.0**: 3.2.0 and earlier refuse it ("unknown loss_weights keys"), also one of
 theirs that 3.3.0 saved again. Upgrade first where the models are served.
 
+- **The class target of a new model no longer carries the mask IoU** (`model.iou_aware_cls`, now `false`; `true`: as in
+  3.2): a matched query's class is taught as 1, not as `(1 + IoU) / 2`, and the quality head alone says how good the mask
+  is. Against `true`, with one seed each: the same mAP on one dataset (S); on another, of small, ambiguous objects
+  (L), 1 point more of F1 in what each subject has, and 2 of AP at IoU 0.1.
+  - The class probabilities come out higher: fit a `conf_thres` again (or `conf_thres: auto`, below).
+  - A checkpoint keeps its own, and so do its resumed run and its multi-view post-training. A fine-tuning from it
+    (`--weights`) takes the run's, now `false`. `model.mal_gamma` needs `true`.
 - **`torch.compile`** (`train(compile=True)`, on a GPU): the blocks a step repeats are compiled in place
   (`EoMTModel.compile_blocks()`); the checkpoints are the same. On an RTX 5090: 8-11 % per step in `scripts/bench.py`,
   4 % with real photos (the first steps of each input shape are slower).
@@ -20,7 +27,7 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
   `aug.mosaic_prob` / `copy_paste_prob` / `mixup_prob` set, they stop after that share of the epochs, and the photos
   are seen as they are for the rest. The trainer moves `TrainAugment.progress` on at each epoch, in shared memory so
   the data workers see it. Still off by default; never in the sets of a multi-view post-training.
-- **MAL class loss, as an option** (`model.mal_gamma`, default 0: the `(1 + IoU) / 2` target): DEIM's
+- **MAL class loss, as an option** (`model.mal_gamma`, default 0: off; with `iou_aware_cls: true`): DEIM's
   matchability-aware loss on the softmax with "no object": a matched query's target is `IoU ** gamma`, an unmatched
   query's "no object" term is weighted by its objectness `** gamma`. Inference is unchanged, but the scores come out
   lower: retune a threshold. A multi-view post-training keeps its checkpoint's class loss. Not a default: in
