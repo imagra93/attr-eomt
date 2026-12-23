@@ -35,22 +35,40 @@ train:
   imgsz: 644
   batch: 4                         # per GPU; accumulated to nominal_batch
   nominal_batch: 16
-  # init_weights: ../runs/train/eomt-l/weights/best.pt   # warm start from a checkpoint instead of DINOv2
+  # init_weights: ../runs/train/eomt-l/weights/best.pt   # warm start from a checkpoint of yours
+  # pretrained: true               # a new model from the DINOv2 backbone alone, not from EoMT trained on COCO
+  # rect: false                    # padded squares, not each photo in its own shape (a new model's default)
+  # imgsz_mix: {966: 0.33}         # a third of the batches at another size, for a model also run at it
+  # balance: 0.2                   # photos of the classes that less than 20 % of the photos hold, more often
+  # recompute_masks: true          # less GPU memory, about 10 % slower
+  # compile: false                 # without torch.compile (on by default on a GPU)
   # save_epochs: [5, 8, 11]        # also keep these epochs' weights (weights/epoch<N>.pt, numbered from 0), or k: every k-th
+  # save_minutes: 30               # the trainer state (weights/last.pt), to resume from, also this often within an epoch
 
 # --- augmentation (eomt.data.transforms.AugConfig): the defaults are a strong general recipe
 aug:
   flip_prob: 0.5
   min_scale: 0.4                   # large-scale jitter: the long side of a sample is imgsz x 0.4-1.6
   max_scale: 1.6
+  # zoom_prob: 0.3                 # close-ups, for small objects: 3 of 10 samples that have one...
+  # zoom_scale: [2.0, 3.5]         # ...at 2-3.5 times the whole-image view...
+  # zoom_small_px: 32              # ...centred on an object under 32 px at that view
+  # ignore_px: 4                   # objects that come out of a crop under 4 px: neither taught nor background
+  # mosaic_prob: 0.5               # also copy_paste_prob and mixup_prob: several photos in one sample...
+  # multi_until: 0.5               # ...in the first half of the epochs
 
 # --- the other sections, at their defaults (eomt.engine.train: ModelConfig, OptimConfig, AuxConfig, ValConfig)
-# model: {fpn_scales: [2.0, 1.0, 0.5], iou_aware_cls: true, quality_weight: 2.0, aux_head_dropout: 0.0}
+# model: {fpn_scales: [2.0, 1.0, 0.5], iou_aware_cls: false, quality_weight: 2.0, aux_head_dropout: 0.0,
+#         class_scale: 1.0,        # above 1, a heavier class loss: for photos with few objects
+#         near_points: 0.0,        # the share of the mask loss's points drawn around the objects: for small ones
+#         mal_gamma: 0.0,          # above 0, DEIM's MAL as the class loss (with iou_aware_cls: true)
+#         patch_size: 14}          # 21 with imgsz 966: finer masks, the ViT at the cost of 644 px
 # optim: {lr0: 1.0e-4, llrd: 0.8, warmup_steps: [500, 1000], ema_decay: 0.9999, mask_anneal: true}
 # aux: {w: 1.0, iou_gate: 0.5, class_gate: true, class_weights: false}
 val:
   interval: 1                      # epochs between validations (and after the last)
-  # group_by: use_case             # the main metrics per value of an image field too
+  # group_by: camera               # the main metrics per value of an image field too
+  # best_key: photo/f1             # what best.pt is the best of (default: segm/mAP)
 
 # --- a post-training on sets of photos of one subject (MultiviewConfig): the images need a `subject_id`, the
 # annotations an `instance_id` for the links (eomt.data.subjects). Set train.init_weights to the model to post-train.
@@ -59,10 +77,14 @@ val:
 #   matching: true                 # a head that links the instances across photos
 #   gate: [class]                  # links only between instances of the same class (and listed attributes)
 #   trainable: new                 # only the added modules ("query_blocks": also the query blocks, slower)
+#   trunk: 0                       # 4: cross-view attention after the 4 ViT blocks before the queries too
+#   match_rel_pos: true            # the place of each instance in its photo, in the set matcher's attention
+#   match_deep: false              # the set matcher's loss on every one of its layers
 #   sets: {max_views: 4, sizes: {2: 0.2, 3: 0.2, 4: 0.6}, p_single: 0.3, p_shared: 0.5, p_hard: 0.25}
 
 # --- saved in every checkpoint: the defaults of predict() / match() with the trained model
 inference:
-  conf_thres: 0.3
+  conf_thres: 0.3                  # or auto, with score: presence: the best F1 of each validation's photos
   mask_thresh: 0.5
   max_det: 100
+  score: quality                   # what conf_thres cuts: quality (class probability x mask score) | class | presence

@@ -47,11 +47,11 @@ def test_compact_attention_mask_semantics():
     logits = torch.full((2, nq, 20, 20), -1.0)
     logits[:, 3, :10] = 1.0  # query 3 predicts the top half of the image
     mask = enc._build_attention_mask(hidden, logits, 1.0, grid_size=(10, 10))
-    assert mask.shape == (2, 1, n, n) and mask.dtype == torch.bool  # broadcast over heads, no dense fp32 bias
+    assert mask.shape == (2, 1, nq, n) and mask.dtype == torch.bool  # the queries' rows, broadcast over heads
     q3 = mask[0, 0, 3, start:].view(10, 10)
     assert q3[:5].all() and not q3[5:].any()        # may only attend to the patches inside its predicted mask
     assert mask[0, 0, 0, start:].all()              # an empty prediction attends to every patch (Mask2Former), not none
-    assert mask[:, 0, nq:, :].all() and mask[:, 0, :nq, :start].all()  # everything else is unrestricted
+    assert mask[:, 0, :, :start].all()              # the other tokens are unrestricted
     # probability 0 unmasks every query
     assert enc._build_attention_mask(hidden, logits, 0.0, grid_size=(10, 10)).all()
 
@@ -139,7 +139,7 @@ def test_masks_to_boxes_and_vectorised_boxes_from_masks():
     assert masks_to_norm_boxes(soft)[0].tolist() == pytest.approx([9 / 20, 6 / 20, 6 / 20, 4 / 20])
 
 
-def _chip(size=644, y=300, x=400, side=4):
+def _tiny(size=644, y=300, x=400, side=4):
     gt = torch.zeros(1, size, size)
     gt[0, y : y + side, x : x + side] = 1.0
     return gt
@@ -151,13 +151,13 @@ def _cells(gt, size=(184, 184)):
 
 
 def test_dense_matcher_assigns_a_tiny_instance_to_the_query_that_predicts_it():
-    """A 16 px chip at 644 px (~1.3 cells of the 184 grid) is matched to the query predicting it, every time. The point
-    sampler it replaces put no point inside such a chip ~60 % of the time, and then preferred an empty query."""
+    """A 16 px instance at 644 px (~1.3 cells of the 184 grid) is matched to the query predicting it, every time. The point
+    sampler it replaces put no point inside such an instance ~60 % of the time, and then preferred an empty query."""
     from eomt.loss import HungarianMatcher
 
-    gt = _chip()
+    gt = _tiny()
     logits = torch.full((1, 10, 184, 184), -8.0)
-    logits[0, 6][_cells(gt)[0]] = 8.0                          # query 6 predicts the chip
+    logits[0, 6][_cells(gt)[0]] = 8.0                          # query 6 predicts it
     logits[0, 2, :60] = 8.0                                    # query 2 predicts a large region elsewhere
     cls = torch.zeros(1, 10, 4)                                # equal class scores: the mask terms decide
     matcher = HungarianMatcher(cost_class=2.0, cost_mask=5.0, cost_dice=5.0)
@@ -168,13 +168,13 @@ def test_dense_matcher_assigns_a_tiny_instance_to_the_query_that_predicts_it():
 
 def test_dense_mask_loss_sees_a_tiny_instance():
     crit = _model().eomt.criterion
-    gt = _chip()
+    gt = _tiny()
     y = F.interpolate(gt[None], size=(184, 184), mode="area")[0, 0]
     logits = torch.full((1, 2, 184, 184), -8.0)
-    logits[0, 0] = torch.logit(y.clamp(1e-4, 1 - 1e-4))      # query 0 predicts the chip exactly; query 1 predicts nothing
+    logits[0, 0] = torch.logit(y.clamp(1e-4, 1 - 1e-4))      # query 0 predicts it exactly; query 1 predicts nothing
     hit = crit.loss_masks(logits, [gt], [(torch.tensor([0]), torch.tensor([0]))], 1.0)
     miss = crit.loss_masks(logits, [gt], [(torch.tensor([1]), torch.tensor([0]))], 1.0)
-    assert hit["loss_dice"] < miss["loss_dice"] - 0.1               # dice is dense: it always sees the chip
+    assert hit["loss_dice"] < miss["loss_dice"] - 0.1               # dice is dense: it always sees it
     again = crit.loss_masks(logits, [gt], [(torch.tensor([0]), torch.tensor([0]))], 1.0)
     assert torch.equal(again["loss_dice"], hit["loss_dice"])        # and deterministic (the BCE samples points)
 
@@ -184,7 +184,7 @@ def test_an_instance_smaller_than_a_logit_cell_is_cheaper_to_predict_than_to_mis
     area-averaged GT (0.08 per cell), dice preferred a query predicting nothing; at the GT resolution a query predicting
     a tight blob there wins. (The point-sampled BCE rarely lands on such an instance; dice carries it.)"""
     crit = _model().eomt.criterion
-    gt = _chip(y=300, x=300, side=2)                           # pixels 300-301: cells 85-86 on both axes
+    gt = _tiny(y=300, x=300, side=2)                           # pixels 300-301: cells 85-86 on both axes
     logits = torch.full((1, 2, 184, 184), -8.0)
     logits[0, 0, 85:87, 85:87] = 1.0                           # query 0 predicts the instance; query 1 predicts nothing
     hit = crit.loss_masks(logits, [gt], [(torch.tensor([0]), torch.tensor([0]))], 1.0)
@@ -200,7 +200,7 @@ def test_checkpoints_of_dropped_matcher_options_still_load(tmp_path):
 
 
 def test_iou_aware_class_targets_reduce_to_the_weighted_ce_and_follow_mask_quality():
-    crit = _model().eomt.criterion
+    crit = _model(loss_weights={"iou_aware_cls": True}).eomt.criterion  # the (1 + IoU) / 2 target, without MAL
     assert crit.iou_aware_cls and not _model(loss_weights={"iou_aware_cls": False}).eomt.criterion.iou_aware_cls
     g = torch.Generator().manual_seed(0)
     logits = torch.randn(2, 5, NC + 1, generator=g)
@@ -262,10 +262,10 @@ def test_mask_quality_head_learns_the_matched_iou_and_scores_the_masks(tmp_path)
 
 
 def test_attribute_gate_keeps_a_tiny_instance():
-    """The IoU gate compares at the GT's resolution: a predicted 4 px chip passes (nearest-shrinking the GT erased it)."""
+    """The IoU gate compares at the GT's resolution: a predicted 4 px instance passes (shrinking the GT erased it)."""
     from eomt.aux_cls import gate_indices
 
-    gt = 0.8 * _chip(y=298, x=298, side=2)   # soft, as training masks are; between the pixels a 644 -> 184 "nearest" reads
+    gt = 0.8 * _tiny(y=298, x=298, side=2)   # soft, as training masks are; between the pixels a 644 -> 184 "nearest" reads
     logits = torch.full((1, 3, 184, 184), -8.0)
     logits[0, 1][_cells(gt)[0]] = 8.0
     out = {"masks_queries_logits": logits, "class_queries_logits": torch.zeros(1, 3, 4)}
@@ -338,6 +338,130 @@ def test_train_with_the_new_architecture_then_resume_keeps_it(tmp_path):
     assert back.fpn_scales is None and back.eomt.quality_head is None
 
 
+def _hf_eomt(folder, patch=16, side=8, queries=200, nc=7):
+    """A trained EoMT in Hugging Face's format (its key names, a config of its own), with random weights."""
+    from safetensors.torch import save_file
+
+    from eomt.config import build_eomt_config
+    from eomt.model import EoMTEncoder
+
+    torch.manual_seed(1)
+    cfg = build_eomt_config("s", nc=nc, image_size=14 * side)
+    cfg.patch_size, cfg.image_size, cfg.num_queries = patch, patch * side, queries
+    state = {k: v.clone() for k, v in EoMTEncoder(cfg).state_dict().items()}
+    folder.mkdir()
+    save_file({**state, "attn_mask_probs": torch.ones(3)}, str(folder / "model.safetensors"))
+    return state
+
+
+def test_a_new_model_starts_from_a_trained_eomt(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from eomt.engine.train import check_train, train
+    from eomt.model import load_eomt_weights, load_pretrained
+
+    src = _hf_eomt(tmp_path / "coco")
+    kw = dict(fpn_scales=(2.0, 1.0, 0.5), detail_branch={"width": 32})
+    m, fresh = _model(**kw), _model(**kw).eomt.state_dict()  # 140 px: a 10 x 10 grid of 14 px patches
+    got = load_pretrained(m, str(tmp_path / "coco"), verbose=False)
+    new = m.eomt.state_dict()
+    same = {k for k in new if k in src and new[k].shape == src[k].shape and torch.equal(new[k], src[k])}
+    resized = {"embeddings.position_embeddings.weight", "embeddings.patch_embeddings.projection.weight"}
+    part = {"query.weight"}  # the size has 100 queries: the first ones
+    own = {k for k in new if torch.equal(new[k], fresh[k])}
+    assert {k for k in new if k.startswith(("layers.", "layernorm.", "mask_head.", "upscale_block."))} <= same
+    assert not (resized | part) & (same | own) and torch.equal(new["query.weight"], src["query.weight"][:100])
+    assert all(k in own for k in new if k.startswith(("class_predictor.", "fpn.", "detail_branch.", "quality_head.")))
+    assert got["interpolated"] == 2 and got["matched"] + got["fresh"] == len(new)
+    # a 14 px patch gives the token that the source gives to the same patch enlarged to its 16 px
+    x, proj = torch.randn(4, 3, 14, 14), "embeddings.patch_embeddings.projection."
+    big = F.interpolate(x, size=(16, 16), mode="bilinear", align_corners=False)
+    want = F.conv2d(big, src[proj + "weight"], src[proj + "bias"])
+    assert torch.allclose(F.conv2d(x, new[proj + "weight"], new[proj + "bias"]), want, atol=1e-5)
+    # more queries than the source has: the rest are fresh
+    few = _hf_eomt(tmp_path / "few", patch=14, side=10, queries=60)
+    m = _model()
+    load_eomt_weights(m, str(tmp_path / "few"), verbose=False)
+    q = m.eomt.query.weight
+    assert torch.equal(q[:60], few["query.weight"]) and torch.equal(q[60:], fresh["query.weight"][60:])
+    # fewer upscale blocks than it: its first ones; a shape of another model is still an error
+    m = _model(num_upscale_blocks=1)
+    load_eomt_weights(m, str(tmp_path / "coco"), verbose=False)
+    assert torch.equal(m.eomt.upscale_block.block[0].conv1.weight, src["upscale_block.block.0.conv1.weight"])
+    (tmp_path / "wide").mkdir()
+    save_file({"query.weight": torch.zeros(200, 768)}, str(tmp_path / "wide" / "model.safetensors"))
+    with pytest.raises(ValueError, match="not an EoMT of size 's'"):
+        load_eomt_weights(m, str(tmp_path / "wide"))
+    # a run says where it started from, a folder by its whole path (a relative one reads as a Hub repository)
+    monkeypatch.chdir(tmp_path)
+    kw = {**_quick(tmp_path, name="c", optim={"warmup_steps": (1, 1), "lr0": 1e-12, "ema": False}), "pretrained": "./coco"}
+    back = load_model(train(epochs=1, **kw)["last"], device="cpu")
+    assert torch.allclose(back.eomt.mask_head.fc1.weight, src["mask_head.fc1.weight"], atol=1e-6)
+    recorded = yaml.safe_load((tmp_path / "runs" / "c" / "args.yaml").read_text())["pretrained"]
+    assert recorded == str((tmp_path / "coco").resolve())
+    with pytest.raises(ValueError, match="pretrained='cocoo'"):
+        check_train(**{**kw, "pretrained": "cocoo"})
+
+
+@pytest.mark.parametrize("family", ["instance", "detect"])
+def test_a_new_model_starts_from_coco_unless_told_otherwise(tmp_path, monkeypatch, family):
+    import eomt.model as model_module
+    from eomt import EoMT
+    from eomt.engine.train import check_train, train
+
+    src = _hf_eomt(tmp_path / "coco")
+    monkeypatch.setitem(model_module.COCO_WEIGHTS, "s", str(tmp_path / "coco"))  # nothing is downloaded
+    dino = []
+    monkeypatch.setattr(model_module, "load_dinov2_backbone", lambda m, **kw: dino.append(m))
+    first = src["layers.0.attention.q_proj.weight"]
+    m = EoMT("s", device="cpu", nc=3, imgsz=140, family=family).model
+    assert torch.equal(m.eomt.layers[0].attention.q_proj.weight, first) and not dino
+    kw = _quick(tmp_path, name=family, family=family, optim={"warmup_steps": (1, 1), "lr0": 1e-12, "ema": False})
+    del kw["pretrained"]
+    assert check_train(**{k: v for k, v in kw.items() if k != "device"})["pretrained"] == "coco"
+    back = load_model(train(epochs=1, **kw)["last"], device="cpu")
+    assert torch.allclose(back.eomt.layers[0].attention.q_proj.weight, first, atol=1e-6) and not dino
+    assert yaml.safe_load((tmp_path / "runs" / family / "args.yaml").read_text())["pretrained"] == "coco"
+    # true is the DINOv2 backbone, as before
+    m = EoMT("s", device="cpu", nc=3, imgsz=140, family=family, pretrained=True).model
+    assert len(dino) == 1 and not torch.equal(m.eomt.layers[0].attention.q_proj.weight, first)
+
+
+def test_a_larger_patch_makes_the_same_tokens_from_a_finer_photo(tmp_path):
+    """``model.patch_size=21`` at 1.5 times the input: a warm start from a 14 px checkpoint begins as that model, each
+    token the one of its patch reduced to 14 px; the run and its checkpoint keep the size."""
+    from test_rect import _data
+
+    from eomt.engine.train import check_train, train
+
+    images, ann = (str(p) for p in _data(tmp_path / "data"))
+    kw = dict(train_images=images, train_json=ann, val_images=images, val_json=ann, size="s", batch=2, nominal_batch=2,
+              workers=0, device="cpu", amp=False, seed=0, pretrained=False, project=str(tmp_path / "runs"),
+              optim={"warmup_steps": (1, 1), "lr0": 1e-12, "ema": False})
+    small = train(**kw, epochs=1, imgsz=112, name="p14")["last"]
+    fine = dict(imgsz=168, rect=True, init_weights=small, model={"patch_size": 21})
+    big = train(**kw, **fine, epochs=2, stop_after_epochs=1, name="p21")["last"]
+    a, b = load_model(small, device="cpu"), load_model(big, device="cpu")
+    assert (a.patch_size, b.patch_size, b.image_size, b.rect) == (14, 21, 168, True)
+    proj, wa, wb = "eomt.embeddings.patch_embeddings.projection.", a.state_dict(), b.state_dict()
+    assert wa.keys() == wb.keys() and all(torch.allclose(wb[k], v, atol=1e-6) for k, v in wa.items() if k != proj + "weight")
+    x = torch.randn(4, 3, 21, 21)
+    reduced = F.interpolate(x, size=(14, 14), mode="bilinear", align_corners=False, antialias=True)
+    assert torch.allclose(F.conv2d(x, wb[proj + "weight"], wb[proj + "bias"]),
+                          F.conv2d(reduced, wa[proj + "weight"], wa[proj + "bias"]), atol=1e-5)
+    assert b.eomt.embeddings.positions((6, 8)).shape[-2] == 48  # 126 x 168 px: 6 x 8 patches of 21 px
+    with torch.no_grad():
+        assert b(torch.randn(1, 3, 126, 168))["masks_queries_logits"].shape[-2:] == (48, 64)  # 8 times the patch grid
+    r = train(**{**kw, "seed": None}, epochs=2, resume=big)["last"]  # goes on with it
+    assert torch.load(r, weights_only=True)["patch_size"] == 21
+    for bad, msg in (({**fine, "imgsz": 112}, "imgsz 112: not divisible by 21.*105 or 126"), ({"imgsz": 650}, "by 14"),
+                     ({"init_weights": big, "imgsz": 182}, "imgsz 182: not divisible by 21"),
+                     ({**fine, "val": {"imgsz": 644}}, "val.imgsz 644: not divisible by 21")):
+        with pytest.raises(ValueError, match=msg):
+            check_train(**kw, epochs=1, **bad)
+    assert check_train(**kw, epochs=1, init_weights=big, imgsz=189)["imgsz"] == 189
+
+
 def test_predict_image_amp_flag(tmp_path):
     from eomt.engine.predict import _amp_dtype, predict_image
 
@@ -366,8 +490,8 @@ def test_stop_after_epochs_truncates_a_run_but_keeps_its_schedule(tmp_path):
 
 
 def test_last_pt_is_written_before_validation_and_resume_keeps_the_best(tmp_path, monkeypatch):
-    """A crash in validation (a stalled read) costs only the validation: the epoch is in last.pt. And a resumed run
-    never overwrites best.pt with a worse epoch: the best so far is read from best.pt too."""
+    """A crash in validation (a stalled read) costs nothing: the epoch is in last.pt, and the resume validates it. And a
+    resumed run never overwrites best.pt with a worse epoch: the best so far is read from best.pt too."""
     import sys
 
     from eomt.engine.train import train
@@ -380,12 +504,25 @@ def test_last_pt_is_written_before_validation_and_resume_keeps_the_best(tmp_path
     with pytest.raises(RuntimeError, match="stalled"):
         train(epochs=3, **kw)
     assert torch.load(last, weights_only=True)["epoch"] == 0
-    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": 0.7})
+    scores = iter([0.6, 0.7])  # of epoch 0, whose validation was cut short, and of epoch 1
+    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": next(scores)})
     assert train(epochs=3, stop_after_epochs=2, resume=str(last), **{**kw, "seed": None})["best_metric"] == 0.7
-    assert torch.load(last, weights_only=True)["best_metric"] < 0.7     # last.pt was written before epoch 1's validation
+    assert torch.load(last, weights_only=True)["best_metric"] == 0.6    # last.pt was written before epoch 1's validation
     monkeypatch.setattr(mod, "evaluate", lambda *a, **k: {"segm/mAP": 0.5})
     res = train(epochs=3, resume=str(last), **{**kw, "seed": None})
     assert res["best_metric"] == 0.7 and torch.load(res["best"], weights_only=True)["best_metric"] == 0.7
+
+
+def test_a_resume_by_another_best_key_goes_on_from_what_best_pt_scored_by_it(tmp_path):
+    from eomt.engine.train import _best_so_far
+
+    best, last = tmp_path / "best.pt", {"best_key": "segm/mAP", "best_metric": 0.6, "metrics": {"val/photo/f1": 0.9}}
+    assert _best_so_far(last, best, "segm/mAP") == 0.6 and _best_so_far(last, best, "photo/f1") == float("-inf")
+    torch.save({"best_key": "segm/mAP", "best_metric": 0.7,
+                "metrics": {"val/segm/mAP": 0.7, "val/photo/f1": 0.4, "val/aux_acc/kind": float("nan")}}, best)
+    assert _best_so_far(last, best, "segm/mAP") == 0.7  # the newer of the two
+    assert _best_so_far(last, best, "photo/f1") == 0.4  # not 0.7, which is of another metric
+    assert _best_so_far(last, best, "aux_acc/kind") == _best_so_far(last, best, "subject/f1") == float("-inf")
 
 
 def test_save_epochs_keeps_the_ema_weights_of_chosen_epochs(tmp_path, monkeypatch):
@@ -491,6 +628,11 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
     assert out["optim"]["lr0"] == 5e-5 and out["val"]["interval"] == 2 and out["init_weights"] is None
     assert out["imgsz"] == 644  # resolved as train() would: the default size
     assert not (tmp_path / "runs").exists()                                  # nothing written
+    # the `model` section, as train() takes it (the start first, or as `model` when it is a size or a checkpoint)
+    assert check_train(path, "s", model={"class_weight": 3.0})["model"]["class_weight"] == 3.0
+    assert check_train(path)["size"] == "l"
+    with pytest.raises(ValueError, match="unknown keys"):
+        check_train(path, "s", model={"class_wait": 3.0})
     with pytest.raises(ValueError, match="unknown keys"):
         check_train(_run_yaml(tmp_path / "a", optim={"lr00": 1}), model="s")
     with pytest.raises(ValueError, match="cannot set"):
@@ -509,6 +651,12 @@ def test_check_train_checks_a_run_without_training_it(tmp_path):
         check_train(_run_yaml(tmp_path / "c", model={"detail_upscale": True, "num_upscale_blocks": 3}), model="s")
     with pytest.raises(ValueError, match="must include 2.0"):
         check_train(_run_yaml(tmp_path / "d", model={"detail_fine": True, "fpn_scales": None}), model="s")
+    for key in ("photo/f1", "segm/mAP50", "aux_acc/kind"):  # a head's metric: train() checks it, with the train data
+        assert check_train(path, model="s", val={"best_key": key})["val"]["best_key"] == key
+    with pytest.raises(ValueError, match="not a validation metric of this run .the nearest: segm/mAP"):
+        check_train(path, model="s", val={"best_key": "segn/mAP"})
+    with pytest.raises(ValueError, match="no subject has two val photos"):
+        check_train(path, model="s", val={"best_key": "subject/f1"})
 
 
 def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
@@ -521,3 +669,66 @@ def test_check_train_reads_the_start_checkpoint_from_the_yaml(tmp_path):
     path = _run_yaml(tmp_path / "b", train={"epochs": 2, "init_weights": str(ck)})
     out = check_train(path)
     assert out["init_weights"] == str(ck) and out["imgsz"] is None  # a warm start without one: the checkpoint's
+
+
+def test_the_points_of_the_mask_loss_around_each_object():
+    """``near_points``: that share of the BCE's points falls in each object's box at twice its size; at 0 the draws are
+    those of before."""
+    from eomt.loss import GtMasks, uncertain_points
+
+    masks = torch.zeros(3, 100, 200)
+    masks[0, 40:50, 100:104] = 1  # 4 x 10 px: 4 px or more around it
+    masks[1, :80, 20:180] = 0.3  # past the borders: cut there
+    boxes = GtMasks(masks).around
+    want = torch.tensor([[96 / 200, 35 / 100, 108 / 200, 55 / 100], [0, 0, 1, 1]])
+    torch.testing.assert_close(boxes[:2], want)
+    assert (boxes[2] >= 0).all() and (boxes[2] <= 1).all()  # an empty mask
+    logits = torch.randn(3, 1, 25, 50)
+    draw = lambda **kw: (torch.manual_seed(0), uncertain_points(logits, 4000, **kw))[1]  # noqa: E731
+    inside = lambda p: ((p[0] >= want[0, :2]) & (p[0] <= want[0, 2:])).all(-1).float().mean()  # noqa: E731
+    plain, near = draw(), draw(boxes=boxes, near=0.25)
+    assert torch.equal(plain, draw(boxes=boxes)) and plain.shape == near.shape == (3, 4000, 2)
+    assert inside(plain) < 0.03 and 0.2 < inside(near) < 0.35  # the box is 1.2 % of the photo
+    assert near.min() >= 0 and near.max() <= 1
+
+    def bce(near_points):
+        crit = _model(loss_weights={"near_points": near_points}).eomt.criterion
+        torch.manual_seed(0)
+        pred = torch.full((1, 5, 56, 56), -8.0)
+        pred[0, 2, 20:23, 20:23] = 8.0
+        gt = torch.zeros(1, 224, 224)
+        gt[0, 80:92, 84:96] = 1  # a small object, its mask one cell off
+        at = [(torch.tensor([2]), torch.tensor([0]))]
+        return crit.loss_masks(pred, [gt], at, 1)
+
+    off, on = bce(0.0), bce(0.25)
+    assert on["loss_mask"] > 5 * off["loss_mask"] > 0 and torch.equal(on["loss_dice"], off["loss_dice"])
+
+
+@pytest.mark.parametrize("family", ["instance", "detect"])
+def test_class_scale_weighs_the_class_loss_and_not_the_matching(family):
+    """``class_scale``: the class loss of every prediction times that, with the same matching (``class_weight`` counts in
+    it too)."""
+    x = torch.randn(1, 3, IMGSZ, IMGSZ)
+    classes = [torch.tensor([0, 1])]
+    if family == "detect":
+        target = {"box_labels": [torch.tensor([[0.3, 0.3, 0.2, 0.2], [0.7, 0.6, 0.3, 0.1]])]}
+    else:
+        masks = torch.zeros(2, IMGSZ, IMGSZ)
+        masks[0, 10:40, 10:40] = masks[1, 60:90, 20:100] = 1
+        target = {"mask_labels": [masks]}
+
+    def run(scale):
+        torch.manual_seed(0)
+        m = build_model("s", nc=NC, imgsz=IMGSZ, family=family, loss_weights={"class_scale": scale}).train()
+        parts, get_loss = [], m.eomt.get_loss
+        m.eomt.get_loss = lambda d: (parts.append({k: v.detach() for k, v in d.items()}), get_loss(d))[1]
+        torch.manual_seed(1)  # the same points of the mask loss
+        return m(x, class_labels=classes, **target), parts
+
+    (one, parts), (four, scaled) = run(1.0), run(4.0)
+    assert len(parts) == len(scaled) > 1
+    for a, b in zip(parts, scaled):
+        assert set(a) == set(b) and all(torch.allclose(b[k], a[k] * (4 if "cross_entropy" in k else 1)) for k in a)
+    assert four["loss"] > one["loss"]
+    assert all(torch.equal(i, j) for p, q in zip(one["indices"], four["indices"]) for i, j in zip(p, q))

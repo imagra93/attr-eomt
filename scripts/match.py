@@ -15,15 +15,17 @@ import argparse
 from pathlib import Path
 
 from eomt import EoMT
+from eomt.config import SCORES
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("weights", help="Checkpoint .pt or a run/weights folder.")
     p.add_argument("source", help="Folder of photos of one subject (or a parent, with --each-subdir).")
     p.add_argument("--each-subdir", action="store_true", help="Every subfolder of source is one subject.")
     p.add_argument("--out", default="runs/match", help="Output folder.")
     p.add_argument("--conf", type=float, default=None, help="Confidence threshold (default: the checkpoint's).")
+    p.add_argument("--score", choices=SCORES, default=None, help="What --conf cuts (default: the checkpoint's).")
     p.add_argument("--sim-thres", type=float, default=None, help="Cosine floor of a link (default: the calibrated one).")
     p.add_argument("--group-by", default="auto",
                    help="Gate keys, comma-separated ('class' and attribute heads; 'none': no gate; default: calibrated).")
@@ -32,15 +34,15 @@ def main() -> None:
     p.add_argument("--fill", action="store_true",
                    help="Top the last group up with the photos before it (5 photos at 4 a time: 4 and 4, not 4 + 1).")
     p.add_argument("--device", default="auto")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     gate = args.group_by
     gate = "auto" if gate == "auto" else None if gate.lower() in ("", "none", "off") else tuple(gate.split(","))
     model = EoMT(args.weights, device=args.device)
     src = Path(args.source)
     subjects = sorted(d for d in src.iterdir() if d.is_dir()) if args.each_subdir else [src]
     for folder in subjects:
-        model.match(folder, plot=not args.no_plot, save=args.out, conf_thres=args.conf, sim_thres=args.sim_thres,
-                    group_by=gate, link_mode=args.links, fill=args.fill)
+        model.match(folder, plot=not args.no_plot, save=args.out, conf_thres=args.conf, score=args.score,
+                    sim_thres=args.sim_thres, group_by=gate, link_mode=args.links, fill=args.fill)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ class Tiny(torch.nn.Module):
         return {"class_queries_logits": torch.full((n, 4, 3), 10.0, dtype=x.dtype),
                 "masks_queries_logits": torch.ones(n, 4, 8, 8, dtype=x.dtype),
                 "query_embed": torch.ones(n, 4, 6, dtype=x.dtype),
-                "aux_queries_logits": {"severity": torch.full((n, 4, 2), 2.0, dtype=x.dtype)},
+                "aux_queries_logits": {"grade": torch.full((n, 4, 2), 2.0, dtype=x.dtype)},
                 "by": "pytorch", "kw": kw}
 
 
@@ -53,7 +53,7 @@ class FakeEngine(torch.nn.Module):
         return {"class_queries_logits": torch.full((n, 4, 3), 10.0 + self.state["shift"], dtype=x.dtype),
                 "masks_queries_logits": torch.full((n, 4, 8, 8), 1.0 + self.state["mask_shift"], dtype=x.dtype),
                 "query_embed": torch.ones(n, 4, 6, dtype=x.dtype),
-                "aux_queries_logits": {"severity": torch.full((n, 4, 2), 2.0 + self.state["aux_shift"], dtype=x.dtype)},
+                "aux_queries_logits": {"grade": torch.full((n, 4, 2), 2.0 + self.state["aux_shift"], dtype=x.dtype)},
                 "by": "engine", "dtype": x.dtype, "autocast": torch.is_autocast_enabled("cpu")}
 
 
@@ -372,6 +372,79 @@ def test_the_plan_of_tta_tiles_and_scales():
         EngineShape(644), trt.SplitShape(644, max_batch=4, opt_batch=4, head_batch=0, set_sizes=(2, 3, 4))]
 
 
+def test_a_model_of_rectangular_inputs_has_an_engine_per_shape(fake, tmp_path):
+    from eomt.preprocess import make_preprocess_meta, rect_inputs
+
+    net = Tiny()
+    net.rect = True
+    shapes = [EngineShape((504, 644)), EngineShape((364, 644)), EngineShape((644, 504)), EngineShape(644)]
+    assert plan(net, 644) == shapes and [str(s) for s in shapes] == ["644x504px x1", "644x364px x1", "504x644px x1", "644px x1"]
+    assert len(plan(net, 644, batch=8)) == 8
+    tta = plan(net, 644, tta=TTAConfig.resolve(True, False))  # the 1.5x pass too
+    assert tta[:4] == shapes and EngineShape((728, 966)) in tta and EngineShape(966) in tta
+    install(net, plan(net, 644), cache_dir=tmp_path)
+    photos = [(483, 644), (300, 644), (644, 362), (644, 644), (500, 644)]  # their content at 644 px
+    metas = [make_preprocess_meta(True, hw, 644) for hw in photos]
+    groups = {tuple(x.shape[-2:]): (idx, net(x)["by"]) for idx, x, _ in rect_inputs(torch.zeros(5, 3, 644, 644), metas, net)
+              for x in x.split(1)}
+    assert groups == {(504, 644): ([0, 4], "engine"), (364, 644): ([1], "engine"), (644, 504): ([2], "engine"),
+                      (644, 644): ([3], "engine")}  # the 9:16 photo in the 3:4 engine
+    uninstall(net)
+    assert [tuple(x.shape[-2:]) for _, x, _ in rect_inputs(torch.zeros(1, 3, 644, 644), metas[2:3], net)] == [(644, 364)]
+
+
+def test_the_photos_of_a_set_each_take_the_engine_of_their_shape(monkeypatch, tmp_path):
+    """A model of rectangular inputs with cross-view attention: the ViT below the queries in an engine per shape, one photo
+    at a time, whatever the set's size; a shape without an engine, and the rest of the pass, in PyTorch."""
+    from eomt import build_model
+    from eomt.engine.predict import predict_set
+
+    torch.manual_seed(0)
+    net = build_model("s", nc=2, imgsz=112, xview={"max_views": 4}, matcher={}).eval()
+    net.init_xview()
+    net.rect, ran = True, []
+    canvases = [(84, 112), (112, 84), 112]
+    shapes = plan(net, 112, set_sizes=(2, 3, 4))
+    assert shapes == [*(EngineShape(c) for c in canvases), *(EngineShape(c, trunk=True) for c in canvases)]
+    assert [str(s) for s in shapes[3:]] == ["112x84px in a set", "84x112px in a set", "112px in a set"]
+    with pytest.raises(ValueError):
+        EngineShape(112, max_batch=2, trunk=True)
+
+    def compile(module, **kw):  # noqa: A001 - the "engine": the float16 module itself
+        name = type(module).__name__
+
+        def engine(x):
+            ran.append((name, x.dtype, tuple(x.shape)))
+            return module(x)
+        return engine
+
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(
+        compile=compile, Input=lambda **kw: kw, __version__=torch.__version__))
+    monkeypatch.setattr(trt, "available", lambda device: (True, ""))
+    x, own = torch.randn(4, 3, 112, 112), [(84, 112), (112, 84), (84, 112), (112, 56)]
+    ids = torch.zeros(4, dtype=torch.long)
+    with torch.no_grad():
+        want = net(x, set_ids=ids, canvas=own)
+        report = install(net, shapes, cache_dir=tmp_path)
+        assert len(report["engines"]) == 6 and not report["refused"] and not report["failed"], report
+        ran.clear()
+        got = net(x, set_ids=ids, canvas=own)
+        assert ran == [("_Trunk", torch.float16, (1, 3, *hw)) for hw in ((84, 112), (84, 112), (112, 84))]  # none of 112 x 56
+        assert report["passes"] == {"tensorrt": 1, "pytorch": 0}
+        assert engine_gap(want, got) < trt.MAX_GAP and trt.mask_gap(want, got) < trt.MAX_MASK_GAP
+        assert got["masks_queries_logits"].dtype == want["masks_queries_logits"].dtype
+        net(x[:1], set_ids=ids[:1], canvas=own[3:])  # no engine of its shape: PyTorch
+        assert report["passes"] == {"tensorrt": 1, "pytorch": 1}
+        ran.clear()
+        photo = torch.zeros(90, 120, 3, dtype=torch.uint8).numpy()
+        predict_set(net, [photo], device="cpu", imgsz=112)  # a photo alone: the whole model's engine
+        predict_set(net, [photo, photo.transpose(1, 0, 2)], device="cpu", imgsz=112)
+        assert [(name, shape[-2:]) for name, _, shape in ran] == [
+            ("EoMTModel", (84, 112)), ("_Trunk", (84, 112)), ("_Trunk", (112, 84))]
+    uninstall(net)
+    assert "forward" not in vars(net)
+
+
 def test_the_gap_is_the_class_logits_share_and_nan_when_not_finite():
     ref = {"class_queries_logits": torch.full((1, 4, 3), 10.0), "masks_queries_logits": torch.zeros(1, 4, 8, 8)}
     out = {"class_queries_logits": torch.full((1, 4, 3), 10.5), "masks_queries_logits": torch.zeros(1, 4, 8, 8)}
@@ -410,16 +483,19 @@ def test_a_tensorrt_that_builds_wrong_engines_is_not_used(monkeypatch):
 FPN = (2.0, 1.0, 0.5)
 #: 3.1's architecture, and 3.2.0's pixel-detail branch with its fine level, 368 px guided mask and deformable attention
 ARCHS = [None, {"width": 16, "fine": True, "upscale": True, "deform": True}]
+#: and the detect family, its boxes read from maps
+FAMILIES = [*((db, "instance") for db in ARCHS), ({"width": 16, "fine": True, "upscale": False, "deform": True}, "detect")]
+GEOMETRY = {"instance": "masks_queries_logits", "detect": "pred_boxes"}
 
 
-def _live(detail_branch):
+def _live(detail_branch, family="instance"):
     """A small multiview model whose zero-started parts are live (open cross-view gates, a branch off its zero start),
     so a converter that got them wrong would show."""
     from eomt.model import build_model
 
     torch.manual_seed(0)
     m = build_model("s", nc=5, imgsz=224, fpn_scales=FPN, detail_branch=detail_branch, num_upscale_blocks=2,
-                    xview={"max_views": 3}, matcher={}).eval()
+                    xview={"max_views": 3}, matcher={}, family=family, box_maps=family == "detect").eval()
     m.init_xview()
     with torch.no_grad():
         for blk in m.eomt.xview:
@@ -462,40 +538,52 @@ def test_real_engines_agree_with_pytorch(tmp_path, db):
     assert one["masks_queries_logits"].shape[-1] == 224 // 14 * (8 if db else 4)  # the 368 guided mask: 8x the grid
 
 
-@pytest.mark.parametrize("db", ARCHS)
-def test_trunk_then_head_is_the_whole_forward(db):
-    model = _live(db)
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_trunk_then_head_is_the_whole_forward(db, family):
+    model = _live(db, family)
     x = torch.randn(3, 3, 224, 224)
     with torch.no_grad():
         whole = model(x, one_set=True)
         split = model(x, one_set=True, trunk=model.eomt.encode_trunk(x))
-    for k in ("class_queries_logits", "masks_queries_logits"):
+    for k in ("class_queries_logits", GEOMETRY[family]):
         assert torch.equal(whole[k], split[k])
 
 
-@pytest.mark.parametrize("db", ARCHS)
-def test_a_photo_alone_in_its_set_is_the_plain_call(db):
-    model = _live(db)  # what lets the plain engines take such calls
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_a_photo_alone_in_its_set_is_the_plain_call(db, family):
+    model = _live(db, family)  # what lets the plain engines take such calls
     x = torch.randn(3, 3, 224, 224)
     with torch.no_grad():
         alone, plain = model(x, set_ids=torch.arange(3)), model(x)
         one = (model(x[:1]), model(x[:1], one_set=True), model(x[:1], set_ids=torch.zeros(1, dtype=torch.long)))
-    for k in ("class_queries_logits", "masks_queries_logits"):
+    for k in ("class_queries_logits", GEOMETRY[family]):
         assert torch.equal(alone[k], plain[k])
         assert torch.equal(one[0][k], one[1][k]) and torch.equal(one[0][k], one[2][k])
 
 
-@pytest.mark.parametrize("db", ARCHS)
-def test_one_set_is_set_ids_all_equal(db):
-    model = _live(db)
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_one_set_is_set_ids_all_equal(db, family):
+    model = _live(db, family)
     for n in (1, 2, 3):
         x = torch.randn(n, 3, 224, 224)
         with torch.no_grad():
             a, b = model(x, one_set=True), model(x, set_ids=torch.zeros(n, dtype=torch.long))
-        for k in ("class_queries_logits", "masks_queries_logits"):
+        for k in ("class_queries_logits", GEOMETRY[family]):
             assert torch.equal(a[k], b[k])
     with torch.no_grad():  # the gates are open: a set differs from its photos alone
         assert not torch.equal(model(x, one_set=True)["class_queries_logits"], model(x)["class_queries_logits"])
+
+
+@pytest.mark.parametrize("one_set", [False, True])
+def test_the_box_model_exports(one_set):
+    """What an engine is built from (``torch.export``), which takes no branch on a value: the same boxes come out of it."""
+    model = _live(*FAMILIES[-1])
+    net = trt._OneSet(model) if one_set else model
+    x = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        ref, out = net(x), torch.export.export(net, (x,)).module()(x)
+    for k in ("class_queries_logits", "pred_boxes", "quality_logits"):
+        assert torch.allclose(ref[k], out[k], atol=1e-4), k
 
 
 def test_cross_view_pool_ceil_mode_only_when_it_matters():
@@ -507,3 +595,23 @@ def test_cross_view_pool_ceil_mode_only_when_it_matters():
     with torch.no_grad():
         out = model(torch.randn(2, 3, 238, 238), one_set=True)
     assert torch.isfinite(out["class_queries_logits"]).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("torch_tensorrt") is None,
+                    reason="needs a GPU and torch-tensorrt")
+def test_real_trunk_engines_of_a_set_in_its_own_shapes(tmp_path):
+    ok, why = trt.available("cuda")
+    if not ok:
+        pytest.skip(why)
+    model = _live(ARCHS[1]).cuda()
+    x, ids, canvas = torch.randn(3, 3, 224, 224, device="cuda"), torch.zeros(3, dtype=torch.long), [(168, 224), (224, 168), (224, 224)]
+    low = copy.deepcopy(model).half()
+    with torch.no_grad():
+        ref = low(x.half(), set_ids=ids, canvas=canvas)
+        report = install(model, [EngineShape(c, trunk=True) for c in canvas], cache_dir=tmp_path)
+        assert len(report["engines"]) == 3 and not report["refused"], report
+        with torch.autocast("cuda", torch.bfloat16):
+            out = model(x, set_ids=ids, canvas=canvas)
+    assert report["passes"] == {"tensorrt": 1, "pytorch": 0}
+    assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
+    assert trt.other_gap(ref, out) < trt.MAX_OTHER_GAP

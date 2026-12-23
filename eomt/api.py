@@ -2,7 +2,7 @@
 
     from eomt import EoMT
 
-    model = EoMT("l")                               # a new large model (DINOv2 backbone)
+    model = EoMT("l")                               # a new large model (from EoMT trained on COCO)
     model.train(data="run.yaml")                    # the run config: data, attribute heads, settings
     model = EoMT("runs/train/eomt-l")               # a trained run (everything read from its checkpoint)
     model.val()                                     # on its own validation data
@@ -16,14 +16,15 @@ The class is a thin layer over the engine functions (:mod:`eomt.engine`); the ne
 from __future__ import annotations
 
 import os
+import re
 import warnings
 from pathlib import Path
 
 from ._log import LOG
-from .config import INFERENCE_DEFAULTS, SIZES
+from .config import AUTO, INFERENCE_DEFAULTS, SIZES, check_score
 from .data import CocoValImages, load_data_config
-from .device import resolve_device
-from .model import build_model, load_dinov2_backbone
+from .device import compile_error, resolve_device
+from .model import build_model, check_pretrained, load_pretrained
 from .serialization import (
     download_from_hub,
     format_summary,
@@ -53,12 +54,16 @@ _PRIVATE_RUN_KEYS = ("train_images", "train_json", "val_images", "val_json", "pr
 
 
 def _public_meta(meta: dict | None) -> dict:
-    """``model.meta`` without the run's local paths and provenance, and without the metrics per value of an image field
-    (their names hold the field's values): what a checkpoint published on the Hub carries."""
-    meta = dict(meta or {})
+    """``model.meta`` without the run's local paths and provenance (nor those of an average's checkpoints), and without the
+    metrics per value of an image field (their names hold the field's values): what a checkpoint published on the Hub
+    carries."""
+    meta = {k: v for k, v in (meta or {}).items() if k != "averaged"}
     rc = meta.get("run_config")
     if isinstance(rc, dict):
         rc = {k: v for k, v in rc.items() if k not in _PRIVATE_RUN_KEYS}
+        start = rc.get("pretrained")
+        if isinstance(start, str) and start not in ("dinov2", "coco") and not re.fullmatch(r"[\w.-]+/[\w.-]+", start):
+            del rc["pretrained"]  # a folder, not a Hub repository
         if isinstance(rc.get("multiview"), dict):
             rc["multiview"] = {k: v for k, v in rc["multiview"].items() if k != "val_sets"}
         meta["run_config"] = rc
@@ -80,7 +85,9 @@ def _looks_like_checkpoint(spec: str | Path) -> bool:
 def _inference_kw(model, **given) -> dict:
     """Each setting as the call gives it, else as the checkpoint saved it, else :data:`INFERENCE_DEFAULTS`."""
     saved = getattr(model, "inference", None) or {}
-    return {k: given[k] if given.get(k) is not None else saved.get(k, d) for k, d in INFERENCE_DEFAULTS.items()}
+    kw = {k: given[k] if given.get(k) is not None else saved.get(k, d) for k, d in INFERENCE_DEFAULTS.items()}
+    check_score(kw["score"])
+    return kw
 
 
 def _resolve_imgsz(imgsz: int | None, model) -> int:
@@ -106,18 +113,20 @@ def _resolve_data(data: str | Path, *, autodownload: bool = True) -> dict:
     return load_data_config(yaml_path, autodownload=autodownload)
 
 
-def _train_kwargs(data: str | Path, kw: dict, *, ckpt: str | None, resume: bool, size: str, device: str,
-                  pretrained: bool, autodownload: bool = True) -> dict:
+def _train_kwargs(data: str | Path | None, kw: dict, *, ckpt: str | None, resume: bool, size: str, device: str,
+                  pretrained: bool | str, autodownload: bool = True) -> dict:
     """The keywords of :func:`eomt.engine.train.train` for ``EoMT(...).train(data, resume=resume, **kw)``: the run
     config's, beaten by ``kw`` (a section given as a mapping merged over the YAML's key by key), and the model's
     checkpoint as the start of the run."""
+    if data is None and resume:
+        raise ValueError("a resume takes the run config its run was trained with (the data and the settings are read from "
+                         "it, not from the checkpoint): train('run.yaml', resume=True), --data run.yaml")
+    data = "coco" if data is None else data
     cfg = _resolve_data(data, autodownload=autodownload)
     if not (cfg["train_images"] and cfg["train_json"]):
         raise ValueError(f"dataset {data!r} has no train split (train_images / train_json).")
     hp = dict(cfg["train"])
     yaml_init = hp.pop("init_weights", None)
-    if resume:  # re-seeding a resumed run would replay its first epoch's shuffle
-        hp.pop("seed", None)
     hp.update({k: v for k, v in kw.items() if k not in _SECTIONS})
     for key in _SECTIONS:
         yaml_v, code_v = cfg.get(key), kw.get(key)
@@ -134,21 +143,24 @@ def _train_kwargs(data: str | Path, kw: dict, *, ckpt: str | None, resume: bool,
             "val_json": cfg["val_json"], "size": size, "device": device, **hp}
 
 
-def check_train(data: str | Path = "coco", *, model: str | Path = "l", resume: bool = False, **kw) -> dict:
-    """Check a training run as ``EoMT(model).train(data, resume=resume, **kw)`` would start it, without training,
+def check_train(data: str | Path | None = None, start: str | Path = "l", *, resume: bool = False, **kw) -> dict:
+    """Check a training run as ``EoMT(start).train(data, resume=resume, **kw)`` would start it, without training,
     without a GPU and without loading the model: the run config (its sections, their keys and values), the keywords,
     and the files the run reads (the data, the checkpoint it starts from, the fixed validation sets). Nothing is
     downloaded. Raises on the first problem, else returns the run's settings
-    (:func:`eomt.engine.train.check_train`)."""
+    (:func:`eomt.engine.train.check_train`). ``model="s"`` (a size or a checkpoint) says the start too; ``model`` as a
+    mapping is the settings section of that name, as in ``train``."""
     from .engine.train import check_train as _check
 
-    ckpt = str(model) if isinstance(model, (str, Path)) and _looks_like_checkpoint(model) else None
-    if ckpt is None and str(model) not in SIZES:
-        raise ValueError(f"{model!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
+    if isinstance(kw.get("model"), (str, Path)):
+        start = kw.pop("model")
+    ckpt = str(start) if _looks_like_checkpoint(start) else None
+    if ckpt is None and str(start) not in SIZES:
+        raise ValueError(f"{start!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
     if resume and ckpt is None:
-        raise ValueError("resume=True continues the run of a checkpoint: check_train(data, model='<run>/weights/last.pt')")
-    kwargs = _train_kwargs(data, kw, ckpt=ckpt, resume=resume, size="l" if ckpt else str(model), device="cpu",
-                           pretrained=True, autodownload=False)
+        raise ValueError("resume=True continues the run of a checkpoint: check_train(data, '<run>/weights/last.pt')")
+    kwargs = _train_kwargs(data, kw, ckpt=ckpt, resume=resume, size="l" if ckpt else str(start), device="cpu",
+                           pretrained="coco", autodownload=False)
     kwargs.pop("device")
     if ckpt is not None:
         kwargs.pop("size")  # the run takes it from the checkpoint
@@ -158,9 +170,10 @@ def check_train(data: str | Path = "coco", *, model: str | Path = "l", resume: b
 class EoMT:
     """An EoMT model with ``train`` / ``val`` / ``predict`` / ``match``.
 
-    Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model with a pretrained DINOv2 backbone and
-    randomly initialised heads) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the
-    size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
+    Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model that starts from EoMT trained on COCO, all but
+    its classes, or with ``pretrained=True`` from the DINOv2 backbone alone: :func:`eomt.model.load_pretrained`) or a
+    checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the size, classes, input size,
+    attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
     (``last.pt``) EMA weights instead of its raw ones.
 
     ``tensorrt`` compiles a checkpoint's model as it loads (:meth:`compile`), in any form a service keeps the setting
@@ -168,8 +181,9 @@ class EoMT:
     says the same, so a service turns TensorRT on from its environment alone. ``tensorrt=False`` keeps PyTorch.
     """
 
-    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool = True, ema: bool = False,
-                 tensorrt=None, **build_kwargs):
+    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool | str = "coco",
+                 ema: bool = False, tensorrt=None, **build_kwargs):
+        check_pretrained(pretrained)
         self.device = device
         self._ckpt: str | None = None
         self._pretrained = pretrained
@@ -183,7 +197,7 @@ class EoMT:
             raise ValueError("ema=True loads a trainer state's EMA weights: give a checkpoint, not a size")
         elif str(model) in SIZES:
             self.size = str(model)
-            self._model = None  # built lazily (no wasted DINOv2 load before train())
+            self._model = None  # built lazily (no wasted load of its start before train())
         else:
             raise ValueError(f"{model!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
 
@@ -195,7 +209,7 @@ class EoMT:
         "owner/eomt-l-coco")``. ``revision`` pins a branch, tag or commit; ``filename`` selects the checkpoint;
         ``tensorrt`` as in the constructor."""
         self = cls.__new__(cls)
-        self.device, self._pretrained, self._build_kwargs = device, True, {}
+        self.device, self._pretrained, self._build_kwargs = device, "coco", {}
         self._model = load_model(download_from_hub(f"hf://{repo_id}/{filename}", revision=revision), device=device)
         self._ckpt = f"hf://{repo_id}/{filename}"
         self.size = self._model.size
@@ -249,21 +263,21 @@ class EoMT:
         if self._model is None:
             self._model = build_model(self.size, **self._build_kwargs)
             if self._pretrained:
-                load_dinov2_backbone(self._model)
+                load_pretrained(self._model, self._pretrained)
             self._model = self._model.to(resolve_device(self.device)).eval()
         return self._model
 
     # ------------------------------------------------------------------ train
-    def train(self, data: str | Path = "coco", *, resume: bool = False, **kw) -> dict:
+    def train(self, data: str | Path | None = None, *, resume: bool = False, **kw) -> dict:
         """Train on a COCO-format dataset (:func:`eomt.engine.train.train`).
 
-        ``data`` is a run config YAML (or ``"coco"``: COCO 2017, downloaded on first use into ``$EOMT_DATASETS/coco``,
-        else ``./datasets/coco``): the data paths and the settings sections. Keywords beat it: a
+        ``data`` is a run config YAML (or ``"coco"``, a new run's default: COCO 2017, downloaded on first use into
+        ``$EOMT_DATASETS/coco``, else ``./datasets/coco``): the data paths and the settings sections. Keywords beat it: a
         top-level keyword (``epochs``, ``batch``, ...) replaces the YAML's ``train`` value, and a section given as a mapping
         (``optim={"lr0": 5e-5}``) is merged over the YAML's section key by key. A model loaded from a checkpoint is
-        warm-started from it (weights only, a new run), or with ``resume=True`` continues that run (its ``last.pt``).
-        Returns the engine's result dict and loads the best weights into this object. :func:`check_train` checks the
-        same run without training it.
+        warm-started from it (weights only, a new run), or with ``resume=True`` continues that run (its ``last.pt``), with
+        the ``data`` it was trained with. Returns the engine's result dict and loads the best weights into this object.
+        :func:`check_train` checks the same run without training it.
         """
         from .engine.train import train as _train
 
@@ -295,15 +309,20 @@ class EoMT:
     def val(self, data: str | Path | None = None, *, batch: int = 4, workers: int = 4, conf_thres: float = 0.0,
             max_det: int = 100, imgsz: int | None = None, augment: bool | dict = False, tiles: bool | int | dict = False,
             attributes: bool = True, multiview: bool | dict = False, run: str | Path | None = None,
-            sets_file: str | Path | None = None, group_by: str | list[str] | None = None) -> dict:
+            sets_file: str | Path | None = None, group_by: str | list[str] | None = None,
+            score: str = "quality") -> dict:
         """Evaluate on a validation split, returning COCO metrics (``segm/*`` and ``bbox/*``; ``bbox/*`` only for the
         detect family) and, for a model with attribute heads, ``aux_acc/<head>`` (accuracy) and ``aux_mae/<head>``
-        (regression heads, real units), scored on the same predictions as the mAP.
+        (regression heads, real units), scored on the same predictions as the mAP: over the instances that a detection of
+        their class finds. The columns of these names in ``metrics.csv`` are close, not equal: a training scores the
+        queries it matches to the instances.
 
         ``data``: a run config YAML (or ``"coco"``); by default the validation data of the run that trained this model
         (or of ``run``). ``imgsz`` overrides the input size (any multiple of 14). ``augment`` / ``tiles`` evaluate
-        with test-time augmentation / tiled inference (instance family, see :mod:`eomt.tta`). ``group_by`` (an image
-        field) adds the mAP per value of the field.
+        with test-time augmentation / tiled inference (see :mod:`eomt.tta`). ``group_by`` (an image
+        field) adds the mAP per value of the field. ``score``: what the detections are ranked by
+        (:data:`~eomt.config.SCORES`); ``"quality"`` whatever the checkpoint's ``inference`` says, as a
+        training run validates, so that the numbers compare with its ``metrics.csv``.
 
         ``multiview=True`` runs the validation of a multi-view post-training as the trainer runs it, with the same keys
         as its ``metrics.csv`` (without ``val/``): the photos one by one and the sets of photos of each subject, from
@@ -311,7 +330,7 @@ class EoMT:
         its checkpoints) scores this model as that run validated its own; ``sets_file`` (a run's ``val_sets.json``)
         fixes the sets, so that two models, or two versions of a dataset, are scored on the same sets.
         """
-        from .engine.validate import evaluate, evaluate_detection
+        from .engine.validate import evaluate
 
         model = self.model
         rc = self._run_config(run)
@@ -322,6 +341,9 @@ class EoMT:
             val_images, val_json = rc.get("val_images"), rc.get("val_json")
         if not (val_images and val_json):
             raise ValueError("no validation data: pass data=<run config YAML> (the checkpoint records none)")
+        if check_score(score) != "quality" and multiview:
+            raise ValueError("val(score=...): the photos one by one (the sets of a multi-view "
+                             "validation are scored as the trainer scores them)")
         if multiview:
             return self._val_sets(rc, multiview, val_images, val_json, batch=batch, workers=workers,
                                   conf_thres=conf_thres, max_det=max_det, imgsz=imgsz, sets_file=sets_file,
@@ -330,13 +352,9 @@ class EoMT:
         val_ds = CocoValImages(val_images, val_json, imgsz=_resolve_imgsz(imgsz, model), letterbox=lb,
                                mean=model.pixel_mean, std=model.pixel_std, attributes=attributes)
         dev = next(model.parameters()).device
-        if model.family == "detect":
-            return evaluate_detection(model, val_ds, device=dev, batch_size=batch, num_workers=workers,
-                                      conf_thres=conf_thres, max_det=max_det, amp=True, augment=augment, tiles=tiles,
-                                      group_by=group_by)
         return evaluate(model, val_ds, device=dev, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
                         max_det=max_det, amp=True, augment=augment, tiles=tiles, group_by=group_by,
-                        attributes=attributes)
+                        attributes=attributes, score=score)
 
     def _val_sets(self, rc: dict, multiview, val_images, val_json, *, batch, workers, conf_thres, max_det, imgsz,
                   sets_file, group_by) -> dict:
@@ -362,15 +380,19 @@ class EoMT:
         parts = build_val_parts(val_images=val_images, val_json=val_json,
                                 imgsz=imgsz or (rc.get("val") or {}).get("imgsz") or int(model.image_size),
                                 aug_cfg=AugConfig.resolve(rc.get("aug") if isinstance(rc.get("aug"), dict) else None),
-                                aux=(model.aux_specs, probe._attr_id_maps), sets=mv.sets,
-                                fixed=CocoSubjectSets.read_sets(fixed) if fixed else None)
+                                aux=(model.aux_specs, probe._attr_id_maps), sets=mv.sets, is_detect=model.family == "detect",
+                                fixed=CocoSubjectSets.read_sets(fixed) if fixed else None,
+                                rect=model.rect, patch_size=model.patch_size)
         aux = rc.get("aux") or {}
-        link_conf = (rc.get("inference") or {}).get("conf_thres", _inference_kw(model)["conf_thres"])
+        link = {**_inference_kw(model),
+                **{k: v for k, v in (rc.get("inference") or {}).items() if v not in (None, AUTO)}}
         metrics, _ = validate_parts(
             model, parts, device=next(model.parameters()).device, batch=batch, workers=workers, conf_thres=conf_thres,
+            is_detect=model.family == "detect",
             max_det=max_det, amp=True, aux_iou_gate=float(aux.get("iou_gate", 0.5)),
             aux_class_gate=bool(aux.get("class_gate", True)),
-            link_group_by=list(validate_group_by(mv.gate, model.aux_specs)) or None, link_conf=float(link_conf),
+            link_group_by=list(validate_group_by(mv.gate, model.aux_specs)) or None,
+            link_conf=float(link["conf_thres"]), link_score=link["score"],
             thres=model.match_thres, group_by=group_by if group_by is not None else (rc.get("val") or {}).get("group_by"),
         )
         return metrics
@@ -378,15 +400,18 @@ class EoMT:
     # ---------------------------------------------------------------- predict
     def predict(self, source, *, plot: bool = False, save: str | None = "runs/predict",
                 conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
-                imgsz: int | None = None, batch: int = 8, stream: bool = False, amp: bool | str = "auto",
-                augment: bool | dict = False, tiles: bool | int | dict = False, subject: bool = False,
-                fill: bool = False, **draw):
+                score: str | None = None, imgsz: int | None = None, batch: int = 8, stream: bool = False,
+                amp: bool | str = "auto", augment: bool | dict = False, tiles: bool | int | dict = False,
+                subject: bool = False, fill: bool = False, **draw):
         """Run inference on ``source``: an image file, a folder, a list of files, a PIL image, an RGB ``(H, W, 3)`` uint8
         array or a list of them (:func:`eomt.engine.predict.predict`): one result dict per image, on the CPU
         (``boxes`` / ``scores`` / ``classes`` / ``masks`` and, with attribute heads, ``aux`` / ``aux_values``), or a
         generator of them with ``stream=True``. ``batch`` photos per forward pass, in bf16 where the GPU has it.
-        ``conf_thres`` / ``max_det`` / ``mask_thresh`` left out are the checkpoint's (its run config's ``inference``),
-        else :data:`~eomt.config.INFERENCE_DEFAULTS`; ``imgsz`` the trained size. ``plot=True`` renders every image
+        ``conf_thres`` / ``max_det`` / ``mask_thresh`` / ``score`` left out are the checkpoint's (its run config's
+        ``inference``), else :data:`~eomt.config.INFERENCE_DEFAULTS`; ``imgsz`` the trained size. ``score`` is what
+        ``conf_thres`` cuts and the detections are ranked by (:data:`~eomt.config.SCORES`): ``"quality"``, the class
+        probability times the mask score; ``"class"``, the class probability alone; ``"presence"``, how likely the object
+        is there whatever its mask (a detect model's is the class probability). ``plot=True`` renders every image
         under ``save``; ``augment`` / ``tiles`` add test-time augmentation / tiled inference; ``subject=True`` predicts
         the photos of each subject together (a model post-trained with ``multiview``): ``source`` holds one subject's
         photos, or a subfolder per subject; ``fill`` tops a subject's last group up with the photos before it (5 photos
@@ -395,16 +420,17 @@ class EoMT:
         from .engine.predict import predict as _predict
 
         return _predict(self.model, source, plot=plot, save=save,
-                        **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh),
+                        **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
+                                        score=score),
                         imgsz=_resolve_imgsz(imgsz, self.model), batch=batch, stream=stream, amp=amp, augment=augment,
                         tiles=tiles, subject=subject, fill=fill, **draw)
 
     # ------------------------------------------------------------------ match
     def match(self, source: str | Path, *, plot: bool = True, save: str | None = "runs/match",
               conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
-              imgsz: int | None = None, amp: bool | str = "auto", groups: list[list[int]] | None = None,
-              group_by: tuple[str, ...] | str | None = "auto", sim_thres: float | None = None, fill: bool = False,
-              **draw) -> dict:
+              score: str | None = None, imgsz: int | None = None, amp: bool | str = "auto",
+              groups: list[list[int]] | None = None, group_by: tuple[str, ...] | str | None = "auto",
+              sim_thres: float | None = None, fill: bool = False, **draw) -> dict:
         """Which detections across the photos of one subject (a folder) are the same physical instance
         (:func:`eomt.engine.match.match`): one identity per instance, with its members, fused attributes and values.
 
@@ -415,12 +441,14 @@ class EoMT:
         ``group_by`` override them. A cross-view model predicts the photos together, its ``max_views`` at a time
         (``groups`` chooses them, and may repeat a photo as context, e.g. :func:`eomt.engine.predict.similar_groups`;
         ``fill`` tops the default last group up instead of leaving it short). With ``plot``, a grid of the photos
-        colored by identity and a JSON summary are written under ``save``.
+        colored by identity and a JSON summary are written under ``save``. ``conf_thres`` / ``max_det`` /
+        ``mask_thresh`` / ``score`` as in :meth:`predict`.
         """
         from .engine.match import match as _match
 
         return _match(self.model, str(source), plot=plot, save=save,
-                      **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh),
+                      **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
+                                      score=score),
                       imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, groups=groups, group_by=group_by,
                       sim_thres=sim_thres, fill=fill, **draw)
 
@@ -452,8 +480,9 @@ class EoMT:
             state, size=m.size, nc=m.nc, imgsz=m.image_size, names=m.names, task=m.family, aux_heads=m.aux_specs,
             aux_head_arch=m.aux_head_arch, letterbox=bool(getattr(m, "preprocess_letterbox", True)),
             loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
-            norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, xview=m.xview_cfg,
+            norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, rect=m.rect or None, xview=m.xview_cfg,
             matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
+            box_maps=getattr(m, "box_maps", False) or None,
             link_group_by=list(m.link_group_by) if m.link_group_by else None,
             inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
         )
@@ -477,11 +506,16 @@ class EoMT:
         torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
 
         A service gives the same arguments from its config or environment instead: ``EoMT(path, tensorrt=...)`` or
-        ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model."""
-        if backend != "tensorrt":
-            raise ValueError(f"backend {backend!r}: only 'tensorrt'")
-        from .engine.predict import max_views
-        from .engine.tensorrt import MAX_GAP, MAX_MASK_GAP, install, plan
+        ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model.
+
+        ``backend="torch"`` puts the model's blocks through ``torch.compile`` instead
+        (:meth:`~eomt.model.EoMTModel.compile_blocks`): nothing to install, a smaller gain, the precision of before.
+        It runs those passes once, so the compilation (seconds for each kind) is done here and not at the first photos;
+        any other pass compiles when it comes. Returns the passes run and the seconds they took."""
+        if backend not in ("tensorrt", "torch"):
+            raise ValueError(f"backend {backend!r}: 'tensorrt' or 'torch'")
+        from .engine.predict import max_views, warm_up
+        from .engine.tensorrt import MAX_GAP, MAX_MASK_GAP, EngineShape, install, plan
         from .tta import TTAConfig
 
         m = self.model
@@ -490,16 +524,26 @@ class EoMT:
         set_sizes = tuple(range(2, max_views(m) + 1)) if sets is True else tuple(sets or ())
         if not getattr(m, "xview_cfg", None):  # a single-photo model: no sets to build for
             set_sizes = ()
+        if backend == "torch":
+            self.uncompile()
+            error = compile_error(next(m.parameters()).device)
+            if error is not None:
+                LOG.warning(f"[compile] torch.compile does not work here ({error}): the model runs as before")
+                return {"passes": [], "build_s": 0.0}
+            m.compile_blocks()
+            return warm_up(m, [*plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side),
+                               *(EngineShape(size // m.patch_size * m.patch_size, set_size=k) for k in set_sizes)])
         return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
                        cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
                        max_mask_gap=MAX_MASK_GAP if max_mask_gap is None else max_mask_gap)
 
     def uncompile(self) -> None:
-        """Back to PyTorch for every pass (the engines are released)."""
+        """Back to plain PyTorch for every pass (the engines are released)."""
         from .engine.tensorrt import uninstall
 
         if self._model is not None:
             uninstall(self._model)
+            self._model.uncompile_blocks()
 
     # ------------------------------------------------------------------- info
     def info(self, *, verbose: bool = True) -> dict:
