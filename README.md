@@ -20,8 +20,8 @@ from it, and tells which objects are the same in the other photos of the same su
   <img src="https://raw.githubusercontent.com/imagra93/attr-eomt/main/site/assets/what.webp" alt="Segment: a mask and a class for every object, from masks or boxes and classes. Read attributes: any number per object, categories or real numbers, from the attributes of the objects that have them. Link across photos: photos of one subject are read together and each object keeps one identity, from subject_id and instance_id." width="100%">
 </picture>
 
-It is [EoMT](https://arxiv.org/abs/2503.19108) (CVPR 2025) on a DINOv2 backbone, written from scratch under Apache-2.0: the
-weights you train are yours to release.
+It is [EoMT](https://arxiv.org/abs/2503.19108) (CVPR 2025) on a DINOv2 backbone, under Apache-2.0: the weights you train are
+yours to release.
 
 ## Quick start
 
@@ -271,13 +271,13 @@ inference: {conf_thres: 0.3}             # saved with the model: defaults of pre
 
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
-| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `init_weights`, `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`) |
-| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `iou_aware_cls`, `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), the attribute heads' shape |
+| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `imgsz_mix` (`{966: 0.33}`: a third of the batches at that size), `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `pretrained` (what a new model starts from: DINOv2, or `coco` for EoMT trained on COCO), `init_weights`, `balance` (`0.2`: more often the photos with a class that fewer than 20 % of them show), `compile` (`torch.compile` on a GPU, on), `recompute_masks` (less memory, about 10 % slower), `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`), `save_minutes` (30: `last.pt` is written within an epoch too) |
+| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `patch_size` (the pixels of a ViT token, 14: with 21 at `imgsz` 966 that branch sees a finer photo at the cost of 644 px), `iou_aware_cls`, `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), `mal_gamma` (DEIM's MAL as the class loss), `near_points` (the share of the mask loss's points drawn around the objects, for small ones), the attribute heads' shape |
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
-| `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default) |
+| `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default); `ignore_px` leaves out of the loss the instances that come out of a crop under that many px; `multi_until` (0.5) is the share of the epochs with mosaic, copy-paste and mixup, when they are on |
 | `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `photo/f1`, `subject/f1`, ...) |
-| `multiview` | a post-training on photos of one subject (`MultiviewConfig`, below) |
+| `multiview` | a post-training on photos of one subject (`MultiviewConfig`, [below](#training-on-several-photos)); also `trunk` (cross-view attention in the ViT blocks before the queries too), `match_rel_pos` (relative positions in the set matcher, on) and `match_deep` (its loss on every layer) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
 
 </details>
@@ -419,8 +419,8 @@ Groups may share photos: a photo in several groups is predicted in the first and
 4 + 1), and `similar_groups` groups the photos by what they show, so that metadata saying where a photo was taken is
 not needed. It compares one or several descriptions of each photo, averaged with weights: e.g. how much of each class
 a first model finds in it, and its appearance, the mean final patch token over the photo (the letterbox padding left
-out) that every forward returns (`photo_embed`). Two close-ups of one part stay together even when the first model
-reads one of them on the wrong side:
+out) that every forward returns (`photo_embed`). Two close-ups of one object stay together even when the first model
+takes one of them for something else:
 
 ```python
 import torch
@@ -509,9 +509,9 @@ python scripts/average.py mixed.pt runs/fine:0.5 runs/post:0.5 --calibrate
 python scripts/average.py mixed.pt runs/post:0.5 runs/new:0.5 --alone
 ```
 
-What only the last model has stays in the average: attribute heads, the multi-view parts of a
-post-training. `--alone` leaves the multi-view parts out: a post-training on sets then averages with any model of its
-start, in any order.
+In Python it is `eomt.average_checkpoints`. What only the last model has stays in the average: attribute heads, the
+multi-view parts of a post-training. `--alone` leaves the multi-view parts out: a post-training on sets then averages with
+any model of its start, in any order.
 
 </details>
 
@@ -568,8 +568,8 @@ Every validation counts that decision too: `photo/{f1,precision,recall}` is how 
 (the class and the categorical attributes of its instances) are found, whatever their masks, at the `presence` threshold
 of the best F1, `photo/conf`. `val: {best_key: photo/f1}` keeps the best epoch by it, and
 `inference: {score: presence, conf_thres: auto}` saves that threshold with the weights of each epoch, so that `predict()`
-uses it (`subject/conf` when `best_key` is `subject/f1`): the best one depends on the model and its loss, from 0.65 to 0.86
-for five models of the same objects.
+uses it (`subject/conf` when `best_key` is `subject/f1`): the best one depends on the model and its loss, and can differ by
+0.2 between two models of the same objects.
 When the validation photos say their subject (`subject_id`), `subject/{f1,precision,recall,conf}` is the same of each
 subject with its photos predicted one by one: every label once, at the score of the photo that shows it best. It is the
 number for an application that lists what a subject has (`best_key: subject/f1`).
@@ -670,7 +670,8 @@ reach the newest.
 A checkpoint is a self-describing `torch.save` dict: the weights plus everything needed to rebuild and run the model
 (size, classes, attribute heads, input size and preprocessing, link calibration, inference settings, the run). It loads
 with `weights_only=True`, so loading one never runs code. Checkpoints of earlier versions are upgraded on load
-(`eomt.migrate_checkpoint`). `scripts/info.py <ckpt>` prints one.
+(`eomt.migrate_checkpoint`). The other way round it does not work: 3.2.0 and earlier stop at a checkpoint of 3.3.0
+(`unknown loss_weights keys`), so upgrade first where the model is served. `scripts/info.py <ckpt>` prints one.
 
 ## Command line
 
@@ -681,9 +682,11 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | `scripts/predict.py` | predict and render images (`--subject`, `--tiles`, `--batch`) |
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`) |
 | `scripts/export.py` | a bf16 copy of a checkpoint |
-| `scripts/average.py` | the average of several checkpoints' weights (`WEIGHTS:SHARE`, `--calibrate`) |
+| `scripts/average.py` | the average of several checkpoints' weights (`WEIGHTS:SHARE`, `--calibrate`, `--alone`) |
 | `scripts/info.py` | a checkpoint's metadata |
 | `scripts/bench.py` | time and GPU memory of training and inference by photos per batch or set (`step`, `infer`, `views`) |
+| `scripts/tensorrt_check.py` | a checkpoint's TensorRT engines on your photos: the same outputs as PyTorch, and how much faster |
+| `scripts/push_to_hub.py` | upload a checkpoint to the Hugging Face Hub, for `EoMT.from_pretrained` |
 
 ---
 
@@ -695,4 +698,6 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 
 ## License
 
-Apache-2.0. EoMT and DINOv2-with-registers are Apache-2.0 too.
+Apache-2.0. It builds on [EoMT](https://github.com/tue-mps/eomt) (MIT), on Hugging Face's implementation of it and on
+DINOv2 with registers (both Apache-2.0), credited in [NOTICE](https://github.com/imagra93/attr-eomt/blob/main/NOTICE). The
+COCO weights that `pretrained: coco` downloads are EoMT's (MIT).
