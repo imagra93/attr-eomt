@@ -595,6 +595,7 @@ model = EoMT("runs/train/photos")
 video = model.track("video.mp4", plot=True)             # a file (pip install "attr-eomt[track]"), a folder or any frames
 for r in video:
     r["track_ids"], r["boxes"], r["classes"], r["scores"], r["masks"], r.get("aux")
+model.track("video.mp4", whole=True)                    # a video that is over: seen to its end before the first result
 video.inventory()                                       # what the video has, one row an object: name, score, attributes, frames
 tracker = model.tracker()                               # or live, a frame at a time
 result = tracker(frame)                                 # tracker.reset() before another video
@@ -611,18 +612,25 @@ missed it counts as 0 (unless it had left, for half a window or more), and it is
 no longer hides an object, and a mark that one frame hardly sees and the next ones do not, such as a reflection that slides
 over a surface, never shows. On two real models, not trained on video, and one real video of 230 frames at `conf_thres: 0.5`:
 with one of large objects, those that went and came back within 10 frames were 24 -> 10; with one of small marks, on a thing
-that has none, 6 false objects were 1, and none in `inventory()`, whose score is by all the frames of the object. On made-up
-clips with known objects:
+that has none, 6 false objects were 1, and none in `inventory()`, whose score is by all the frames of the object.
 
-| `window` 1 -> 8 | F1 by frame | flicker | F1 of `inventory()` |
-|---|---|---|---|
-| Small marks, a slow camera | 37.6 -> 38.5 | 7.1 -> 5.8 | 32.9 -> 38.9 |
-| Small marks, 4 frames a view | 40.4 -> 40.9 | 14.4 -> 11.7 | 31.3 -> 38.5 |
-| Large objects, a slow camera | 83.3 -> 83.2 | 3.0 -> 1.8 | 82.2 -> 83.3 |
-| Large objects, 4 frames a view | 86.4 -> 84.2 | 7.5 -> 8.2 | 78.6 -> 84.7 |
+A video that is over can be judged by all of it: `track("video.mp4", whole=True)` sees it to its end first, and then each frame
+shows what the video has. An object shows from its first frame, with the same number, score and attributes in all of them, and
+also where it was hardly found between two frames that are sure of it; what the end of the video says it was not shows in
+none (the false objects of that video: 0). On made-up clips with known objects:
 
-The price: an object that the model is not sure of is shown some frames late, and with a few frames a second that is much of
-what they last (the last row): there, `window=4`, or 1: each frame by its own score.
+| | F1 by frame, each by its own | `window=8` | `whole=True` | flicker, in the same order |
+|---|---|---|---|---|
+| Small marks, a slow camera | 37.7 | 38.7 | **39.2** | 6.9 / 5.6 / 5.1 |
+| Small marks, in to one and to another, 60 frames | 41.5 | 42.4 | **43.3** | 7.6 / 6.6 / 6.2 |
+| Small marks, the same in 16 frames | 40.4 | 40.9 | **41.9** | 14.4 / 11.7 / 11.1 |
+| Large objects, a slow camera | 83.6 | 82.6 | 83.6 | 2.8 / 2.7 / 1.3 |
+| Large objects, in to one and to another, 16 frames | 86.4 | 84.2 | 85.4 | 7.5 / 8.2 / 5.0 |
+
+The F1 of `inventory()`, against listing whatever a frame showed, went from 28-33 to 38-39 % with the small marks and from
+79-82 to 83-85 % with the large objects: it lists fewer that are not there (with the small marks, 34-42 % of its rows are
+right, for 19-28 %). The price of the window: an object that the model is not sure of is shown some frames late, and with a few
+frames a second that is much of what they last (the last row): there, `window=4`, or 1: each frame by its own score.
 
 An attribute is of the object and not of the frame, so `aux` is what all the frames so far say of it (`average=False`: this
 frame's alone). Which side of its subject a part is on shows from afar and not in a close-up: past 4x of zoom, 27 % of those

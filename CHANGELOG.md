@@ -15,6 +15,8 @@ less. Everything else computes what it did.
   - What a frame shows is what the last ones say together: the score of an object is the mean of its last 8 (`window`; 1: each
     frame's own). It blinks less, and what only a frame saw, and was not sure of, is not shown. For a video of a few frames a
     second, `window=4` or 1.
+  - `whole=True`, for a video that is over: it is seen to its end first, and each frame shows what the video has, by the score
+    of all its frames. With a model of small marks, F1 by frame 41.5 -> 43.3 % in clips that go up to things and back.
   - `.inventory()`, of what `track()` returns or of a tracker: the objects of the video, one row for each, with a score by all
     its frames, its attributes and the frames it was in.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.

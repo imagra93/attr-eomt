@@ -333,6 +333,31 @@ def test_the_inventory_of_a_video():
         Tracker(m, window=0)
 
 
+def test_a_video_that_is_over_is_judged_by_all_its_frames():
+    here, there, mark = _mask(1, 1, 8, 8)[None], _mask(10, 10, 18, 18)[None], torch.eye(3)
+    objects = _Objects(window=4)
+    who = [objects.take([0], [0], here, mark[:1], scores=[x], sure=0.5)[1] for x in (0.4, 0.9, 0.9)]
+    who += [objects.take([1], [0], there, mark[1:2], scores=[x], sure=0.5)[1] for x in (0.8, 0.3, 0.2)]
+    objects.settle(who, 0.5)  # the second one was shown at 0.8, and the video says it was nothing
+    assert [(o.number, o.first, o.last, o.shown) for o in objects.objects] == [(0, 0, 2, 3), (None, -1, 5, 0)]
+    # the results: the same objects, scores and attributes in every frame, and the masks as they were
+    m = _model(aux_heads=[AuxHeadSpec("side", 2, {0: "l", 1: "r"})], propagate=False)
+    x, kw = Image.new("RGB", (80, 60)), dict(conf_thres=1e-4, max_det=5, window=3, verbose=False)
+    one, all_ = track(m, [x] * 4, **kw), track(m, [x] * 4, whole=True, **kw)
+    a, b = list(one), list(all_)
+    assert len(b) == 4 and len(b[0]["scores"]) == len(b[3]["scores"]) == len(all_.inventory()) > 0
+    for k, r in enumerate(b):
+        assert r["frame"] == k and torch.equal(r["scores"], b[0]["scores"]) and r["track_ids"].tolist() == b[0]["track_ids"].tolist()
+        assert torch.equal(r["aux"]["side"]["probs"], b[0]["aux"]["side"]["probs"]) and r["masks"].dtype == torch.bool
+        now = {i: k for k, i in enumerate(a[3]["track_ids"].tolist())}
+        assert any(torch.equal(r["masks"][0], a[3]["masks"][j]) for j in now.values())
+    assert [i["first"] for i in all_.inventory()] == [0] * len(b[0]["scores"]) and {i["shown"] for i in all_.inventory()} == {4}
+    with pytest.raises(ValueError, match="twice"):
+        track(m, iter([x]), whole=True, plot=True)
+    boxes = list(track(_model("detect", propagate=False), [x] * 2, whole=True, **kw))
+    assert "masks" not in boxes[0] and boxes[0]["boxes"].shape == boxes[1]["boxes"].shape
+
+
 @pytest.mark.parametrize("remembers", (True, False))
 def test_a_reset_forgets_and_a_model_of_photos_is_followed_too(remembers):
     x = Image.new("RGB", (80, 60))

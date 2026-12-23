@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Iterable
+from bisect import bisect_left
+from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import repeat
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +34,7 @@ from ..progress import progress
 from ..visualize import draw_instances
 from .distributed import shard, sum_over_processes
 from .predict import _amp_dtype, _aux_scopes, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
-from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _shape_iou, binarize_gt
+from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _shape_iou, binarize_gt, encode_masks
 
 
 #: How the finds of a frame are given to the objects of a video (:class:`_Objects`). How alike the embeddings are counts most;
@@ -46,6 +49,8 @@ _FADE = 0.9
 _LOW = 0.2
 #: How much of a score of 0 a new object starts with: at a ``conf_thres`` of 0.5, one frame at 0.75 shows it at once.
 _DOUBT = 0.5
+#: Of a video that is over (``whole``), the share of ``conf_thres`` over which a frame shows what the video has.
+_CLEAR = 0.7
 #: The overlaps are measured on masks of about this many pixels a side.
 _GRID = 320
 
@@ -182,6 +187,21 @@ class _Objects:
             numbers.append(o.number)
             scores.append(score)
         return places, numbers, scores
+
+    def settle(self, frames: list[list[int]], conf: float) -> None:
+        """The video is over: who it has is who scores ``conf`` or more by all its frames, numbered in the order of ``frames``
+        (who each frame shows, if the video has it)."""
+        for o in self.objects:
+            o.number, o.shown = None, 0
+        self.numbers = 0
+        for t, who in enumerate(frames):
+            for o in (self.objects[i] for i in who):
+                if o.number is None:
+                    if o.score(self.window, whole=True) < conf:
+                        continue
+                    o.number, o.first = self.numbers, t
+                    self.numbers += 1
+                o.shown, o.last = o.shown + 1, t
 
     def attributes(self, who: list[int], name: str, values: int) -> np.ndarray:
         """The probabilities ``(N, values)`` of an attribute of each object of ``who`` (:meth:`_Object.attribute`)."""
@@ -320,30 +340,82 @@ class Tracker:
 
     @torch.no_grad()
     def __call__(self, frame) -> dict:
+        result, keep, who = self._look(frame)
+        places, numbers, scores = self._objects.show(who, self._keep["conf_thres"])
+        keep, who = [keep[p] for p in places], [who[p] for p in places]
+        result = _to_cpu(result if len(keep) == len(result["scores"]) else _pick(result, keep))
+        return self._said(result, who, numbers, scores, self.frame - 1)
+
+    @torch.no_grad()
+    def whole(self, frames) -> Iterator[dict]:
+        """The results of a video that is over, seen to its end before the first of them: a frame shows what the video has, by
+        the score of all its frames (:meth:`inventory`'s), where it found it with ``_CLEAR`` of ``conf_thres`` or more, or with
+        less between two such frames a ``window`` apart: it did not blink. So an object shows from its first frame, and what
+        the end of the video says it was not, never; its number, score and attributes are the same in all its frames. The masks
+        wait as runs, a few MB each hundred frames."""
+        conf, seen, clear = self._keep["conf_thres"], deque(), {}
+        for t, frame in enumerate(frames):
+            result, keep, who = self._look(frame)
+            self._objects.show(who, conf)
+            result = _pick(result, keep)
+            for i, score in zip(who, result["scores"].tolist()):
+                if score >= conf * _CLEAR:
+                    clear.setdefault(i, []).append(t)
+            masks = result.pop("masks", None)
+            seen.append((_to_cpu(result), None if masks is None else (encode_masks(masks), tuple(masks.shape[1:])), who))
+
+        def shows(i: int, t: int) -> bool:
+            k = bisect_left(clear.get(i, ()), t)
+            after, before = clear.get(i, [])[k:k + 1], clear.get(i, [])[max(k - 1, 0):k]
+            return after == [t] or bool(after and before) and after[0] - before[0] <= self.window + 1
+
+        places = [[k for k, i in enumerate(who) if shows(i, t)] for t, (*_, who) in enumerate(seen)]
+        self._objects.settle([[who[k] for k in there] for there, (*_, who) in zip(places, seen)], conf)
+        for t, there in enumerate(places):
+            result, runs, who = seen.popleft()
+            there = [k for k in there if self._objects.objects[who[k]].number is not None]
+            result, who = _pick(result, there), [who[k] for k in there]
+            if runs is not None:
+                result["masks"] = _decode([runs[0][k] for k in there], runs[1])
+            objects = [self._objects.objects[i] for i in who]
+            yield self._said(result, who, [o.number for o in objects], [o.score(self.window, whole=True) for o in objects], t)
+
+    def _look(self, frame) -> tuple[dict, list[int], list[int]]:
+        """The next frame: what it finds (a result of ``predict``, on the device, the best first), the places of the finds that
+        stay and the object that each of them is."""
         model, device = self.model, next(self.model.parameters()).device
         prepared = _preprocess(model, frame, self.imgsz, bool(getattr(model, "preprocess_letterbox", True)), device)
         (_, x, metas), = rect_inputs(_stack([prepared], device), [prepared[1]], model)
         dtype = _amp_dtype(device, self._amp)
         with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
             out = type(model).forward(model, x, **({"memory": self._objects.memory} if self.remembers else {}))
-        k, at = self._keep, self.frame
+        k = self._keep
         conf = k["conf_thres"]
         result = _postprocess(model, out, 0, _size(frame), metas[0], conf if self.window == 1 else conf * _LOW, k["max_det"],
                               k["mask_thresh"], k["score"])
         queries = result["query_idx"]
-        keep, who = self._objects.take(
+        return result, *self._objects.take(
             queries.tolist(), result["classes"].tolist(), result["masks" if "masks" in result else "boxes"],
             out["query_embed"][0, queries], out.get("memory"), {n: v["probs"] for n, v in (result.get("aux") or {}).items()},
             result["scores"].tolist(), conf)
-        places, numbers, scores = self._objects.show(who, conf)
-        keep, who = [keep[p] for p in places], [who[p] for p in places]
-        result = _to_cpu(result if len(keep) == len(queries) else _pick(result, keep))
+
+    def _said(self, result: dict, who: list[int], numbers: list[int], scores: list[float], at: int) -> dict:
+        """A frame's result, on the CPU, with what is of its objects and not of the frame."""
         result["scores"] = torch.tensor(scores, dtype=result["scores"].dtype)
         result["track_ids"], result["frame"] = torch.tensor(numbers, dtype=torch.long), at
         for name, said in (result.get("aux") or {}).items() if self.average and who else ():
             probs = torch.from_numpy(self._objects.attributes(who, name, said["probs"].shape[1])).to(said["probs"].dtype)
             said["probs"], said["ids"] = probs, torch.where(said["ids"] < 0, said["ids"], probs.argmax(-1))
         return result
+
+
+def _decode(runs: list[dict], hw: tuple[int, int]) -> torch.Tensor:
+    """The boolean masks ``(N, H, W)`` of COCO runs."""
+    from pycocotools import mask as mask_utils
+
+    if not runs:
+        return torch.zeros((0, *hw), dtype=torch.bool)
+    return torch.from_numpy(np.ascontiguousarray(mask_utils.decode(runs).transpose(2, 0, 1))).bool()
 
 
 def _pick(result, keep: list[int]):
@@ -410,27 +482,35 @@ class Track:
         self._results.close()
 
 
-def track(model, source, *, plot: bool = False, save: str = "runs/track", fps: float | None = None, verbose: bool = True,
-          alpha: float = 0.35, show_scores: bool = False, **kw) -> Track:
+def track(model, source, *, plot: bool = False, save: str = "runs/track", fps: float | None = None, whole: bool = False,
+          verbose: bool = True, alpha: float = 0.35, show_scores: bool = False, **kw) -> Track:
     """Follow the objects of a video: one :class:`Tracker` result a frame, as they are asked for (:class:`Track`), and in
     the end what the video has (``.inventory()``). ``source``: a video file (needs
     OpenCV, the ``track`` extra), a folder of images or a list of them, or any iterable of frames, such as a camera's.
     ``plot``: also write ``<save>/<name>.mp4`` with each object in a colour of its own (``fps``: the video's, else 10), as
-    the results are read. ``kw``: the :class:`Tracker`'s."""
+    the results are read. ``whole``: see the video to its end first, and show in each frame what the video has
+    (:meth:`Tracker.whole`): for a file, not for a camera. ``kw``: the :class:`Tracker`'s."""
+    if whole and plot and isinstance(source, Iterator):
+        raise ValueError("track(whole=True, plot=True) goes over the frames twice: give a video file, a folder or a list")
     tracker = Tracker(model, **kw)
-    return Track(tracker, _follow(tracker, source, plot, save, fps, verbose, alpha, show_scores))
+    return Track(tracker, _follow(tracker, source, plot, save, fps, whole, verbose, alpha, show_scores))
 
 
-def _follow(tracker: Tracker, source, plot: bool, save: str, fps: float | None, verbose: bool, alpha: float, show_scores: bool):
+def _follow(tracker: Tracker, source, plot: bool, save: str, fps: float | None, whole: bool, verbose: bool, alpha: float,
+            show_scores: bool):
     """The results of :func:`track`, one a frame."""
     model = tracker.model
     frames, own = _frames(source)
+    if whole:
+        results = tracker.whole(progress(frames, desc="track", unit="frame", leave=False, disable=not verbose))
+        pairs = zip(results, _frames(source)[0] if plot else repeat(None))
+    else:
+        pairs = ((tracker(frame), frame) for frame in frames)
     names, aux = model.names, {s.name: s.names for s in model.aux_specs}
     writer = dst = None
     t0 = time.perf_counter()
     try:
-        for frame in frames:
-            result = tracker(frame)
+        for result, frame in pairs:
             if plot:
                 image = frame if isinstance(frame, Image.Image) else Image.fromarray(np.asarray(frame))
                 ids = result["track_ids"].tolist()
