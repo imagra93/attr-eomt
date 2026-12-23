@@ -460,52 +460,74 @@ class DetailBranch(nn.Module):
 
 
 class DenoisingQueries(nn.Module):
-    """Training only: queries made from the photo's own instances, each one's class and box altered, that are taught to
-    give the instance back (DN-DETR; with masks, Mask DINO). They see the photo and the model's queries and are seen by
-    nothing (:class:`Attention`, ``unseen``), so they leak no answer and the model's own predictions are the same with
-    and without them: no checkpoint to predict with keeps them.
+    """Training only: queries that start from a place of the photo, the mean of its patches over a box, and are taught what
+    is there. Half of them come from its own instances, each instance's box moved and resized at random, and give the
+    instance back without a matching (DN-DETR, Mask DINO; from the features of the place, as Co-DETR's positive queries): a
+    photo of few instances takes each of them several times. The other half come from boxes like those (of any photo of the
+    batch) where the photo has nothing annotated, and are taught "no object" (DINO's negative queries). They see the photo
+    and the model's queries and are seen by nothing (:class:`Attention`, ``unseen``), so they leak no answer and the model's
+    own predictions are the same with and without them: no checkpoint to predict with keeps them.
 
-    ``slots`` places per photo, always as many (one input shape for ``torch.compile``): a place without an instance is an
-    "empty" query, taught "no object"; of a photo with more instances, some are drawn at random. The box moves by up to
-    ``box_noise`` of half its size and changes size by up to that share; the class is another, drawn at random, with
-    probability ``class_noise``."""
+    ``slots`` places per photo, always as many (one input shape for ``torch.compile``): those that stay empty (a photo
+    without instances, no free place) take no part in the loss. A box moves by up to ``box_noise`` of half its size and
+    changes size by up to that share. ``query``: the model's queries, whose mean is what these start by adding."""
 
-    #: Sines and cosines of each box coordinate, from half a wave over the photo to one every 5 px at 644 px.
-    waves = 32
-
-    def __init__(self, config, slots: int, box_noise: float = 0.4, class_noise: float = 0.2):
+    def __init__(self, config, slots: int, query: torch.Tensor | None = None, box_noise: float = 0.4):
         super().__init__()
-        self.count, self.box_noise, self.class_noise, self.nc = int(slots), box_noise, class_noise, config.num_labels
+        self.count, self.box_noise = int(slots), box_noise
         self.register_buffer("slots", torch.tensor(self.count))  # a resumed run reads them here
-        self.classes = nn.Embedding(config.num_labels + 1, config.hidden_size)  # the last: an empty place
-        self.box = nn.Sequential(nn.Linear(4 * 2 * self.waves, config.hidden_size), _act(config.hidden_act),
-                                 nn.Linear(config.hidden_size, config.hidden_size))
+        self.token = nn.Parameter(torch.zeros(config.hidden_size) if query is None else query.detach().mean(0).clone())
 
-    def forward(self, targets: MaskTargets, class_labels: list[torch.Tensor]):
-        """``(queries (B, slots, hidden), pairs)``: ``pairs`` as a matching of the queries to ``targets``."""
-        dev, b = self.classes.weight.device, len(class_labels)
+    def forward(self, tokens: torch.Tensor, grid: tuple[int, int], targets: MaskTargets, class_labels: list[torch.Tensor],
+                ignore_masks: list[torch.Tensor | None] | None = None):
+        """``tokens`` ``(B, patches, hidden)``: the patches of ``grid`` (rows, columns) before the queries. Returns the
+        queries ``(B, slots, hidden)`` and what each is taught: ``(targets, class_labels, pairs, weights)``, the instances
+        given back as targets of their own, their matching and every query's weight in the class loss (0: empty)."""
+        dev, b, half = tokens.device, len(class_labels), self.count - self.count // 2
         with torch.no_grad():
             lo, hi = (x.float() for x in targets.all.extent)
             size = lo.new_tensor([targets.all.masks.shape[-1], targets.all.masks.shape[-2]])
-            centre, side = (lo + hi) / 2 / size, (hi - lo) / size
-            centre = centre + (2 * torch.rand_like(centre) - 1) * side / 2 * self.box_noise
-            side = side * (1 + (2 * torch.rand_like(side) - 1) * self.box_noise)
-            of_all = torch.cat([centre, side], 1).clamp(0, 1)
-            classes = torch.full((b, self.count), self.nc, device=dev)
-            boxes, real, pairs, at = torch.zeros(b, self.count, 4, device=dev), torch.zeros(b, self.count, 1, device=dev), [], 0
+            total, free = len(lo), self.count - half
+            centre, side = torch.full((b, self.count, 2), 0.5, device=dev), torch.ones(b, self.count, 2, device=dev)
+            weights, own, pairs, at = torch.zeros(b, self.count, device=dev), [], [], 0
             for i, labels in enumerate(class_labels):
                 n = len(labels)
-                which = torch.arange(n) if n <= self.count else torch.randperm(n)[:self.count].sort().values
-                which = which.to(dev, non_blocking=True)
-                m = len(which)
-                other = torch.rand(m, device=dev) < self.class_noise
-                classes[i, :m] = torch.where(other, torch.randint(0, self.nc, (m,), device=dev), labels[which])
-                boxes[i, :m], real[i, :m] = of_all[at:at + n][which], 1
-                pairs.append((torch.arange(m, device=dev), which))
+                which = torch.cat([torch.randperm(n) for _ in range(-(-half // n))])[:half] if n else torch.zeros(0).long()
+                own.append(which.to(dev, non_blocking=True))
+                pairs.append((torch.arange(len(which), device=dev),) * 2)
+                if n:
+                    of = own[-1] + at
+                    centre[i, :half], side[i, :half], weights[i, :half] = (lo + hi)[of] / 2 / size, (hi - lo)[of] / size, 1
                 at += n
-            angle = boxes[..., None] * (math.pi * 2.0 ** torch.linspace(0, 8, self.waves, device=dev))
-            waves = torch.cat([angle.sin(), angle.cos()], -1).flatten(2)
-        return self.classes(classes) + self.box(waves) * real, pairs
+            if total and free:  # boxes of the batch's instances, anywhere in the photo
+                like = torch.randint(total, (b, free), device=dev)
+                side[:, half:], weights[:, half:] = ((hi - lo) / size)[like], 1
+            side = side.clamp(min=1e-3)
+            moved = centre + (2 * torch.rand_like(centre) - 1) * side / 2 * self.box_noise
+            side = (side * (1 + (2 * torch.rand_like(side) - 1) * self.box_noise)).clamp(max=1)
+            anywhere = side / 2 + torch.rand_like(centre) * (1 - side)
+            centre = torch.cat([moved[:, :half], anywhere[:, half:]], 1)
+            cells = side.new_tensor([grid[1], grid[0]])
+            first, last = (centre - side / 2).clamp(0, 1) * cells, (centre + side / 2).clamp(0, 1) * cells
+            over = []  # how much of each column, then row, of patches each box covers, as shares of the box
+            for axis, patches in enumerate((grid[1], grid[0])):
+                edge = torch.arange(patches, device=dev, dtype=side.dtype)
+                part = (torch.minimum(last[..., axis, None], edge + 1) - torch.maximum(first[..., axis, None], edge)).clamp(min=0)
+                over.append(part / part.sum(-1, keepdim=True).clamp(min=1e-6))
+            columns, rows = over
+            if total and free:  # one that touches an instance, or what is neither an instance nor background, stays empty
+                taken = []
+                for i, masks in enumerate(targets.labels):
+                    here = masks.float().amax(0) if len(masks) else masks.new_zeros(masks.shape[-2:], dtype=torch.float32)
+                    ignored = ignore_masks[i] if ignore_masks is not None else None
+                    taken.append(here if ignored is None else torch.maximum(here, ignored.to(here)))
+                taken = F.interpolate(torch.stack(taken)[:, None].to(dev), size=grid, mode="area")[:, 0]
+                share = torch.einsum("bqr,brc,bqc->bq", rows[:, half:], taken, columns[:, half:])
+                weights[:, half:] *= share <= 0.01
+        content = torch.einsum("bqr,brcd->bqcd", rows.to(tokens.dtype), tokens.unflatten(1, grid))
+        content = (content * columns.to(tokens.dtype)[..., None]).sum(2)
+        back = MaskTargets([m[k.to(m.device)] for m, k in zip(targets.labels, own)])
+        return content + self.token.to(tokens.dtype), (back, [c[k] for c, k in zip(class_labels, own)], pairs, weights)
 
 
 class MaskHead(nn.Module):
@@ -976,9 +998,11 @@ class EoMTEncoder(nn.Module):
     # --- loss plumbing (mirrors HF get_loss_dict / get_loss) ----------------
 
     def get_loss_dict(self, masks_queries_logits, class_queries_logits, mask_labels, class_labels,
-                      pred_quality=None, ignore_masks=None, neg_weight=None, indices=None):
+                      pred_quality=None, ignore_masks=None, neg_weight=None, indices=None, class_weights=None):
         """Weighted loss terms of one prediction layer, and its query->target matching (``indices``: already made)."""
         extra = {"indices": indices}
+        if class_weights is not None:
+            extra["class_weights"] = class_weights
         if pred_quality is not None:
             extra["pred_quality"] = pred_quality
         if self.family != "detect" and (ignore_masks is not None or neg_weight is not None):
@@ -1114,10 +1138,9 @@ class EoMTEncoder(nn.Module):
         training = self.training and geom_labels is not None
 
         targets = geom_labels if is_detect or not training else MaskTargets(geom_labels)
-        noisy, noisy_pairs, extra = None, None, 0
+        noisy, taught, extra = None, None, 0
         if self.denoise is not None and training and not sets and canvas is None:
-            noisy, noisy_pairs = self.denoise(targets, class_labels)  # queries of its own instances, ahead of the model's
-            extra = noisy.shape[1]
+            extra = self.denoise.count  # queries of places of the photo, ahead of the model's
         nq, prefix = self.config.num_queries + extra, self.embeddings.num_prefix_tokens
         first_query_block = self.num_hidden_layers - self.config.num_blocks
         if trunk is None:
@@ -1142,6 +1165,8 @@ class EoMTEncoder(nn.Module):
                 continue
             for p in shapes:
                 if block == 0:
+                    if extra:
+                        noisy, taught = self.denoise(p.hidden[:, prefix:], p.grid, targets, class_labels, ignore_masks)
                     self._add_queries(p, noisy)
                 self._query_block(p, block, layer, nq, extra, training)
             if sets:
@@ -1158,7 +1183,7 @@ class EoMTEncoder(nn.Module):
         geom_per_layer, class_per_layer, quality_logits, sequence_output = self._as_batch(
             shapes, tuple(pixel_values.shape[-2:]), quality, nq)
         noisy_predictions = ()
-        if extra:  # the queries made from the instances: their predictions apart, with a loss of their own below
+        if extra:  # the queries made from places of the photo: their predictions apart, with a loss of their own below
             noisy_predictions = [(g[:, :extra], c[:, :extra], None) for g, c in zip(geom_per_layer, class_per_layer)]
             if quality_logits is not None:
                 noisy_predictions[-1] = (*noisy_predictions[-1][:2], quality_logits[:, :extra])
@@ -1178,8 +1203,9 @@ class EoMTEncoder(nn.Module):
                 loss_dict, _ = self.get_loss_dict(g, c, targets, class_labels, quality_logits if i == last else None,
                                                   ignore_masks, neg_weight, indices)
                 loss = loss + self.get_loss(loss_dict)
-            for g, c, q in noisy_predictions:  # each with the instance it was made from, no matching
-                loss = loss + self.get_loss(self.get_loss_dict(g, c, targets, class_labels, q, indices=noisy_pairs)[0])
+            for g, c, q in noisy_predictions:  # each with what is at the place it was made from, no matching
+                back, labels, pairs, weights = taught
+                loss = loss + self.get_loss(self.get_loss_dict(g, c, back, labels, q, indices=pairs, class_weights=weights)[0])
 
         return EoMTOutput(
             loss=loss,

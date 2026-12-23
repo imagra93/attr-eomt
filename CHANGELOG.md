@@ -74,10 +74,10 @@ it did):
   12,544 points of the mask BCE is drawn around each object (its box at twice its size) instead of over the whole
   photo, where a 16 px object gets about a dozen. The same cost.
 - **Denoising queries, as an option** (`model.denoising_queries`, default 0: off): that many more queries per photo in the
-  training, made from its own instances with their class and box altered, each to give its instance back without a
-  matching (DN-DETR, Mask DINO, MP-Former). The model's own queries and the patches do not see them; `best.pt` and
-  `final.pt` do not carry them, and a model trained with them predicts at the same cost. With 32: 7 % more time per step
-  on L and 23 % on S (RTX 3090). Instance family, photo by photo.
+  training, each started from the patches of a place of it. Half come from its own instances, their boxes moved and
+  resized, and give them back without a matching (DN-DETR, Mask DINO); half from places with nothing annotated, taught
+  "no object" (DINO). The model's own queries and the patches do not see them; `best.pt` and `final.pt` do not carry
+  them, and a model trained with them predicts at the same cost. Instance family, photo by photo.
 - **The pixel-detail branch on a finer photo, as an option** (`model.patch_size`, default 14): the input pixels a token of
   the ViT covers. With 21 at `imgsz` 966, the ViT gets the tokens it has with 14 at 644 px, at the same cost, and the
   detail branch and the mask loss see the photo at 1.5 times the size. DINOv2, COCO and a checkpoint to start from are

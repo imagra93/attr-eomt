@@ -711,8 +711,8 @@ def test_class_scale_weighs_the_class_loss_and_not_the_matching(family):
 @pytest.mark.parametrize("kw", [{}, {"fpn_scales": (2.0, 1.0, 0.5), "num_upscale_blocks": 2,
                                      "detail_branch": {"width": 16, "fine": True, "upscale": True, "deform": True}}])
 def test_denoising_queries_learn_and_nothing_sees_them(kw):
-    """The model's own predictions and loss are those it has without them, masked attention included; theirs is each
-    instance back, whatever the photo's number of instances."""
+    """The model's own predictions and loss are those it has without them, masked attention included; theirs is what is at
+    the places they start from, whatever the photo's number of instances."""
     from eomt.model import DenoisingQueries
 
     m = _model(**kw).train()
@@ -731,23 +731,58 @@ def test_denoising_queries_learn_and_nothing_sees_them(kw):
 
     plain, calls = run(), []
     own = m.eomt.get_loss_dict
-    m.eomt.get_loss_dict = lambda g, *a, **k: calls.append((g.shape[1], k.get("indices"))) or own(g, *a, **k)
-    m.eomt.denoise = DenoisingQueries(m.config, 2)  # fewer than the first photo's instances
+    m.eomt.get_loss_dict = lambda g, *a, **k: calls.append((g.shape[1], a, k)) or own(g, *a, **k)
+    m.eomt.denoise = DenoisingQueries(m.config, 8, m.eomt.query.weight)  # 4 of them of a photo's instances
     noisy = run()
     for k in ("masks_queries_logits", "class_queries_logits", "query_embed", "photo_embed", "quality_logits"):
         assert noisy[k].shape == plain[k].shape
         torch.testing.assert_close(noisy[k], plain[k], atol=2e-5, rtol=2e-5)
     layers = m.config.num_blocks + 1
-    assert [n for n, _ in calls] == [m.config.num_queries] * layers + [2] * layers  # each prediction, theirs apart
-    pairs = calls[-1][1]
-    assert [len(src) for src, _ in pairs] == [2, 1, 0] and len(set(pairs[0][1].tolist())) == 2
+    assert [n for n, *_ in calls] == [m.config.num_queries] * layers + [8] * layers  # each prediction, theirs apart
+    _, (_, back, given, _), k = calls[-1]
+    assert [len(src) for src, _ in k["indices"]] == [4, 4, 0]  # every instance, some of them more than once
+    assert set(given[0].tolist()) == {0, 1} and given[1].tolist() == [2] * 4
+    assert all(any(torch.equal(x, y) for x in back.labels[0]) for y in masks[0])
+    weights = k["class_weights"]
+    assert weights[:2, :4].all() and not weights[2, :4].any() and weights[2, 4:].all()  # the empty photo: only places
     assert noisy["loss"] > plain["loss"]
     m(x, mask_labels=masks, class_labels=labels)["loss"].backward()
     assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in m.eomt.denoise.parameters())
-    assert "eomt.denoise.classes.weight" in m.state_dict()
+    assert "eomt.denoise.token" in m.state_dict()
     alone = m.eval()(x)  # to predict: not used
     m.eomt.denoise = None
     assert torch.equal(m(x)["masks_queries_logits"], alone["masks_queries_logits"])
+
+
+def test_denoising_queries_start_from_their_place():
+    """Each holds the patches of its box, on an input of any shape: an instance's, moved by up to its noise, or a place
+    where nothing is annotated and that is not left out of the loss either."""
+    from eomt.loss import MaskTargets
+    from eomt.model import DenoisingQueries
+
+    m, rows, cols = _model(), 6, 8
+    tokens = torch.zeros(2, rows * cols, m.config.hidden_size)
+    tokens[..., 0] = torch.arange(cols).repeat(rows) + 0.5  # each patch says where it is
+    tokens[..., 1] = torch.arange(rows).repeat_interleave(cols) + 0.5
+    ps = m.config.patch_size
+    masks = [torch.zeros(1, rows * ps, cols * ps), torch.zeros(0, rows * ps, cols * ps)]
+    masks[0][0, 2 * ps:4 * ps, 5 * ps:7 * ps] = 1  # rows 2-3, columns 5-6: its centre is at (6, 3)
+    left_out = torch.zeros(rows * ps, cols * ps)
+    left_out[:, :2 * ps] = 1
+    torch.manual_seed(0)
+    for noise in (0.0, 0.4):
+        dn = DenoisingQueries(m.config, 64, box_noise=noise)
+        queries, (back, labels, pairs, weights) = dn(tokens, (rows, cols), MaskTargets(masks),
+                                                     [torch.tensor([1]), torch.zeros(0, dtype=torch.long)], [None, left_out])
+        at = queries[..., :2]
+        assert (at[0, :32] - torch.tensor([6.0, 3.0])).abs().max() <= noise * 1.25 + 1e-4  # half its size x the noise, in patches
+        assert back.labels[0].shape[0] == 32 and labels[0].tolist() == [1] * 32 and len(pairs[1][0]) == 0
+        used = weights > 0
+        assert used[0, :32].all() and not used[1, :32].any() and used[:, 32:].any(1).all() and not used[:, 32:].all()
+        if not noise:  # boxes of 2 x 2 patches, with at most 1 % of them on the instance or on what is left out
+            x, y = at[0, 32:][used[0, 32:]].T
+            assert ((2 - (x - 6).abs()).clamp(min=0) * (2 - (y - 3).abs()).clamp(min=0) / 4 <= 0.011).all()
+            assert (at[1, 32:][used[1, 32:]][:, 0] >= 2.97).all()
 
 
 def test_no_checkpoint_to_predict_with_keeps_the_denoising_queries(tmp_path):
@@ -762,7 +797,7 @@ def test_no_checkpoint_to_predict_with_keeps_the_denoising_queries(tmp_path):
                 seed=0, optim={"warmup_steps": (1, 1)}, model={"denoising_queries": 4}, project=str(tmp_path), name="d")
     keys = {n: set(torch.load(run[n], weights_only=True)["model"]) for n in ("last", "best", "final")}
     extra = {k for k in keys["last"] if k.startswith("eomt.denoise.")}
-    assert len(extra) == 6 and keys["last"] - extra == keys["best"] == keys["final"]
+    assert extra == {"eomt.denoise.token", "eomt.denoise.slots"} and keys["last"] - extra == keys["best"] == keys["final"]
     for ema in (False, True):
         assert load_model(run["last"], device="cpu", ema=ema).eomt.denoise is None
     for bad in ({"family": "detect"}, {"multiview": {}, "init_weights": run["best"]}):

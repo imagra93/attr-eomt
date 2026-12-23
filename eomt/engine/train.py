@@ -130,9 +130,10 @@ class ModelConfig:
     scores come out lower: a threshold tuned on a model without it does not carry over. ``near_points`` (0 to 1) is the
     share of the mask BCE's points drawn around each object instead of over the whole photo, where a small object gets
     a handful of the 12,544. ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
-    ``denoising_queries`` > 0 trains with that many more queries per photo, made from its own instances with their class
-    and box altered (:class:`~eomt.model.DenoisingQueries`; instance family, photo by photo). Only the training has them:
-    the checkpoints and what they predict are a model's without them.
+    ``denoising_queries`` > 0 trains with that many more queries per photo, each started from a place of it: half from its
+    own instances (their boxes altered), to give them back, and half from places with none, taught "no object"
+    (:class:`~eomt.model.DenoisingQueries`; instance family, photo by photo). Only the training has them: the checkpoints
+    and what they predict are a model's without them.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
     """
@@ -1455,7 +1456,7 @@ def train(
     if mv is not None and mv.lora:  # after the weights (a resumed run's come with its factors): they start at 0
         lora_cfg = add_lora(net, **mv.lora)
     if denoising:
-        net.eomt.denoise = DenoisingQueries(net.config, denoising).to(dev)
+        net.eomt.denoise = DenoisingQueries(net.config, denoising, net.eomt.query.weight).to(dev)
         LOG.info(f"[model] {denoising} denoising queries per photo, in the training only")
 
     if ocfg.freeze_blocks:

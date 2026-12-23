@@ -289,12 +289,12 @@ class EoMTLoss(nn.Module):
         self.near_points = float(getattr(config, "near_points", 0.0))  # the share of the BCE's points around each object
 
     def loss_labels(self, class_queries_logits, class_labels, indices, quality: Tensor | None = None,
-                    negatives: Tensor | None = None) -> dict[str, Tensor]:
+                    negatives: Tensor | None = None, weights: Tensor | None = None) -> dict[str, Tensor]:
         """Class CE. ``quality`` (IoU of each matched query, in permutation order) softens the matched targets to
         ``(1 + IoU) / 2`` for the GT class and the rest for "no object"; every query keeps its weight (1 matched,
         ``no_object_weight`` unmatched), so hard targets give exactly the weighted CE. ``negatives`` ``(B, Q)`` scales
         the "no object" term of each unmatched query (:meth:`negative_weights`); the normalisation stays that of the
-        full loss, so a left-out query only removes its term.
+        full loss, so a left-out query only removes its term. ``weights`` ``(B, Q)``: each query's weight, in place of those.
 
         With ``mal_gamma`` > 0 (MAL, DEIM's matchability-aware loss, on the softmax with "no object"): the matched
         target is ``IoU ** gamma`` (the rest "no object"), and an unmatched query's term is also weighted by its
@@ -310,7 +310,7 @@ class EoMTLoss(nn.Module):
             (batch_size, num_queries), fill_value=self.num_labels, dtype=torch.int64, device=pred_logits.device
         )
         target_classes[idx] = target_classes_o
-        if quality is None and negatives is None:
+        if quality is None and negatives is None and weights is None:
             criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
             return {"loss_cross_entropy": criterion(pred_logits.transpose(1, 2), target_classes)}
         target = F.one_hot(target_classes, self.num_labels + 1).float()
@@ -320,7 +320,7 @@ class EoMTLoss(nn.Module):
             q = iou.clamp(min=0) ** self.mal_gamma if self.mal_gamma > 0 else 0.5 + 0.5 * iou
             target[idx] = target[idx] * q[:, None]
             target[idx[0], idx[1], -1] = 1 - q
-        weight = self.empty_weight[target_classes]
+        weight = self.empty_weight[target_classes] if weights is None else weights.to(log_p)
         kept = weight
         unmatched = None
         if negatives is not None or self.mal_gamma > 0:
@@ -333,7 +333,8 @@ class EoMTLoss(nn.Module):
             objectness = (1 - log_p[..., -1].exp()).clamp(min=1e-6) ** self.mal_gamma
             kept = torch.where(unmatched, kept * objectness, kept)
         loss = -(target * log_p).sum(-1)
-        return {"loss_cross_entropy": (kept * loss).sum() / weight.sum()}
+        total = weight.sum() if weights is None else weight.sum().clamp(min=1)  # given, they may all be 0
+        return {"loss_cross_entropy": (kept * loss).sum() / total}
 
     @torch.no_grad()
     def negative_weights(self, masks_queries_logits: Tensor, ignore_masks: list[Tensor | None] | None,
@@ -407,13 +408,15 @@ class EoMTLoss(nn.Module):
         ignore_masks: list[Tensor | None] | None = None,
         neg_weight: Tensor | None = None,
         indices: list[tuple[Tensor, Tensor]] | None = None,
+        class_weights: Tensor | None = None,
     ) -> tuple[dict[str, Tensor], list[tuple[Tensor, Tensor]]]:
         """``(losses, indices)``: the unweighted loss terms and the query->target matching they used.
         ``pred_quality`` ``(B, Q)`` (mask-quality logits) adds ``loss_quality``: BCE of the matched queries' predicted
         against their measured mask IoU (Mask Scoring R-CNN); it does not enter the matching. ``ignore_masks`` and
         ``neg_weight`` leave unannotated regions and partly annotated photos out of the "no object" loss (see the module
         docstring). ``indices``: this prediction's matching, already made (:func:`match_predictions`), each photo's
-        pairs in the order of its targets."""
+        pairs in the order of its targets. ``class_weights`` ``(B, Q)``: the weight of each query in the class loss, in
+        place of 1 (matched) and ``no_object_weight``."""
         targets = MaskTargets.of(mask_labels)
         if indices is None:
             indices = self.matcher(masks_queries_logits, class_queries_logits, targets, class_labels)
@@ -428,7 +431,7 @@ class EoMTLoss(nn.Module):
         negatives = self.negative_weights(masks_queries_logits, ignore_masks, neg_weight)
         losses: dict[str, Tensor] = {
             **self._mask_losses(masks_queries_logits, logits, pred, gt, num_masks),
-            **self.loss_labels(class_queries_logits, class_labels, indices, quality, negatives),
+            **self.loss_labels(class_queries_logits, class_labels, indices, quality, negatives, class_weights),
         }
         if pred_quality is not None:
             pred = pred_quality[self._get_predictions_permutation_indices(indices)].float()
