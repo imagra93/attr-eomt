@@ -483,7 +483,7 @@ def test_a_tensorrt_that_builds_wrong_engines_is_not_used(monkeypatch):
 FPN = (2.0, 1.0, 0.5)
 #: 3.1's architecture, and 3.2.0's pixel-detail branch with its fine level, 368 px guided mask and deformable attention
 ARCHS = [None, {"width": 16, "fine": True, "upscale": True, "deform": True}]
-#: and the detect family, its boxes refined from block to block
+#: and the detect family, its boxes read from maps
 FAMILIES = [*((db, "instance") for db in ARCHS), ({"width": 16, "fine": True, "upscale": False, "deform": True}, "detect")]
 GEOMETRY = {"instance": "masks_queries_logits", "detect": "pred_boxes"}
 
@@ -495,7 +495,7 @@ def _live(detail_branch, family="instance"):
 
     torch.manual_seed(0)
     m = build_model("s", nc=5, imgsz=224, fpn_scales=FPN, detail_branch=detail_branch, num_upscale_blocks=2,
-                    xview={"max_views": 3}, matcher={}, family=family, box_refine=family == "detect").eval()
+                    xview={"max_views": 3}, matcher={}, family=family, box_maps=family == "detect").eval()
     m.init_xview()
     with torch.no_grad():
         for blk in m.eomt.xview:

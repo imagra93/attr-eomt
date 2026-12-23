@@ -1,4 +1,4 @@
-"""The detect family: refined boxes, the box-quality head, rectangular inputs, negatives, close-ups. CPU, no network."""
+"""The detect family: boxes from maps, the box-quality head, rectangular inputs, negatives, close-ups. CPU, no network."""
 
 import json
 
@@ -24,7 +24,7 @@ PLAIN = {"flip_prob": 0, "min_scale": 1.0, "max_scale": 1.0, "rotate_prob": 0, "
 
 def _model(size=112, **kw):
     mc = ModelConfig()
-    kw = {"fpn_scales": mc.fpn_scales, "detail_branch": mc.detail_branch(mc.fpn_scales), "box_refine": True, **kw}
+    kw = {"fpn_scales": mc.fpn_scales, "detail_branch": mc.detail_branch(mc.fpn_scales), "box_maps": True, **kw}
     return build_model("s", nc=2, imgsz=size, family="detect", **kw)
 
 
@@ -47,20 +47,23 @@ def data(tmp_path):
     return img_dir, jf
 
 
-def test_the_refined_boxes_train_every_weight():
+@pytest.mark.parametrize("branch", ["deform", "plain", "none"])
+def test_every_weight_trains(branch):
+    """One without a gradient stops a training on several GPUs."""
     torch.manual_seed(0)
-    m = _model().train()
+    detail = {"deform": {}, "plain": {"detail_branch": {"width": 16, "fine": True, "deform": False}}, "none": {"detail_branch": None}}
+    m = _model(**detail[branch]).train()
     boxes = [torch.tensor([[0.5, 0.5, 0.4, 0.4], [0.2, 0.2, 0.1, 0.1]]), torch.zeros(0, 4)]  # and a photo with none
     labels = [torch.tensor([0, 1]), torch.zeros(0, dtype=torch.long)]
     out = m(torch.randn(2, 3, 84, 112), box_labels=boxes, class_labels=labels)
     out["loss"].backward()
     assert torch.isfinite(out["loss"]) and out["quality_logits"].shape == out["pred_boxes"].shape[:2]
     assert not [n for n, p in m.named_parameters() if p.grad is None]
-    assert m.detail_cfg["deform"] and not m.detail_cfg["upscale"]
+    assert (m.eomt.box_place is not None) == (branch == "deform") and not (m.detail_cfg or {}).get("upscale")
     m.eval()
     with torch.no_grad():
         b = m(torch.randn(1, 3, 84, 112))["pred_boxes"]
-    assert (b > 0).all() and (b < 1).all()
+    assert (b > 0).all() and (b <= 1).all()
 
 
 def _marked(hw, x0, y0, x1, y1, on=4.0, off=-4.0):
@@ -90,12 +93,15 @@ def test_a_map_is_learned_from_its_box():
     assert crit.loss_maps(torch.stack([cross, cross])[None], boxes, idx, 1)["loss_map"].item() < 0.01
 
 
-def test_the_step_moves_the_maps_box():
-    r = _model().eomt.box_refiner
-    maps, q = torch.stack([_marked((20, 40), 10, 5, 30, 15)] * 3)[None], torch.randn(1, 3, 384)
-    assert torch.allclose(r(0, q, maps), torch.full((1, 3, 4), 0.5), atol=1e-4)  # the steps start at zero
-    r.steps[0][-1].bias.data[0] = 0.5
-    assert torch.allclose(torch.logit(r(0, q, maps))[0, 0], torch.tensor([0.5, 0, 0, 0]), atol=1e-3)
+def test_the_error_of_a_box_teaches_its_map():
+    m = _marked((20, 40), 10, 5, 30, 15).requires_grad_()  # the object is two cells wider, to the right
+    target = torch.tensor([[10, 5, 32, 15]]) / torch.tensor([40, 20, 40, 20])
+    (1 - paired_box_iou(box_cxcywh_to_xyxy(map_boxes(m[None])), target)).sum().backward()
+    assert m.grad[:, 30].sum() < 0 and torch.isfinite(m.grad).all()  # the cells just outside its right edge go up
+    assert not m.grad[7:13, 12:28].any()  # not those inside
+    flat = torch.zeros(20, 40, requires_grad=True)  # nothing marked yet
+    map_boxes(flat[None]).sum().backward()
+    assert torch.isfinite(flat.grad).all() and flat.grad.abs().max() < 10
 
 
 def test_the_points_are_sampled_inside_the_box():
@@ -289,7 +295,7 @@ def test_train_predict_and_resave(data, tmp_path):
                 pretrained=False, seed=0, keep_empty=True, project=str(tmp_path / "runs"), name="t")
     m = EoMT(tmp_path / "runs" / "t" / "weights" / "final.pt", device="cpu")
     assert res["last"].endswith("last.pt")
-    assert m.model.box_refine and m.model.rect and m.model.eomt.quality_head is not None
+    assert m.model.box_maps and m.model.rect and m.model.eomt.quality_head is not None
     photo = str(img_dir / "0.png")
     a = m.predict(photo, conf_thres=0.0)
     m.save(tmp_path / "copy.pt")
@@ -301,7 +307,7 @@ def test_train_predict_and_resave(data, tmp_path):
 
 
 def test_a_checkpoint_from_before_predicts_as_it_did(tmp_path):
-    """No refinement, no box quality, square inputs: what a detect checkpoint of 3.3.0 or earlier says of itself."""
+    """Regressed boxes, no box quality, square inputs: what a detect checkpoint of 3.3.0 or earlier says of itself."""
     m = build_model("s", nc=2, imgsz=112, family="detect", loss_weights={"quality_weight": 0.0})
     ck = wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, task="detect", letterbox=True,
                          loss_weights={k: v for k, v in m.loss_weights.items() if k != "quality_weight"})
@@ -311,7 +317,7 @@ def test_a_checkpoint_from_before_predicts_as_it_did(tmp_path):
     x = torch.randn(1, 3, 112, 112)
     with torch.no_grad():
         a, b = m.eval()(x), old(x)
-    assert old.eomt.box_head is not None and not old.box_refine and not old.rect and "quality_logits" not in b
+    assert old.eomt.box_head is not None and not old.box_maps and not old.rect and "quality_logits" not in b
     assert torch.equal(a["pred_boxes"], b["pred_boxes"]) and torch.equal(a["class_queries_logits"], b["class_queries_logits"])
 
 
@@ -371,7 +377,7 @@ def test_a_detect_model_from_an_instance_one(data, tmp_path):
               init_weights=str(tmp_path / "masks.pt"), project=str(tmp_path / "runs"), seed=0, optim={"lr0": 1e-12})
     train(**kw, family="detect", name="boxes")
     d = load_model(tmp_path / "runs" / "boxes" / "weights" / "final.pt", device="cpu")
-    assert d.family == "detect" and d.box_refine and d.rect and d.detail_cfg["deform"]
+    assert d.family == "detect" and d.box_maps and d.rect and d.detail_cfg["deform"]
     for name in ("mask_head.fc3.weight", "upscale_block.block.0.conv1.weight", "quality_head.0.weight", "query.weight"):
         a, b = m.eomt.get_parameter(name), d.eomt.get_parameter(name)
         assert torch.allclose(a, b, atol=1e-5), name

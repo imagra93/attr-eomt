@@ -131,9 +131,9 @@ class ModelConfig:
     scores come out lower: a threshold tuned on a model without it does not carry over. ``near_points`` (0 to 1) is the
     share of the mask BCE's points drawn around each object instead of over the whole photo, where a small object gets
     a handful of the 12,544. ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
-    ``box_refine`` (the detect family, on for a new model; a checkpoint keeps its own): each query marks its object on a map
-    of the photo, learned from the boxes with the weight ``map_weight``, its box is read from that map and moved by a
-    regression step, and the pixel detail is sampled inside it (:class:`~eomt.model.BoxRefiner`); its ``quality_weight``
+    ``box_maps`` (the detect family, on for a new model; a checkpoint keeps its own): each query marks its object on a map
+    of the photo, learned from the boxes with the weight ``map_weight``, its box is the one around what the map marks,
+    and the pixel detail is sampled inside it (:func:`~eomt.model.map_boxes`); its ``quality_weight``
     is of the predicted box IoU. ``False``: the box comes out of a regression head alone, as up to 3.3.0.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
@@ -153,7 +153,7 @@ class ModelConfig:
     l1_weight: float = 5.0
     giou_weight: float = 2.0
     map_weight: float = 5.0
-    box_refine: bool = True
+    box_maps: bool = True
     aux_head_layers: int = 2
     aux_head_hidden: int | None = None
     aux_head_dropout: float = 0.0
@@ -477,15 +477,13 @@ def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: flo
 
 #: Parameter groups of a multi-view post-training -> name prefixes (the query blocks are added per model). The detail
 #: branch: its deformable attention goes with the query blocks it lives in, its readouts of the mask with the heads; its
-#: CNN stays frozen, like the FPN. Of the detect family's boxes, what tells a query its box goes with the blocks, the rest
-#: with the heads.
+#: CNN stays frozen, like the FPN. In the detect family, what tells a query its box goes with the blocks.
 _MULTIVIEW_GROUPS = {
     "xview": ("eomt.xview.", "eomt.xview_trunk."),
     "matcher": ("matcher.",),
     "query_blocks": ("eomt.cross_blocks.", "eomt.query.", "eomt.detail_branch.deform.", "eomt.detail_branch.v4.",
-                     "eomt.detail_branch.v_fine.", "eomt.box_refiner.place."),
+                     "eomt.detail_branch.v_fine.", "eomt.box_place."),
     "heads": ("eomt.class_predictor.", "eomt.mask_head.", "eomt.upscale_block.", "eomt.quality_head.", "eomt.box_head.",
-              "eomt.box_refiner.steps.",
               "eomt.layernorm.", "aux_heads.", "eomt.detail_branch.q4.", "eomt.detail_branch.q2."),
 }
 
@@ -1295,7 +1293,7 @@ def train(
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
     detail_branch, own_branch = None, False
-    box_refine = is_detect and mcfg.box_refine
+    box_maps = is_detect and mcfg.box_maps
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
         fpn_scales = src.get("fpn_scales")
@@ -1306,8 +1304,8 @@ def train(
         # added) or with the branch set off (0): a resume and a multi-view post-training keep their checkpoint's
         if not warm or (src.get("detail_branch") and mcfg.detail_width):
             detail_branch, own_branch = src.get("detail_branch"), True
-        box_refine = is_detect and (mcfg.box_refine if src["task"] == "instance" else bool(src.get("box_refine")))
-        own_branch = own_branch or is_detect and not box_refine  # the boxes of before the refinement: no branch
+        box_maps = is_detect and (mcfg.box_maps if src["task"] == "instance" else bool(src.get("box_maps")))
+        own_branch = own_branch or is_detect and not box_maps  # regressed boxes, as up to 3.3.0: no branch
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
             if mv is not None and not resume:
@@ -1322,7 +1320,7 @@ def train(
                              "section is not read; multiview.loss_weights changes them")
     if not own_branch:
         detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
-    mask_anneal = ocfg.mask_anneal and (not is_detect or box_refine) and mv is None
+    mask_anneal = ocfg.mask_anneal and (not is_detect or box_maps) and mv is None
     if mv is not None:
         if src is None:
             raise ValueError("multiview post-trains a checkpoint: pass init_weights (or resume)")
@@ -1480,7 +1478,7 @@ def train(
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
                       fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch,
-                      patch_size=patch_size, box_refine=box_refine).to(dev)
+                      patch_size=patch_size, box_maps=box_maps).to(dev)
     net.rect = rect
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
@@ -1667,7 +1665,7 @@ def train(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
             num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
-            box_refine=net.box_refine or None,
+            box_maps=net.box_maps or None,
             norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=saved_inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, rect=net.rect or None, **link,

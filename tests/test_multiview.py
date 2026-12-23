@@ -282,7 +282,7 @@ def test_partial_labels_of_boxes_only_remove_no_object_terms():
     region[:, 50:] = 1.0
     share = share_inside(torch.tensor([[40.0, 0, 60, 10], [60, 60, 90, 90], [0, 0, 20, 20], [90, 90, 140, 140], [5, 5, 5, 5]]), region)
     assert share.tolist() == [0.5, 1.0, 0.0, 1.0, 0.0]
-    model = build_model("s", nc=2, imgsz=112, family="detect", box_refine=True)
+    model = build_model("s", nc=2, imgsz=112, family="detect", box_maps=True)
     loss = model.eomt.criterion
     boxes = torch.tensor([[0.2, 0.2, 0.2, 0.2], [0.75, 0.75, 0.2, 0.2], [0.3, 0.8, 0.2, 0.2]])[None].repeat(2, 1, 1)
     logits, targets = torch.randn(2, 3, 3), [boxes[0, :1], boxes[0, :0]]
@@ -304,7 +304,7 @@ def test_boxes_of_photos_of_several_shapes_are_each_photos_own():
     """On its own input inside a larger square, a photo gives the boxes it gives alone, in shares of the square, and so
     does its loss reach every weight; photos together start as they are alone."""
     torch.manual_seed(0)
-    model = build_model("s", nc=2, imgsz=112, family="detect", box_refine=True, xview={"max_views": 2}, fpn_scales=(2.0, 1.0),
+    model = build_model("s", nc=2, imgsz=112, family="detect", box_maps=True, xview={"max_views": 2}, fpn_scales=(2.0, 1.0),
                         detail_branch={}).eval()
     x = torch.randn(2, 3, 112, 112)
     x[1, :, 84:] = 0
@@ -467,10 +467,10 @@ def _init_checkpoint(tmp_path, img_dir, jf, family="instance", **meta):
     """A single-photo checkpoint to post-train: ``(model, path)``."""
     specs = CocoInstanceSeg(img_dir, jf, imgsz=112).aux_specs
     torch.manual_seed(0)
-    start = build_model("s", nc=2, imgsz=112, aux_heads=specs, family=family, box_refine=family == "detect")
+    start = build_model("s", nc=2, imgsz=112, aux_heads=specs, family=family, box_maps=family == "detect")
     init = tmp_path / "init.pt"
     save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, aux_heads=specs, task=family,
-                                    box_refine=start.box_refine or None,
+                                    box_maps=start.box_maps or None,
                                     aux_head_arch=start.aux_head_arch, fpn_scales=start.fpn_scales,
                                     loss_weights=start.loss_weights, inference={"conf_thres": 0.0}, **meta), init)
     return start, init
