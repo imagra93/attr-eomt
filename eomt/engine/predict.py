@@ -27,7 +27,7 @@ from PIL import Image
 
 from .._log import LOG
 from ..config import check_score
-from ..matcher import link_probabilities, mask_boxes
+from ..matcher import link_probabilities, query_boxes
 from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
 from ..preprocess import (decode_image, open_image, orient, photo_canvases, preprocess_numpy, preprocess_torch,
                           rect_inputs)
@@ -338,17 +338,15 @@ def predict_set(
     each photo alone. ``prepared``, ``sizes`` and ``score`` as in :func:`predict_batch`.
 
     ``model`` may be a wrapper of the network (e.g. one rescoring its outputs) whose ``forward`` passes ``set_ids`` on
-    and keeps ``query_embed`` / ``masks_queries_logits`` in its output.
+    and keeps ``query_embed`` and ``masks_queries_logits`` (or ``pred_boxes``) in its output.
 
     Returns one result dict per photo (:func:`predict_image`), each with ``"embed"`` ``(N, hidden)``, the per-query
-    embedding of its detections, and ``"link_box"`` ``(N, 4)``, the box of each mask on the input canvas: what the set
+    embedding of its detections, and ``"link_box"`` ``(N, 4)``, the box of each one on the input canvas: what the set
     matcher links them by (:func:`link_results`; a model without one links by the embedding's cosine); and
     ``"photo_embed"`` ``(hidden,)``, the photo's mean final patch token in this set.
     """
     if getattr(model, "xview_cfg", None) and not 1 <= len(images) <= max_views(model):
         raise ValueError(f"predict_set takes 1 to {max_views(model)} photos of one subject, got {len(images)}.")
-    if getattr(model, "family", "instance") == "detect":
-        raise ValueError("predict_set: the detect family predicts photos one by one (predict_batch)")
     prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
     x, metas = _stack(prepared, device), [meta for _, meta in prepared]
     # cross-view: one forward, each photo on its own input within the squares; else the photos of each shape apart
@@ -362,7 +360,7 @@ def predict_set(
             res = _postprocess(model, out, b, sizes[i], meta, conf_thres, max_det, mask_thresh, score)
             q = res["query_idx"].to(out["query_embed"].device)
             res["embed"] = out["query_embed"][b, q].float().cpu()
-            res["link_box"] = mask_boxes(out["masks_queries_logits"][b, q]).cpu()
+            res["link_box"] = query_boxes(out, b, q).cpu()
             if "photo_embed" in out:
                 res["photo_embed"] = out["photo_embed"][b].float().cpu()
             results[i] = res

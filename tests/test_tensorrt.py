@@ -483,16 +483,19 @@ def test_a_tensorrt_that_builds_wrong_engines_is_not_used(monkeypatch):
 FPN = (2.0, 1.0, 0.5)
 #: 3.1's architecture, and 3.2.0's pixel-detail branch with its fine level, 368 px guided mask and deformable attention
 ARCHS = [None, {"width": 16, "fine": True, "upscale": True, "deform": True}]
+#: and the detect family, its boxes refined from block to block
+FAMILIES = [*((db, "instance") for db in ARCHS), ({"width": 16, "fine": True, "upscale": False, "deform": True}, "detect")]
+GEOMETRY = {"instance": "masks_queries_logits", "detect": "pred_boxes"}
 
 
-def _live(detail_branch):
+def _live(detail_branch, family="instance"):
     """A small multiview model whose zero-started parts are live (open cross-view gates, a branch off its zero start),
     so a converter that got them wrong would show."""
     from eomt.model import build_model
 
     torch.manual_seed(0)
     m = build_model("s", nc=5, imgsz=224, fpn_scales=FPN, detail_branch=detail_branch, num_upscale_blocks=2,
-                    xview={"max_views": 3}, matcher={}).eval()
+                    xview={"max_views": 3}, matcher={}, family=family, box_refine=family == "detect").eval()
     m.init_xview()
     with torch.no_grad():
         for blk in m.eomt.xview:
@@ -535,40 +538,52 @@ def test_real_engines_agree_with_pytorch(tmp_path, db):
     assert one["masks_queries_logits"].shape[-1] == 224 // 14 * (8 if db else 4)  # the 368 guided mask: 8x the grid
 
 
-@pytest.mark.parametrize("db", ARCHS)
-def test_trunk_then_head_is_the_whole_forward(db):
-    model = _live(db)
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_trunk_then_head_is_the_whole_forward(db, family):
+    model = _live(db, family)
     x = torch.randn(3, 3, 224, 224)
     with torch.no_grad():
         whole = model(x, one_set=True)
         split = model(x, one_set=True, trunk=model.eomt.encode_trunk(x))
-    for k in ("class_queries_logits", "masks_queries_logits"):
+    for k in ("class_queries_logits", GEOMETRY[family]):
         assert torch.equal(whole[k], split[k])
 
 
-@pytest.mark.parametrize("db", ARCHS)
-def test_a_photo_alone_in_its_set_is_the_plain_call(db):
-    model = _live(db)  # what lets the plain engines take such calls
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_a_photo_alone_in_its_set_is_the_plain_call(db, family):
+    model = _live(db, family)  # what lets the plain engines take such calls
     x = torch.randn(3, 3, 224, 224)
     with torch.no_grad():
         alone, plain = model(x, set_ids=torch.arange(3)), model(x)
         one = (model(x[:1]), model(x[:1], one_set=True), model(x[:1], set_ids=torch.zeros(1, dtype=torch.long)))
-    for k in ("class_queries_logits", "masks_queries_logits"):
+    for k in ("class_queries_logits", GEOMETRY[family]):
         assert torch.equal(alone[k], plain[k])
         assert torch.equal(one[0][k], one[1][k]) and torch.equal(one[0][k], one[2][k])
 
 
-@pytest.mark.parametrize("db", ARCHS)
-def test_one_set_is_set_ids_all_equal(db):
-    model = _live(db)
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_one_set_is_set_ids_all_equal(db, family):
+    model = _live(db, family)
     for n in (1, 2, 3):
         x = torch.randn(n, 3, 224, 224)
         with torch.no_grad():
             a, b = model(x, one_set=True), model(x, set_ids=torch.zeros(n, dtype=torch.long))
-        for k in ("class_queries_logits", "masks_queries_logits"):
+        for k in ("class_queries_logits", GEOMETRY[family]):
             assert torch.equal(a[k], b[k])
     with torch.no_grad():  # the gates are open: a set differs from its photos alone
         assert not torch.equal(model(x, one_set=True)["class_queries_logits"], model(x)["class_queries_logits"])
+
+
+@pytest.mark.parametrize("one_set", [False, True])
+def test_the_box_model_exports(one_set):
+    """What an engine is built from (``torch.export``), which takes no branch on a value: the same boxes come out of it."""
+    model = _live(*FAMILIES[-1])
+    net = trt._OneSet(model) if one_set else model
+    x = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        ref, out = net(x), torch.export.export(net, (x,)).module()(x)
+    for k in ("class_queries_logits", "pred_boxes", "quality_logits"):
+        assert torch.allclose(ref[k], out[k], atol=1e-4), k
 
 
 def test_cross_view_pool_ceil_mode_only_when_it_matters():

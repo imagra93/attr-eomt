@@ -909,17 +909,20 @@ def test_no_crop_close_up_or_paste_picks_a_crowd(tmp_path):
     assert all((g[2] >= 0).all() and len(g[1]) == len(g[2]) for g in got) and any(g[4] is not None for g in got)
 
 
-def test_a_training_leaves_the_crowds_out_of_the_no_object_loss(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family", ["instance", "detect"])
+def test_a_training_leaves_the_crowds_out_of_the_no_object_loss(tmp_path, monkeypatch, family):
+    from eomt.box_loss import DetectionLoss
     from eomt.engine.train import train
     from eomt.loss import EoMTLoss
 
     img_dir, jf = _with_crowds(tmp_path)
-    seen, plain = [], EoMTLoss.negative_weights
-    monkeypatch.setattr(EoMTLoss, "negative_weights",
-                        lambda self, masks, ignore, neg: seen.append(ignore) or plain(self, masks, ignore, neg))
+    loss = {"instance": EoMTLoss, "detect": DetectionLoss}[family]
+    seen, plain = [], loss.negative_weights
+    monkeypatch.setattr(loss, "negative_weights",
+                        lambda self, found, ignore, neg: seen.append(ignore) or plain(self, found, ignore, neg))
     train(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, batch=1, nominal_batch=1, workers=0,
           device="cpu", amp=False, pretrained=False, seed=0, optim={"ema": False, "warmup_steps": (1, 1)},
-          aug={"min_scale": 0.9, "max_scale": 1.0}, project=str(tmp_path / "runs"), name="c")
+          aug={"min_scale": 0.9, "max_scale": 1.0}, project=str(tmp_path / "runs"), name="c", family=family)
     given = [ig is not None for ig in seen]
     assert 0 < sum(given) < len(given)  # the photos with one in view, at each supervised prediction
     assert all(m.shape == (84, 112) and set(m.unique().tolist()) == {0.0, 1.0} for ig in seen if ig for m in ig)
@@ -954,7 +957,6 @@ def test_an_instance_too_small_to_learn_from_is_left_out(tmp_path):
     assert alone[3]["kind"].tolist() == [1] and alone[4] is None
     kw = dict(train_images=str(img_dir), train_json=str(jf), size="s", imgsz=112, epochs=1, pretrained=False)
     assert check_train(**kw, aug={"ignore_px": 6})["aug"]["ignore_px"] == 6
-    with pytest.raises(ValueError, match="ignore_px"):
-        check_train(**kw, aug={"ignore_px": 6}, family="detect")
+    assert check_train(**kw, aug={"ignore_px": 6}, family="detect")["aug"]["ignore_px"] == 6
     with pytest.raises(ValueError, match="ignore_px"):
         AugConfig(ignore_px=-1)

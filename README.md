@@ -169,8 +169,8 @@ stay two objects, each with its attributes.
 | `b` | DINOv2-base | 768 | 12 | 200 | 111 M | +0.6 M | +12.2 M |
 | `l` | DINOv2-large | 1024 | 24 | 200 | 346 M | +1.1 M | +19.7 M |
 
-The input is 644 px by default. Two families: `instance` (masks, the default) and `detect` (boxes only, photo by photo:
-[below](#boxes-only)).
+The input is 644 px by default. Two families, both complete: `instance` (masks, the default) and `detect` (object detection,
+for data with boxes and no masks: [below](#boxes-only)). Both read attributes and train on several photos.
 
 <details>
 <summary><b>What differs from the reference EoMT</b></summary>
@@ -380,9 +380,10 @@ Validation then scores the groups.
 <summary><b>What the validation reports</b></summary>
 
 **Validation** scores fixed sets of the validation photos of each subject, unaugmented and placed exactly as inference
-places them: `sets/segm/mAP_{alone,set}` (each photo predicted alone and with its set; `_linked_` restricted to the
-instances another photo shows, where the others can help), the attributes alone and with the set, what each photo and
-each whole set has (`sets/{photo,subject}/{f1,precision,recall,conf}_{alone,set}`: `photo/f1`, below), and the links:
+places them: `sets/segm/mAP_{alone,set}` (`sets/bbox/*` for a `detect` model; each photo predicted alone and with its set;
+`_linked_` restricted to the instances another photo shows, where the others can help), the attributes alone and with the
+set, what each photo and each whole set has (`sets/{photo,subject}/{f1,precision,recall,conf}_{alone,set}`: `photo/f1`,
+below), and the links:
 `sets/match/{f1,precision,recall,thres}` (what inference links with: the set matcher, else the embedding),
 `sets/reid/*` (the baseline: re-identification of the photos predicted alone), `_gated` within the gate,
 `*_oracle/*` (the same links between the annotated instances themselves: linking with perfect detection),
@@ -535,11 +536,14 @@ processes are spawned).
 
 ## Boxes only
 
-For data with boxes and no masks (`segmentation` is not read), the `detect` family:
+Object detection, for data with boxes and no masks (`segmentation` is not read): the `detect` family. It is trained,
+validated and used as the other one, from the first training to the one on several photos:
 
 ```bash
 python scripts/train.py --data run.yaml --size s --task detect                        # a new model
 python scripts/train.py --data run.yaml --task detect --weights runs/train/masks      # from a model trained with masks
+python scripts/train.py --data sets.yaml --weights runs/train/boxes                   # several photos (a multiview section)
+python scripts/val.py runs/train/boxes --data run.yaml                                # box mAP, what each photo has, attributes
 ```
 
 Each query marks its object on a map of the photo, as the masks are made but learned from the boxes alone: the map's
@@ -548,10 +552,20 @@ step corrects it, and the query then samples the pixel detail inside its box. So
 `pretrained: coco`, or of a model of yours with masks, and learns where things are much sooner than one that regresses
 boxes out of nothing.
 
-It has what the `instance` family has photo by photo: the attribute heads, rectangular inputs, `keep_empty`, close-ups
-(`aug.zoom_*`), `imgsz_mix`, `augment` / `tiles`, the scores by name, `photo/f1` and `conf_thres: auto`. Not yet for
-boxes: mosaic, copy-paste and mixup, `aug.ignore_px`, and sets of photos. With masks at hand, train with them: in our
-runs the `instance` family gave somewhat better boxes from the same photos.
+| | `detect` |
+|---|---|
+| Training | attribute heads, rectangular inputs, `keep_empty`, crowds left out of the loss, `imgsz_mix`, every option of `aug` |
+| Several photos | `multiview`: cross-view attention, the set matcher, LoRA, partial labels; `model.match()`, `predict(subject=True)` |
+| Validation | `bbox/mAP`, `photo/f1`, `subject/f1`, `sets/bbox/mAP_{alone,set}`, the links; `conf_thres: auto`, threshold sweeps |
+| Inference | `augment`, `tiles`, `score: quality` / `class`, `compile()` |
+
+What is different without masks:
+
+- **Sizes are the box's**: `aug.zoom_small_px` and `aug.ignore_px` compare the side of a square of the box's area, and an
+  object fills only part of its box. For the same objects, take a larger value than with masks.
+- **Copy-paste pastes the whole box**, with the background in it, and a box partly covered shrinks to what is in view.
+- **A turned box is an estimate** of the object's own (rotation, shear). Flips, quarter turns and crops are exact.
+- With masks at hand, train with them: in our runs the `instance` family gave somewhat better boxes from the same photos.
 
 ## Inference
 

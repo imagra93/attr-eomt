@@ -380,7 +380,7 @@ class EoMT:
         parts = build_val_parts(val_images=val_images, val_json=val_json,
                                 imgsz=imgsz or (rc.get("val") or {}).get("imgsz") or int(model.image_size),
                                 aug_cfg=AugConfig.resolve(rc.get("aug") if isinstance(rc.get("aug"), dict) else None),
-                                aux=(model.aux_specs, probe._attr_id_maps), sets=mv.sets,
+                                aux=(model.aux_specs, probe._attr_id_maps), sets=mv.sets, is_detect=model.family == "detect",
                                 fixed=CocoSubjectSets.read_sets(fixed) if fixed else None,
                                 rect=model.rect, patch_size=model.patch_size)
         aux = rc.get("aux") or {}
@@ -388,6 +388,7 @@ class EoMT:
                 **{k: v for k, v in (rc.get("inference") or {}).items() if v not in (None, AUTO)}}
         metrics, _ = validate_parts(
             model, parts, device=next(model.parameters()).device, batch=batch, workers=workers, conf_thres=conf_thres,
+            is_detect=model.family == "detect",
             max_det=max_det, amp=True, aux_iou_gate=float(aux.get("iou_gate", 0.5)),
             aux_class_gate=bool(aux.get("class_gate", True)),
             link_group_by=list(validate_group_by(mv.gate, model.aux_specs)) or None,
@@ -410,7 +411,7 @@ class EoMT:
         ``inference``), else :data:`~eomt.config.INFERENCE_DEFAULTS`; ``imgsz`` the trained size. ``score`` is what
         ``conf_thres`` cuts and the detections are ranked by (:data:`~eomt.config.SCORES`): ``"quality"``, the class
         probability times the mask score; ``"class"``, the class probability alone; ``"presence"``, how likely the object
-        is there whatever its mask (instance family; boxes have the class probability). ``plot=True`` renders every image
+        is there whatever its mask (a detect model's is the class probability). ``plot=True`` renders every image
         under ``save``; ``augment`` / ``tiles`` add test-time augmentation / tiled inference; ``subject=True`` predicts
         the photos of each subject together (a model post-trained with ``multiview``): ``source`` holds one subject's
         photos, or a subfolder per subject; ``fill`` tops a subject's last group up with the photos before it (5 photos

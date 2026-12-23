@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -1000,7 +1001,7 @@ class EoMTEncoder(nn.Module):
         extra = {"indices": indices} if maps is None else {"indices": indices, "maps": maps}
         if pred_quality is not None:
             extra["pred_quality"] = pred_quality
-        if self.family != "detect" and (ignore_masks is not None or neg_weight is not None):
+        if ignore_masks is not None or neg_weight is not None:
             extra.update(ignore_masks=ignore_masks, neg_weight=neg_weight)  # partial labels (eomt.data.subjects)
         loss_dict, indices = self.criterion(
             masks_queries_logits=masks_queries_logits,
@@ -1183,7 +1184,7 @@ class EoMTEncoder(nn.Module):
             targets = geom_labels if is_detect else MaskTargets(geom_labels)
             predictions = list(zip(geom_per_layer, class_per_layer))
             matchings = match_predictions(self.criterion.matcher, predictions, targets, class_labels)
-            maps = shapes[0].maps if refined else [None] * len(predictions)
+            maps = self._batch_maps(shapes, tuple(pixel_values.shape[-2:])) if refined else [None] * len(predictions)
             for i, ((g, c), indices) in enumerate(zip(predictions, matchings)):
                 loss_dict, _ = self.get_loss_dict(g, c, targets, class_labels, quality_logits if i == last else None,
                                                   ignore_masks, neg_weight, indices, maps[i])
@@ -1282,29 +1283,44 @@ class EoMTEncoder(nn.Module):
         p.marked = maps.detach()
         return box.detach()
 
+    @staticmethod
+    def _is_batch(shapes: list[_Photos], hw: tuple[int, int]) -> bool:
+        """Whether every photo is of the batch's shape ``hw``, in its order."""
+        return len(shapes) == 1 and tuple(shapes[0].x.shape[-2:]) == hw
+
+    def _batch(self, shapes: list[_Photos], hw: tuple[int, int], parts: list[torch.Tensor], maps: bool = False,
+               fill: float = 0.0) -> torch.Tensor:
+        """``parts``, one per shape, as one tensor in the batch's order; ``maps``: on the photos' grids, or a multiple of
+        them, padded to that of the batch's ``hw``."""
+        x, first = parts[0], shapes[0]
+        size = tuple(side // self.config.patch_size * x.shape[-1] // first.grid[1] for side in hw) if maps else x.shape[2:]
+        out = x.new_full((sum(len(p.rows) for p in shapes), x.shape[1], *size), fill)
+        for p, part in zip(shapes, parts):
+            at = _index(p.rows, x.device)
+            if maps:
+                out[at, :, :part.shape[-2], :part.shape[-1]] = part
+            else:
+                out[at] = part
+        return out
+
+    def _batch_maps(self, shapes: list[_Photos], hw: tuple[int, int]) -> list[torch.Tensor]:
+        """What the queries mark in every supervised prediction of the boxes, as :meth:`_as_batch` gives the masks."""
+        if self._is_batch(shapes, hw):
+            return shapes[0].maps
+        return [self._batch(shapes, hw, list(m), True, NO_MASK) for m in zip(*(p.maps for p in shapes))]
+
     def _as_batch(self, shapes: list[_Photos], hw: tuple[int, int], quality: list[torch.Tensor]):
         """The predictions of every supervised block, the quality logits and the final tokens of the whole batch, in its
-        order: those of the photos of a smaller shape than the batch's ``hw`` padded to it."""
+        order: those of the photos of a smaller shape than the batch's ``hw`` padded to it (boxes: in shares of it)."""
         first = shapes[0]
-        if len(shapes) == 1 and tuple(first.x.shape[-2:]) == hw:
+        if self._is_batch(shapes, hw):
             return first.geometry, first.classes, quality[0] if quality else None, first.hidden
-        grid, b = tuple(side // self.config.patch_size for side in hw), sum(len(p.rows) for p in shapes)
-        rows = [_index(p.rows, first.x.device) for p in shapes]
-
-        def batch(parts: list[torch.Tensor], maps: bool = False, fill: float = 0.0) -> torch.Tensor:
-            """``parts``, one per shape, as one tensor; ``maps``: on the photos' grids, or a multiple of them."""
-            x = parts[0]
-            size = tuple(side * x.shape[-1] // first.grid[1] for side in grid) if maps else x.shape[2:]
-            out = x.new_full((b, x.shape[1], *size), fill)
-            for at, part in zip(rows, parts):
-                if maps:
-                    out[at, :, :part.shape[-2], :part.shape[-1]] = part
-                else:
-                    out[at] = part
-            return out
-
+        batch = partial(self._batch, shapes, hw)
         detect, start = self.family == "detect", self.config.num_queries + self.embeddings.num_prefix_tokens
-        geometry = [batch(list(g), not detect, NO_MASK) for g in zip(*(p.geometry for p in shapes))]
+        # boxes are in shares of their photo's own input: of the batch's
+        own = [(p.x.shape[-1] / hw[1], p.x.shape[-2] / hw[0]) * 2 for p in shapes]
+        geometry = [batch([x * x.new_tensor(s) for x, s in zip(g, own)]) if detect else batch(list(g), True, NO_MASK)
+                    for g in zip(*(p.geometry for p in shapes))]
         classes = [batch(list(c)) for c in zip(*(p.classes for p in shapes))]
         patches = batch([p.hidden[:, start:].transpose(1, 2).unflatten(-1, p.grid) for p in shapes], maps=True)
         hidden = torch.cat((batch([p.hidden[:, :start] for p in shapes]), patches.flatten(2).transpose(1, 2)), 1)
@@ -1413,8 +1429,6 @@ def build_model(
     """
     if family not in FAMILIES:
         raise ValueError(f"family={family!r} is not one of {FAMILIES}.")
-    if family == "detect" and xview is not None:
-        raise ValueError("xview applies to the instance family only.")
     return EoMTModel(
         size=size,
         nc=nc,

@@ -31,7 +31,7 @@ from torch.utils.data import Dataset
 
 from ..config import PATCH_SIZE, AuxHeadSpec, check_name
 from ..preprocess import open_image, preprocess_numpy, rect_canvas
-from .transforms import AugConfig, TrainAugment, build_val_transform, letterbox_target
+from .transforms import AugConfig, TrainAugment, box_masks, build_val_transform, letterbox_target
 
 
 def _build_category_maps(coco):
@@ -582,6 +582,9 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
     :func:`collate_train` pads the photos of a batch to one shape, so a batch should take photos of one.
     """
 
+    #: Whether the targets are the annotations' boxes, not their masks (:class:`CocoDetection`).
+    boxes = False
+
     def __init__(
         self,
         img_dir: str | Path,
@@ -609,7 +612,7 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
         # (``flip_prob`` / ``min_scale`` / ``max_scale``) override ``aug`` when given.
         self.aug = AugConfig.resolve(aug, flip_prob=flip_prob, min_scale=min_scale, max_scale=max_scale)
         self.coco = COCO(str(json_file))
-        _sanitize_annotations(self.coco, json_file, masks=True)
+        _sanitize_annotations(self.coco, json_file, masks=not self.boxes)
         _merge_attribute_sidecar(self.coco, json_file)
         self.cat2contig, self.contig2cat, self.names, self.num_classes = (
             _build_category_maps(self.coco)
@@ -648,57 +651,85 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
         return len(self.ids)
 
     def _load_raw(self, idx: int):
-        """Decode one sample *before* augmentation: ``(image_tv, masks_tv, class_t, attr_t, rarity_keys)``. Its crowd
-        annotations are one more mask, the last, of class -1 (the augmentation's region to leave out)."""
-        from pycocotools import mask as mask_utils
+        """Decode one sample *before* augmentation: ``(image_tv, target_tv, class_t, attr_t, rarity_keys)``. Its crowd
+        annotations are the last shapes, of class -1 (the augmentation's regions to leave out)."""
         from torchvision import tv_tensors
 
         info, anns = self._records[idx]
         img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
-
-        crowd = _nonempty_rles([a for a in anns if a["iscrowd"] and a.get("segmentation")], info)[1]
-        anns, rles = _nonempty_rles([a for a in anns if not a["iscrowd"]], info)
+        anns, target_tv, crowds = (self._boxes if self.boxes else self._masks)(anns, info, (img.height, img.width))
         classes = [self.cat2contig[a["category_id"]] for a in anns]
         attrs = {s.name: [_attr_label(s, self._attr_id_maps, a.get("attributes") or {}, c) for a, c in zip(anns, classes)]
-                 for s in self.aux_specs}
+                 + [math.nan if s.regression else -100] * crowds for s in self.aux_specs}
         keys = [] if self._rarity is None else [self._rarity_key(a, self._rarity[0]) for a in anns]
-        if crowd:
-            rles, classes = [*rles, mask_utils.merge(crowd, intersect=False)], [*classes, -1]
-            attrs = {s.name: [*attrs[s.name], math.nan if s.regression else -100] for s in self.aux_specs}
-            keys = [*keys, None] if keys else keys
-
+        keys = [*keys, *[None] * crowds] if keys else keys
         image_tv = tv_tensors.Image(
             torch.from_numpy(np.array(img)).permute(2, 0, 1)  # (3, H, W) uint8
         )
-        # (N, H, W) uint8 at original resolution; without annotations, genuinely zero targets
-        masks = _decode_into(rles, rles[0]["size"]) if rles else torch.zeros((0, *image_tv.shape[1:]), dtype=torch.uint8)
-        masks_tv, class_t = tv_tensors.Mask(masks), torch.tensor(classes, dtype=torch.long)
+        class_t = torch.tensor(classes + [-1] * crowds, dtype=torch.long)
         attr_t = {s.name: _attr_tensor(s, attrs[s.name]) for s in self.aux_specs}
-        return image_tv, masks_tv, class_t, attr_t, keys
+        return image_tv, target_tv, class_t, attr_t, keys
+
+    @staticmethod
+    def _masks(anns: list, info: dict, hw: tuple[int, int]):
+        """``(anns, masks, crowds)`` of a photo: the instances' annotations and their masks ``(N, H, W)`` uint8 at the
+        original resolution, with the crowds as one more, the last (``crowds``: 1, or 0 without any)."""
+        from pycocotools import mask as mask_utils
+        from torchvision import tv_tensors
+
+        crowd = _nonempty_rles([a for a in anns if a["iscrowd"] and a.get("segmentation")], info)[1]
+        anns, rles = _nonempty_rles([a for a in anns if not a["iscrowd"]], info)
+        if crowd:
+            rles = [*rles, mask_utils.merge(crowd, intersect=False)]
+        # without annotations, genuinely zero targets
+        masks = _decode_into(rles, rles[0]["size"]) if rles else torch.zeros((0, *hw), dtype=torch.uint8)
+        return anns, tv_tensors.Mask(masks), int(bool(crowd))
+
+    @staticmethod
+    def _boxes(anns: list, info: dict, hw: tuple[int, int]):
+        """:meth:`_masks` for boxes: ``(N + crowds, 4)`` ``xyxy`` in pixels, one per crowd; one without an area is none."""
+        from torchvision import tv_tensors
+
+        anns = [a for a in anns if a["bbox"][2] > 0 and a["bbox"][3] > 0]
+        there, crowd = ([a for a in anns if bool(a["iscrowd"]) is c] for c in (False, True))
+        xyxy = torch.tensor([a["bbox"] for a in (*there, *crowd)], dtype=torch.float32).reshape(-1, 4)
+        xyxy[:, 2:] += xyxy[:, :2]
+        return there, tv_tensors.BoundingBoxes(xyxy, format=tv_tensors.BoundingBoxFormat.XYXY, canvas_size=hw), len(crowd)
 
     def _sample_other(self) -> dict:
         """A random raw sample, for the multi-image augmentations (mosaic / mixup / copy-paste)."""
         j = int(torch.randint(0, len(self.ids), (1,)))
-        image_tv, masks_tv, class_t, attr_t, keys = self._load_raw(j)
-        return {"image": image_tv, "target": masks_tv, "labels": class_t, "attrs": attr_t, "weights": self._instance_weights(keys)}
+        image_tv, target_tv, class_t, attr_t, keys = self._load_raw(j)
+        return {"image": image_tv, "target": target_tv, "labels": class_t, "attrs": attr_t, "weights": self._instance_weights(keys)}
 
     def __getitem__(self, idx: int):
         out_hw = tuple(self.canvas[idx].tolist()) if self.canvas is not None else None
         image_t, masks_t, class_t, attr_t, crowd = self._augmented(idx, out_hw)
         if out_hw is not None:  # a letterboxed square (no augmentation) without the rest of its padding
             h, w = out_hw
-            image_t, masks_t = image_t[..., :h, :w], masks_t[..., :h, :w]
+            image_t, masks_t = image_t[..., :h, :w], masks_t if self.boxes else masks_t[..., :h, :w]
             crowd = None if crowd is None else crowd[:h, :w]
+        if self.boxes:
+            masks_t = _norm_cxcywh(masks_t, image_t.shape[-2:])
         with_regions = self._crowds or self.aug.ignore_px > 0
         return (image_t, masks_t, class_t, attr_t, crowd) if with_regions else (image_t, masks_t, class_t, attr_t)
 
     @staticmethod
-    def _targets(masks: torch.Tensor, classes: torch.Tensor, least: float | None = None, ignore_px: float = 0.0):
-        """What an augmented photo teaches, ``(keep, region map or None)``: which of its ``masks`` are instances (those
-        with ``least`` pixels or more left; None: any), and the regions to leave out of the loss: the crowds (class -1)
-        and, with 2 px around them, the instances under ``ignore_px`` (:class:`~eomt.data.transforms.AugConfig`)."""
-        masks = torch.as_tensor(masks)
-        mass, crowd = masks.flatten(1).sum(1), classes < 0
+    def _targets(masks: torch.Tensor, classes: torch.Tensor, hw: tuple[int, int], least: float | None = None,
+                 ignore_px: float = 0.0):
+        """What an augmented photo of ``hw`` px teaches, ``(keep, region map or None)``: which of its ``masks`` are instances
+        (those with ``least`` pixels or more left; None: any), or of its boxes ``(N, 4)`` (those over 1 px wide and high),
+        and the regions to leave out of the loss: the crowds (class -1) and, with 2 px around them, the instances under
+        ``ignore_px`` (:class:`~eomt.data.transforms.AugConfig`)."""
+        masks, crowd = torch.as_tensor(masks), classes < 0
+        if masks.dim() == 2:
+            sides = masks[:, 2:] - masks[:, :2]
+            left = (sides > 1).all(1)
+            small = ~crowd & left & (sides.prod(1) < ignore_px ** 2)
+            out = torch.cat([masks[crowd], masks[small] + masks.new_tensor([-2, -2, 2, 2])])
+            region = box_masks(out, hw).amax(0) if len(out) else masks.new_zeros(hw)
+            return left & ~crowd & ~small, region if bool(region.any()) else None
+        mass = masks.flatten(1).sum(1)
         small = ~crowd & (mass > 0) & (mass < ignore_px ** 2)
         region = masks.new_zeros(masks.shape[-2:], dtype=torch.float32)
         if bool(small.any()):
@@ -709,7 +740,7 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
         return left & ~crowd & ~small, region if bool(region.any()) else None
 
     def _augmented(self, idx: int, out_hw: tuple[int, int] | None):
-        """One augmented photo: ``(image, masks, class ids, attributes, region map or None)``."""
+        """One augmented photo: ``(image, masks or boxes (xyxy, px), class ids, attributes, region map or None)``."""
         image_tv, masks_tv, class_t, attr_t, keys = self._load_raw(idx)
 
         if self.keep_empty and not bool((class_t >= 0).any()):  # negative: augment once, keep the empty target
@@ -720,11 +751,12 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
                     image_tv, masks_tv, class_t, attr_t, sampler=self._sample_other if multi else None, out_hw=out_hw
                 )
                 attr_t = _follow_aug(self.aux_specs, attr_t, self.transform.last_info)  # instances pasted in
-                keep, crowd = self._targets(masks_t, class_t, c.min_mask_mass, c.ignore_px)  # nor one cropped away
+                # nor one cropped away
+                keep, crowd = self._targets(masks_t, class_t, image_t.shape[-2:], c.min_mask_mass, c.ignore_px)
             else:
                 image_t, masks_t = self.transform(image_tv, masks_tv)
-                keep, crowd = self._targets(masks_t, class_t)
-            return image_t, masks_t[keep].float(), class_t[keep], {k: v[keep] for k, v in attr_t.items()}, crowd
+                keep, crowd = self._targets(masks_t, class_t, image_t.shape[-2:])
+            return image_t, torch.as_tensor(masks_t)[keep].float(), class_t[keep], {k: v[keep] for k, v in attr_t.items()}, crowd
 
         # Apply augmentation; if a random crop removes every instance, retry a few
         # times, then fall back to a plain resize (no crop) that always preserves
@@ -741,32 +773,33 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
                     image_tv, masks_tv, class_t, attr_t, weights=weights, sampler=self._sample_other if multi else None,
                     out_hw=out_hw,
                 )
-                keep, crowd = self._targets(masks_t, class_o, c.min_mask_mass, c.ignore_px)
+                keep, crowd = self._targets(masks_t, class_o, image_t.shape[-2:], c.min_mask_mass, c.ignore_px)
                 if keep.any():
                     attr_o = _follow_aug(self.aux_specs, attr_o, tf.last_info)
                     break
             else:
                 image_t, masks_t = self._fallback_transform(image_tv, masks_tv)
                 class_o, attr_o = class_t, attr_t
-                keep, crowd = self._targets(masks_t, class_o)
+                keep, crowd = self._targets(masks_t, class_o, image_t.shape[-2:])
             class_t, attr_t = class_o, attr_o
         else:  # a user-supplied ``(image, masks) -> (image, masks)`` transform
             from torchvision import tv_tensors
 
-            masks_tv = tv_tensors.Mask(masks_tv.contiguous())  # any code may view it: the usual row-major masks
+            if not self.boxes:
+                masks_tv = tv_tensors.Mask(masks_tv.contiguous())  # any code may view it: the usual row-major masks
             for _ in range(3):
                 image_t, masks_t = self.transform(image_tv, masks_tv)
-                keep, crowd = self._targets(masks_t, class_t)
+                keep, crowd = self._targets(masks_t, class_t, image_t.shape[-2:])
                 if keep.any():
                     break
             else:
                 image_t, masks_t = self._fallback_transform(image_tv, masks_tv)
-                keep, crowd = self._targets(masks_t, class_t)
+                keep, crowd = self._targets(masks_t, class_t, image_t.shape[-2:])
 
-        masks_t, class_t = masks_t[keep], class_t[keep]
+        masks_t, class_t = torch.as_tensor(masks_t)[keep], class_t[keep]
         attr_t = {k: v[keep] for k, v in attr_t.items()}
         if masks_t.shape[0] == 0:  # every instance too small to survive: no target (not an invented class-0 one)
-            masks_t = torch.zeros((0, *image_t.shape[-2:]))
+            masks_t = torch.zeros((0, 4) if self.boxes else (0, *image_t.shape[-2:]))
             class_t = torch.zeros((0,), dtype=torch.long)
             attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
 
@@ -790,150 +823,17 @@ def _norm_cxcywh(boxes_xyxy: torch.Tensor, hw: tuple[int, int]) -> torch.Tensor:
     return torch.stack([cx, cy, w, h], dim=1) / whwh
 
 
-class CocoDetection(_FromRecords, _InstanceWeights, _Sized, Dataset):
-    """COCO object detection -> ``(pixel_values, boxes, class_labels, attrs)``.
+class CocoDetection(CocoInstanceSeg):
+    """COCO object detection -> ``(pixel_values, boxes, class_labels, attrs)``: :class:`CocoInstanceSeg` for
+    ``family="detect"``, from the annotations' boxes alone (a file without masks will do).
 
-    The detection counterpart to :class:`CocoInstanceSeg` for ``family="detect"``.
-    Each item is an augmented, ImageNet-normalized tensor plus per-instance
-    **normalized ``cxcywh`` boxes** ``(num_inst, 4)`` in ``[0, 1]`` (relative to the
-    input) and their contiguous class ids. Boxes ride the **same** transforms
-    as masks via ``tv_tensors.BoundingBoxes``, so LSJ/flip/crop apply identically.
-    ``keep_empty`` keeps the images without annotations, as negatives, and ``rect`` gives each photo in its own shape,
-    both as in :class:`CocoInstanceSeg`.
+    Each item has, in place of the masks, per-instance **normalized ``cxcywh`` boxes** ``(num_inst, 4)`` in ``[0, 1]`` (of
+    the input), which take the same augmentation (``tv_tensors.BoundingBoxes``). A box less than 1 px wide or high after it
+    is no target. The regions to leave out (``iscrowd``, ``aug.ignore_px``) are boxes too. ``copy_paste_prob`` pastes what is
+    in the box, with its background.
     """
 
-    def __init__(
-        self,
-        img_dir: str | Path,
-        json_file: str | Path,
-        imgsz: int = 644,
-        *,
-        transform=None,
-        flip_prob: float | None = None,
-        min_scale: float | None = None,
-        max_scale: float | None = None,
-        aug: AugConfig | dict | None = None,
-        attributes: list[str] | dict | bool = True,
-        shared_aux: tuple[list[AuxHeadSpec], dict] | None = None,
-        keep_empty: bool = False,
-        rect: bool = False,
-        patch_size: int = PATCH_SIZE,
-    ):
-        from pycocotools.coco import COCO
-
-        self.img_dir = Path(img_dir)
-        self.imgsz = imgsz
-        self.keep_empty = keep_empty
-        self.aug = AugConfig.resolve(aug, flip_prob=flip_prob, min_scale=min_scale, max_scale=max_scale)
-        self.coco = COCO(str(json_file))
-        _sanitize_annotations(self.coco, json_file, masks=False)
-        _merge_attribute_sidecar(self.coco, json_file)
-        self.cat2contig, self.contig2cat, self.names, self.num_classes = (
-            _build_category_maps(self.coco)
-        )
-        if shared_aux is not None:
-            self.aux_specs, self._attr_id_maps = shared_aux
-        else:
-            only = None if attributes is True else ([] if attributes is False else attributes)
-            self.aux_specs, self._attr_id_maps = (
-                ([], {}) if only == [] else _build_attribute_maps(
-                    self.coco, only=only, cat2contig=self.cat2contig, contig_names=self.names
-                )
-            )
-        self.ids = [
-            i
-            for i in self.coco.getImgIds()
-            if keep_empty or len(self.coco.getAnnIds(imgIds=i, iscrowd=False)) > 0
-        ]
-        #: Each photo's input ``(height, width)`` with ``rect``, else None (the square).
-        self.patch_size = patch_size
-        self.canvas = self._canvases(imgsz) if rect else None
-        self._pack()
-        self._init_weights()
-        self.transform = transform or TrainAugment(imgsz, self.aug)
-        self._fallback_transform = build_val_transform(imgsz)
-
-    def __len__(self) -> int:
-        return len(self.ids)
-
-    def __getitem__(self, idx: int):
-        from torchvision import tv_tensors
-
-        out_hw = tuple(self.canvas[idx].tolist()) if self.canvas is not None else None
-
-        info, anns = self._records[idx]
-        anns = [a for a in anns if not a["iscrowd"]]
-        img = open_image(self.img_dir / info["file_name"], (info.get("width", 0), info.get("height", 0)))
-
-        boxes, classes, keys = [], [], []
-        attrs: dict[str, list] = {s.name: [] for s in self.aux_specs}
-        rarity_spec = self._rarity[0] if self._rarity is not None else None
-        for ann in anns:
-            x, y, w, h = ann["bbox"]  # COCO xywh, absolute pixels
-            if w <= 0 or h <= 0:
-                continue
-            boxes.append([x, y, x + w, y + h])  # xyxy
-            cls = self.cat2contig[ann["category_id"]]
-            classes.append(cls)
-            if self._rarity is not None:
-                keys.append(self._rarity_key(ann, rarity_spec))
-            ann_attrs = ann.get("attributes", {})
-            for spec in self.aux_specs:
-                attrs[spec.name].append(_attr_label(spec, self._attr_id_maps, ann_attrs, cls))
-
-        H, W = img.height, img.width
-        image_tv = tv_tensors.Image(
-            torch.from_numpy(np.array(img)).permute(2, 0, 1)  # (3, H, W) uint8
-        )
-        if boxes:
-            boxes_tv = tv_tensors.BoundingBoxes(
-                torch.tensor(boxes, dtype=torch.float32),
-                format=tv_tensors.BoundingBoxFormat.XYXY,
-                canvas_size=(H, W),
-            )
-            class_t = torch.tensor(classes, dtype=torch.long)
-            attr_t = {s.name: _attr_tensor(s, attrs[s.name]) for s in self.aux_specs}
-        else:  # a negative (keep_empty), or only boxes without an area: no target, never an invented one
-            boxes_tv = tv_tensors.BoundingBoxes(
-                torch.zeros((0, 4), dtype=torch.float32),
-                format=tv_tensors.BoundingBoxFormat.XYXY,
-                canvas_size=(H, W),
-            )
-            class_t = torch.zeros((0,), dtype=torch.long)
-            attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
-
-        # Apply augmentation; if a crop removes every box, retry, then fall back to a
-        # plain resize that preserves them (mirrors CocoInstanceSeg).
-        image_t = boxes_t = keep = None
-        built_in = getattr(self.transform, "is_train_augment", False)
-        weights = self._instance_weights(keys) if built_in else None
-        for _ in range(3):
-            if built_in:
-                image_t, boxes_t, class_o, attr_o = self.transform(image_tv, boxes_tv, class_t, attr_t, weights=weights,
-                                                                   out_hw=out_hw)
-            else:
-                image_t, boxes_t = self.transform(image_tv, boxes_tv)
-            boxes_t = torch.as_tensor(boxes_t)
-            keep = ((boxes_t[:, 2] - boxes_t[:, 0]) > 1) & ((boxes_t[:, 3] - boxes_t[:, 1]) > 1)
-            if keep.any() or not boxes:  # a negative: augmented once
-                if built_in:
-                    class_t, attr_t = class_o, _follow_aug(self.aux_specs, attr_o, self.transform.last_info)
-                break
-        else:
-            image_t, boxes_t = self._fallback_transform(image_tv, boxes_tv)
-            boxes_t = torch.as_tensor(boxes_t)
-            keep = ((boxes_t[:, 2] - boxes_t[:, 0]) > 1) & ((boxes_t[:, 3] - boxes_t[:, 1]) > 1)
-
-        boxes_t, class_t = boxes_t[keep], class_t[keep]
-        attr_t = {k: v[keep] for k, v in attr_t.items()}
-        if boxes_t.shape[0] == 0:  # every box too thin to survive: no target (not an invented full-image one)
-            boxes_t = torch.zeros((0, 4))
-            class_t = torch.zeros((0,), dtype=torch.long)
-            attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
-
-        if out_hw is not None:  # a letterboxed square (no augmentation) without the rest of its padding
-            image_t = image_t[..., :out_hw[0], :out_hw[1]]
-        return image_t, _norm_cxcywh(boxes_t, image_t.shape[-2:]), class_t, attr_t
+    boxes = True
 
 
 class CocoValImages(_FromRecords, Dataset):

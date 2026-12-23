@@ -59,7 +59,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.calibrate:
         model, best_key = EoMT(args.out, device=args.device), (run.get("val") or {}).get("best_key")
         metrics = model.val(data=args.data, multiview=linked, workers=args.workers)
-        keys = dict.fromkeys(["segm/mAP", "photo/f1", *([best_key] if best_key in metrics else [])])
+        kind = "bbox" if model.model.family == "detect" else "segm"
+        keys = dict.fromkeys([f"{kind}/mAP", "photo/f1", *([best_key] if best_key in metrics else [])])
         if fit_conf:
             conf = fitted_conf(metrics, best_key)
             if conf is not None:
@@ -71,7 +72,7 @@ def main(argv: list[str] | None = None) -> None:
                 model.model.match_thres = metrics[f"{links}/thres"]
             else:
                 print("[average] the validation sets give no threshold: the links keep the last checkpoint's")
-            keys = [f"{links}/thres", f"{links}/f1", "sets/segm/mAP_alone", "sets/segm/mAP_set"]
+            keys = [f"{links}/thres", f"{links}/f1", f"sets/{kind}/mAP_alone", f"sets/{kind}/mAP_set"]
         model.save(args.out)
         for key in keys:
             print(f"{key}: {metrics.get(key, math.nan):.4f}")

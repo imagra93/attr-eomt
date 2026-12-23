@@ -1,7 +1,7 @@
 """Linking the instances of several photos of one subject: a learned set matcher (SuperGlue / LightGlue style).
 
-Each instance of a photo enters as its query embedding (what the class and attribute heads read) plus the box of its
-mask on the input canvas. A few layers of attention let it look at the other instances of its own photo (self) and at
+Each instance of a photo enters as its query embedding (what the class and attribute heads read) plus its box (its
+mask's, in the instance family) on the input canvas. A few layers of attention let it look at the other instances of its own photo (self) and at
 those of the other photos of the set (cross), so a match is decided in context: of three similar windows on one
 wall, the matcher can tell which is which from where each sits relative to the others. The scores of two instances
 of two photos, with a "no partner in that photo" bin, go through a softmax over each photo's instances in both
@@ -24,6 +24,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .box_loss import box_cxcywh_to_xyxy
 
 #: The matcher of a new multi-view post-training (``EoMTModel(matcher=...)``, saved in the checkpoint). A checkpoint's
 #: matcher without ``rel_pos`` is built without it.
@@ -148,6 +150,14 @@ def mask_boxes(mask_logits: torch.Tensor) -> torch.Tensor:
     return torch.where(rows.any(1, keepdim=True), box, torch.zeros_like(box))
 
 
+def query_boxes(out: dict, photo, queries) -> torch.Tensor:
+    """``(M, 4)`` boxes ``x0, y0, x1, y1`` in ``[0, 1]`` of the input of ``queries`` of ``photo`` (an index, or one per
+    query) in a model's output: around their masks (:func:`mask_boxes`), or the boxes of the detect family."""
+    if "pred_boxes" in out:
+        return box_cxcywh_to_xyxy(out["pred_boxes"][photo, queries].detach().float()).clamp(0, 1)
+    return mask_boxes(out["masks_queries_logits"][photo, queries].detach())
+
+
 def matcher_loss(log_p: torch.Tensor, log_bin: torch.Tensor, ids: torch.Tensor, photo: torch.Tensor,
                  group: torch.Tensor, known: torch.Tensor, stats: dict | None = None) -> torch.Tensor:
     """The matcher's loss on one batch of instances: ``-log P(i <-> j)`` for every pair of two photos with the same
@@ -218,11 +228,11 @@ def set_match_loss(model, out: dict, indices, inst_ids: list[torch.Tensor], set_
                    negatives: torch.Tensor | None = None, stats: dict | None = None, every_layer: bool = False) -> torch.Tensor:
     """The matcher's loss on a training batch: its instances are the queries matched to a target (``indices``; the
     target's ``inst_ids`` entry is its id, negative when its links are unknown) and the confident unmatched queries
-    (``negatives`` ``(B, Q)``: no instance, so no partner anywhere), each with its query embedding and the box of its
-    final mask; the photos of a set (``set_ids``) are matched together. Computed in fp32 (its probabilities are what
+    (``negatives`` ``(B, Q)``: no instance, so no partner anywhere), each with its query embedding and its box
+    (:func:`query_boxes`); the photos of a set (``set_ids``) are matched together. Computed in fp32 (its probabilities are what
     the links' threshold is calibrated on). See :func:`matcher_loss`. ``every_layer``: the mean of the loss on every
     layer of the matcher (LightGlue's deep supervision); ``stats`` are the last layer's."""
-    q_embed, masks = out["query_embed"], out["masks_queries_logits"]
+    q_embed = out["query_embed"]
     dev = q_embed.device
     sel, ids, known, photo, group = [], [], [], [], []
     for b, (src, tgt) in enumerate(indices):
@@ -239,7 +249,7 @@ def set_match_loss(model, out: dict, indices, inst_ids: list[torch.Tensor], set_
     if not len(sel):
         return sum(p.sum() for p in model.matcher.parameters()) * 0.0
     feats = q_embed[sel[:, 0], sel[:, 1]]
-    boxes = mask_boxes(masks[sel[:, 0], sel[:, 1]].detach())
+    boxes = query_boxes(out, sel[:, 0], sel[:, 1])
     photo = torch.cat(photo)
     ids, group, known = torch.cat(ids), torch.cat(group), torch.cat(known)
     with torch.autocast(dev.type, enabled=False):

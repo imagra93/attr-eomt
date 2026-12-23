@@ -28,8 +28,9 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch.utils.data import DataLoader, Subset
 
+from ..box_loss import box_cxcywh_to_xyxy, box_iou, share_inside
 from ..data import collate_val, init_worker
-from ..matcher import link_probabilities, mask_boxes
+from ..matcher import link_probabilities, query_boxes
 from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, query_scores, slice_batch
 from ..preprocess import rect_canvas, rect_inputs
 from ..progress import progress
@@ -627,16 +628,21 @@ def sweep(
     """Sweep postprocessing knobs over ``val_ds``, sharing one forward per batch.
 
     ``grid`` is a list of knob dicts, each with any of ``conf_thres`` / ``mask_thresh``
-    / ``max_det`` / ``min_mask_area`` (missing keys take the postprocess defaults).
+    / ``max_det`` / ``min_mask_area`` (missing keys take the postprocess defaults; a detect
+    model has no masks to threshold: the first and ``max_det``).
     The model runs **once per batch**; every grid point re-runs only the (cheap)
     postprocess + COCO encoding on the shared logits, so the expensive forward is
     not repeated. Returns one row per grid point: ``{**knobs, **segm_metrics}``
-    (plus ``bbox/*`` when ``also_bbox``), in the same order as ``grid``.
+    (plus ``bbox/*`` when ``also_bbox``, and only those of a detect model), in the same order as ``grid``.
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
     _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
+    boxed = getattr(model, "family", "instance") == "detect"
+    unread = sorted({k for knobs in grid for k in knobs} & {"mask_thresh", "min_mask_area"})
+    if boxed and unread:
+        raise ValueError(f"sweep: {unread} of a detect model, which has no masks")
     loader = _loader(_by_canvas(val_ds, model), batch_size, num_workers, collate_val)
 
     # One result accumulator per grid point.
@@ -645,34 +651,33 @@ def sweep(
 
     bar = progress(loader, desc="sweep", unit="batch", leave=False, disable=not verbose)
     for out, image_ids, sizes, metas in _forwards(model, bar, device, amp):
-        mql = out["masks_queries_logits"]
-        cql = out["class_queries_logits"]
-
+        kept = ("pred_boxes" if boxed else "masks_queries_logits", "class_queries_logits", "quality_logits")
         for b, (img_id, (orig_w, orig_h), meta) in enumerate(zip(image_ids, sizes, metas)):
-            single = {
-                "masks_queries_logits": mql[b : b + 1],
-                "class_queries_logits": cql[b : b + 1],
-                **({"quality_logits": out["quality_logits"][b : b + 1]} if "quality_logits" in out else {}),
-            }
+            single = {k: out[k][b : b + 1] for k in kept if k in out}
             for gi, knobs in enumerate(grid):
-                res = postprocess_instance(
-                    single,
-                    knobs.get("conf_thres", 0.0),
-                    (orig_w, orig_h),
-                    max_det=int(knobs.get("max_det", 100)),
-                    mask_thresh=float(knobs.get("mask_thresh", 0.5)),
-                    min_mask_area=float(knobs.get("min_mask_area", 0.0)),
-                    preprocess_meta=meta,
-                )
-                seg, box, _ = _records(img_id, res, contig2cat, bbox=also_bbox)
+                conf, max_det = knobs.get("conf_thres", 0.0), int(knobs.get("max_det", 100))
+                if boxed:
+                    res = postprocess_detection(single, conf, (orig_w, orig_h), max_det=max_det, preprocess_meta=meta)
+                else:
+                    res = postprocess_instance(
+                        single,
+                        conf,
+                        (orig_w, orig_h),
+                        max_det=max_det,
+                        mask_thresh=float(knobs.get("mask_thresh", 0.5)),
+                        min_mask_area=float(knobs.get("min_mask_area", 0.0)),
+                        preprocess_meta=meta,
+                    )
+                seg, box, _ = _records(img_id, res, contig2cat, segm=not boxed, bbox=boxed or also_bbox)
                 segm_results[gi] += seg
                 bbox_results[gi] += box
 
     rows: list[dict] = []
     for gi, knobs in enumerate(grid):
         row = dict(knobs)
-        row.update(_cocoeval(val_ds.coco, segm_results[gi], val_ds.ids, "segm", verbose=False))
-        if also_bbox:
+        if not boxed:
+            row.update(_cocoeval(val_ds.coco, segm_results[gi], val_ds.ids, "segm", verbose=False))
+        if boxed or also_bbox:
             row.update(_cocoeval(val_ds.coco, bbox_results[gi], val_ds.ids, "bbox", verbose=False))
         rows.append(row)
     return rows
@@ -761,22 +766,27 @@ def _only(batch):
     return batch[0]
 
 
-def _mask_iou(a: torch.Tensor, b: torch.Tensor) -> np.ndarray:
-    """IoU of two stacks of boolean masks ``(n, H, W)`` x ``(m, H, W)`` -> ``(n, m)``."""
+def _shape_iou(a: torch.Tensor, b: torch.Tensor) -> np.ndarray:
+    """IoU of two stacks of boolean masks ``(n, H, W)`` x ``(m, H, W)``, or of ``xyxy`` boxes ``(n, 4)`` x ``(m, 4)``, ->
+    ``(n, m)``."""
     if not len(a) or not len(b):
         return np.zeros((len(a), len(b)))
     b = b.to(a.device)
+    if a.dim() == 2:
+        return box_iou(a.float(), b.float())[0].cpu().numpy()
     a, b = a.flatten(1).float(), b.flatten(1).float()
     inter = a @ b.T
     return (inter / (a.sum(1)[:, None] + b.sum(1)[None] - inter).clamp_min(1)).cpu().numpy()
 
 
 def _in_ignore(masks: torch.Tensor, ignore: torch.Tensor | None) -> torch.Tensor:
-    """Per detection (``masks`` ``(N, H, W)`` bool), whether at least half of it lies in the ``ignore`` map
-    (1 = left out), on the CPU."""
+    """Per detection (``masks`` ``(N, H, W)`` bool, or ``xyxy`` boxes ``(N, 4)`` in its pixels), whether at least half of
+    it lies in the ``ignore`` map (1 = left out), on the CPU."""
     if ignore is None or not len(masks) or not bool(ignore.any()):
         return torch.zeros(len(masks), dtype=torch.bool)
     ign = ignore.to(masks.device) > 0.5
+    if masks.dim() == 2:
+        return (share_inside(masks, ign) >= 0.5).cpu()
     inside = (masks & ign).flatten(1).sum(1).float() / masks.flatten(1).sum(1).clamp(min=1)
     return (inside >= 0.5).cpu()
 
@@ -789,33 +799,30 @@ _MODES = ("alone", "set")
 _LINK_STATS = ("f1", "precision", "recall", "thres")
 
 
-def _det_ids(r: dict, sel: torch.Tensor, gt_masks: torch.Tensor, gt_ids: torch.Tensor, gate: float,
+def _det_ids(shapes: torch.Tensor, sel: torch.Tensor, there: torch.Tensor, gt_ids: torch.Tensor, gate: float,
              unsure: torch.Tensor | None = None) -> np.ndarray:
-    """Which instance each detection ``sel`` of a photo is: the id of the annotated instance its mask overlaps (IoU >=
-    ``gate``, one to one), -1 for none, -2 when unknown (``unsure``: it may be an instance nobody annotated)."""
+    """Which instance each detection ``sel`` of a photo is: the id of the annotated instance (``there``) its mask or box
+    (``shapes``) overlaps (IoU >= ``gate``, one to one), -1 for none, -2 when unknown (``unsure``: it may be an instance
+    nobody annotated)."""
     d_ids = np.full(len(sel), -1)
     if unsure is not None and len(sel):
         d_ids[unsure[sel.cpu()].numpy()] = -2
-    for d, g in _greedy_pairs(_mask_iou(r["masks"][sel.to(r["masks"].device)], gt_masks), gate):
+    for d, g in _greedy_pairs(_shape_iou(shapes[sel.to(shapes.device)], there), gate):
         d_ids[d] = int(gt_ids[g])
     return d_ids
 
 
-def _link_record(r: dict, embed: torch.Tensor, sel: torch.Tensor, d_ids: np.ndarray, gate_keys: tuple,
-                 masks: torch.Tensor | None = None) -> dict:
-    """What linking needs of one photo's detections ``sel``: their embeddings (``embed`` ``(Q, d)``: L2-normalized as
-    ``emb``, raw as ``feat``, on the CPU), the boxes of their masks (``masks`` ``(Q, h, w)`` logits, for the set
-    matcher), instance ids (:func:`_det_ids`) and gate keys (the class and categorical attributes named by
-    ``gate_keys``)."""
-    q = r["query_idx"][sel.to(r["query_idx"].device)]
-    feat = embed[q.to(embed.device)].float()
+def _link_record(r: dict, out: dict, k: int, sel: torch.Tensor, d_ids: np.ndarray, gate_keys: tuple) -> dict:
+    """What linking needs of the detections ``sel`` of photo ``k`` of a forward: their embeddings (L2-normalized as
+    ``emb``, raw as ``feat``, on the CPU), their boxes (:func:`~eomt.matcher.query_boxes`, for the set matcher), instance
+    ids (:func:`_det_ids`) and gate keys (the class and categorical attributes named by ``gate_keys``)."""
+    q = r["query_idx"][sel.to(r["query_idx"].device)].to(out["query_embed"].device)
+    feat = out["query_embed"][k][q].float()
     classes = r["classes"].tolist()
     aux_ids = {k: r["aux"][k]["ids"].tolist() for k in gate_keys if k != "class"}
     keys = [tuple(classes[i] if k == "class" else aux_ids[k][i] for k in gate_keys) for i in sel.tolist()]
-    rec = {"emb": F.normalize(feat, dim=-1).cpu(), "feat": feat.cpu(), "ids": d_ids, "keys": keys}
-    if masks is not None:
-        rec["box"] = mask_boxes(masks[q.to(masks.device)]).cpu()
-    return rec
+    return {"emb": F.normalize(feat, dim=-1).cpu(), "feat": feat.cpu(), "ids": d_ids, "keys": keys,
+            "box": query_boxes(out, k, q).cpu()}
 
 
 def _flatten_records(records: list[dict], gated: bool, sim_fn=None):
@@ -930,10 +937,12 @@ def _coco_gt(images: list[dict], anns: list[dict], names: dict, ignore=None):
     return coco
 
 
-def set_metric_keys(prefix: str, specs, *, gated: bool = False, groups: dict | None = None) -> list[str]:
-    """The keys :func:`evaluate_sets` returns (the ``metrics.csv`` columns of a set validation, without ``val/``)."""
-    keys = [f"segm/{k}_{m}" for k in ("mAP", "mAP50", "mAP_small", "AR100") for m in _MODES]
-    keys += [f"segm/{k}_{sub}_{m}" for sub in ("linked", "unlinked") for k in ("mAP", "AR100") for m in _MODES]
+def set_metric_keys(prefix: str, specs, *, gated: bool = False, groups: dict | None = None, boxed: bool = False) -> list[str]:
+    """The keys :func:`evaluate_sets` returns (the ``metrics.csv`` columns of a set validation, without ``val/``) of a model
+    of masks, or of boxes (``boxed``)."""
+    kind = "bbox" if boxed else "segm"
+    keys = [f"{kind}/{k}_{m}" for k in ("mAP", "mAP50", "mAP_small", "AR100") for m in _MODES]
+    keys += [f"{kind}/{k}_{sub}_{m}" for sub in ("linked", "unlinked") for k in ("mAP", "AR100") for m in _MODES]
     keys += [f"{n}_{m}" for s in specs for n in attr_metric_names(s) for m in _MODES]
     keys += [f"{unit}/{n}_{m}" for unit in ("photo", "subject") for n in _PHOTO_KEYS for m in _MODES]
     keys += [f"{src}{v}/{n}" for src in LINK_SOURCES for v in ("", "_gated")[: 1 + gated] for n in _LINK_STATS]
@@ -942,7 +951,7 @@ def set_metric_keys(prefix: str, specs, *, gated: bool = False, groups: dict | N
     keys += [f"{src}/cluster_{n}" for src in LINK_SOURCES for n in ("f1", "precision", "recall")]
     for field, values in (groups or {}).items():
         for v in values:
-            keys += [f"{field}={v}/segm/mAP_{m}" for m in _MODES] + [f"{field}={v}/{src}/f1" for src in LINK_SOURCES]
+            keys += [f"{field}={v}/{kind}/mAP_{m}" for m in _MODES] + [f"{field}={v}/{src}/f1" for src in LINK_SOURCES]
     return [f"{prefix}/{k}" for k in keys]
 
 
@@ -976,7 +985,8 @@ def evaluate_sets(
     lying mostly in a photo's ignore region are dropped first; a detection that is no annotated instance in a photo not
     fully annotated, or in an ignore region, takes no part in the links (whether it is an instance is unknown). The GT is
     each photo's own masks at the input resolution (so the size buckets are those of the input size), binarized as the
-    loss does (:func:`binarize_gt`). The keys start with ``prefix`` (:func:`set_metric_keys` lists them):
+    loss does (:func:`binarize_gt`); for a detect model (``sets_ds`` with ``boxes=True``), their boxes, and the ``segm``
+    below is ``bbox``. The keys start with ``prefix`` (:func:`set_metric_keys` lists them):
 
     * ``segm/<metric>_{alone,set}``: COCO segm of the scored photos, predicted alone and together with the rest of the
       set. A model without cross-view sublayers predicts each photo alone either way.
@@ -1012,6 +1022,10 @@ def evaluate_sets(
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
     size = sets_ds.imgsz
+    boxed = getattr(model, "family", "instance") == "detect"
+    if boxed != sets_ds.boxes:
+        raise ValueError(f"the sets have {'boxes' if sets_ds.boxes else 'masks'} and the model gives "
+                         f"{'boxes' if boxed else 'masks'}: CocoSubjectSets(boxes={boxed})")
     aware = is_iou_aware(model)
     specs = _check_attr_vocab(model, sets_ds)
     label_specs = [s for s in specs if not s.regression]
@@ -1052,7 +1066,9 @@ def evaluate_sets(
     for idx, item in progress(loader, desc="val-sets", unit="set", leave=False, disable=not verbose):
         views = item["views"]
         pv = torch.stack([v[0] for v in views]).to(device)
-        gt_masks = [binarize_gt(v[1].to(device)) for v in views]
+        # the annotated instances: masks, or boxes in pixels
+        gt = [box_cxcywh_to_xyxy(v[1].to(device)) * size if boxed else binarize_gt(v[1].to(device)) for v in views]
+        targets = [v[1].to(device) for v in views] if boxed else [g.float() for g in gt]  # as the matching takes them
         gt_ids = [v[4] for v in views]
         extras = item["extras"]
         first = item["photos"][0]
@@ -1064,16 +1080,20 @@ def evaluate_sets(
         gt_of = {}
         for k in (k for k in range(len(views)) if extras[k].get("neg", 1.0) >= 1.0):
             image_id = idx * max_views + k
-            keep = gt_masks[k].flatten(1).any(1).cpu()
+            keep = gt[k].flatten(1).any(1).cpu()
             others = set().union(*(shown[j] for j in range(len(views)) if j != k))
             a_ids = gt_ids[k][keep]
-            gt_of[k] = (image_id, gt_masks[k][keep.to(device)], views[k][2][keep],
+            gt_of[k] = (image_id, gt[k][keep.to(device)], views[k][2][keep],
                         {n: t[keep] for n, t in views[k][3].items()})
             images.append({"id": image_id, "width": size, "height": size})
             img_group[image_id] = grp
-            for g, rle in enumerate(encode_masks(gt_of[k][1])):
-                anns.append({"image_id": image_id, "category_id": int(gt_of[k][2][g]) + 1, "segmentation": rle,
-                             "area": float(mask_utils.area(rle)), "bbox": [float(x) for x in mask_utils.toBbox(rle)],
+            for g, shape in enumerate(_shape_records(gt_of[k][1])):
+                if boxed:
+                    shape["area"] = shape["bbox"][2] * shape["bbox"][3]
+                else:
+                    rle = shape["segmentation"]
+                    shape.update(area=float(mask_utils.area(rle)), bbox=[float(x) for x in mask_utils.toBbox(rle)])
+                anns.append({"image_id": image_id, "category_id": int(gt_of[k][2][g]) + 1, **shape,
                              "linked": int(a_ids[g]) >= 0 and int(a_ids[g]) in others})
         records = {src: [] for src in LINK_SOURCES}
         oracle = {src: [] for src in LINK_SOURCES}
@@ -1087,32 +1107,31 @@ def evaluate_sets(
                     out = (model(pv, trunk=trunk, **own) if m == "alone"
                            else model(pv, set_ids=torch.zeros(len(views), dtype=torch.long), trunk=trunk, **own))
             src = "reid" if m == "alone" else "match"
-            embeds = {src: out["query_embed"]}
             # oracle detections: the queries matched to the annotated instances (each its own detection)
-            matched = match_queries(model, out, [g.float() for g in gt_masks], [v[2].to(device) for v in views])
+            matched = match_queries(model, out, targets, [v[2].to(device) for v in views])
             for k, (q_i, t_i) in enumerate(matched):
                 rec_ids = gt_ids[k][t_i.cpu()].numpy()
                 rec_ids = np.where(rec_ids >= 0, rec_ids, -2)  # an instance whose links are unknown takes no part
                 feat = out["query_embed"][k][q_i.to(device)].float()
                 oracle[src].append({"emb": F.normalize(feat, dim=-1).cpu(), "feat": feat.cpu(),
-                                    "box": mask_boxes(out["masks_queries_logits"][k][q_i.to(device)]).cpu(),
+                                    "box": query_boxes(out, k, q_i.to(device)).cpu(),
                                     "ids": rec_ids, "keys": [() for _ in rec_ids]})
             seen: tuple[dict, list] = ({}, [])  # the labels found in the scored photos of the set, and theirs
             for k in range(len(views)):
-                r = postprocess_instance(slice_batch(out, k), 0.0, (size, size), max_det=max_det, aux_scopes=aux_scopes)
+                r = (postprocess_detection if boxed else postprocess_instance)(
+                    slice_batch(out, k), 0.0, (size, size), max_det=max_det, aux_scopes=aux_scopes)
+                shapes = r["boxes" if boxed else "masks"]
                 # the detections that may be an instance nobody annotated: all of a photo not fully annotated, else
                 # those lying in its ignore region
                 unsure = (torch.ones(r["num_detections"], dtype=torch.bool) if extras[k].get("neg", 1.0) < 1.0
-                          else _in_ignore(r["masks"], extras[k].get("ignore")))
+                          else _in_ignore(shapes, extras[k].get("ignore")))
                 if k in gt_of:
-                    image_id, a_masks, a_cls, a_attrs = gt_of[k]
+                    image_id, a_shapes, a_cls, a_attrs = gt_of[k]
                     classes, scores = r["classes"].tolist(), r["scores"].tolist()
                     counted = (~unsure).nonzero().flatten()  # detections in an ignore region do not count
-                    rles = encode_masks(r["masks"][counted.to(r["masks"].device)])
-                    for i, rle in zip(counted.tolist(), rles):
-                        dets[m].append({"image_id": image_id, "category_id": classes[i] + 1, "score": scores[i],
-                                        "segmentation": rle})
-                    iou = _mask_iou(r["masks"], a_masks)
+                    for i, shape in zip(counted.tolist(), _shape_records(shapes[counted.to(shapes.device)])):
+                        dets[m].append({"image_id": image_id, "category_id": classes[i] + 1, "score": scores[i], **shape})
+                    iou = _shape_iou(shapes, a_shapes)
                     iou[np.array(classes)[:, None] != a_cls.numpy()[None]] = 0.0
                     aux_ids = {s.name: r["aux"][s.name]["ids"].tolist() for s in specs if not s.regression}
                     aux_vals = {s.name: r["aux_values"][s.name].tolist() for s in specs if s.regression}
@@ -1137,13 +1156,11 @@ def evaluate_sets(
                     out["class_queries_logits"][k], None, out["quality_logits"][k] if "quality_logits" in out else None,
                     score=link_score, iou_aware=aware)[0][r["query_idx"]]
                 sel = (kept_by >= link_conf).nonzero().flatten()
-                d_ids = _det_ids(r, sel, gt_masks[k], gt_ids[k], iou_gate, unsure)
-                for src, e in embeds.items():
-                    records[src].append(_link_record(r, e[k], sel, d_ids, gate_keys, out["masks_queries_logits"][k]))
-                del r
+                d_ids = _det_ids(shapes, sel, gt[k], gt_ids[k], iou_gate, unsure)
+                records[src].append(_link_record(r, out, k, sel, d_ids, gate_keys))
+                del r, shapes
             if gt_of:
                 labels["subject", m].append(_label_hits(*seen))
-            del embeds
         del out, trunk
         for src, recs in records.items():
             sim_fn = joint_sim if src == "match" else None
@@ -1156,7 +1173,7 @@ def evaluate_sets(
     metrics: dict[str, float] = {}
     cluster_thres = None
     if parts is not None:  # the main process scores the sets of all
-        metrics, cluster_thres = _score_sets(sets_ds, parts, specs, prefix, variants, deployed, thres, fields)
+        metrics, cluster_thres = _score_sets(sets_ds, parts, specs, prefix, deployed, thres, fields)
     cluster_thres = broadcast(cluster_thres)  # every process clusters its own subjects, at the main process's thresholds
     counts = {src: [0.0, 0.0, 0] for src in LINK_SOURCES}
     for by_src in anchors.values():
@@ -1173,9 +1190,17 @@ def evaluate_sets(
     return metrics if parts is not None else {}
 
 
-def _score_sets(sets_ds, parts, specs, prefix, variants, deployed, thres, fields):
+def _shape_records(shapes: torch.Tensor) -> list[dict]:
+    """What COCO's records say of each mask ``(N, H, W)`` (``segmentation``) or ``xyxy`` box ``(N, 4)`` (``bbox``)."""
+    if shapes.dim() == 2:
+        return [{"bbox": [x0, y0, x1 - x0, y1 - y0]} for x0, y0, x1, y1 in shapes.tolist()]
+    return [{"segmentation": rle} for rle in encode_masks(shapes)]
+
+
+def _score_sets(sets_ds, parts, specs, prefix, deployed, thres, fields):
     """The metrics of :func:`evaluate_sets` from the gathered results of every process, and the thresholds the subjects
     are clustered at (the given ``thres`` for ``match``, else this validation's best)."""
+    kind = "bbox" if sets_ds.boxes else "segm"
     images = [x for p in parts for x in p[0]]
     anns = [x for p in parts for x in p[1]]
     dets = {m: [x for p in parts for x in p[2][m]] for m in _MODES}
@@ -1194,11 +1219,11 @@ def _score_sets(sets_ds, parts, specs, prefix, variants, deployed, thres, fields
     metrics: dict[str, float] = {}
     for m in _MODES:
         # copies: ``loadRes`` writes ``bbox`` / ``area`` into the result dicts, which breaks a second evaluation of them
-        ev = _cocoeval(coco, [dict(d) for d in dets[m]], ids, "segm", False)
-        metrics.update({f"{prefix}/segm/{k}_{m}": ev[f"segm/{k}"] for k in ("mAP", "mAP50", "mAP_small", "AR100")})
+        ev = _cocoeval(coco, [dict(d) for d in dets[m]], ids, kind, False)
+        metrics.update({f"{prefix}/{kind}/{k}_{m}": ev[f"{kind}/{k}"] for k in ("mAP", "mAP50", "mAP_small", "AR100")})
         for sub, sub_coco in subsets.items():
-            ev = _cocoeval(sub_coco, [dict(d) for d in dets[m]], ids, "segm", False)
-            metrics.update({f"{prefix}/segm/{k}_{sub}_{m}": ev[f"segm/{k}"] if ev[f"segm/{k}"] >= 0 else math.nan
+            ev = _cocoeval(sub_coco, [dict(d) for d in dets[m]], ids, kind, False)
+            metrics.update({f"{prefix}/{kind}/{k}_{sub}_{m}": ev[f"{kind}/{k}"] if ev[f"{kind}/{k}"] >= 0 else math.nan
                             for k in ("mAP", "AR100")})
         for s in specs:
             if s.regression:
@@ -1224,8 +1249,8 @@ def _score_sets(sets_ds, parts, specs, prefix, variants, deployed, thres, fields
             img_ids = [i for i in ids if in_group(group_of.get(i, ()))]
             wanted = set(img_ids)
             for m in _MODES:
-                got = _cocoeval(coco, [dict(d) for d in dets[m] if d["image_id"] in wanted], img_ids, "segm", False)
-                metrics[f"{prefix}/{f}={v}/segm/mAP_{m}"] = got["segm/mAP"]
+                got = _cocoeval(coco, [dict(d) for d in dets[m] if d["image_id"] in wanted], img_ids, kind, False)
+                metrics[f"{prefix}/{f}={v}/{kind}/mAP_{m}"] = got[f"{kind}/mAP"]
             n = sum(c for g, c in n_true.items() if in_group(g))
             for src in LINK_SOURCES:
                 pairs = [x for x in links[(src, deployed)] if in_group(x[2])]

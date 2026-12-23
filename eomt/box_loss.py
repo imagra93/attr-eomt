@@ -61,6 +61,17 @@ def generalized_box_iou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     return iou - (area - union) / area.clamp(min=1e-6)
 
 
+def share_inside(boxes: Tensor, region: Tensor) -> Tensor:
+    """The share of the area of each of ``boxes`` ``(N, 4)`` (``xyxy``, in pixels of ``region``) that lies in ``region``
+    ``(H, W)`` (1: in it), read at the nearest pixel edges; 0 for a box without area."""
+    h, w = region.shape
+    total = F.pad(region.double().cumsum(0).cumsum(1), (1, 0, 1, 0))  # [y, x]: what is above and to the left of an edge
+    x0, y0, x1, y1 = boxes.round().long().unbind(-1)
+    (x0, x1), (y0, y1) = (e.clamp(0, w) for e in (x0, x1)), (e.clamp(0, h) for e in (y0, y1))
+    inside = total[y1, x1] - total[y0, x1] - total[y1, x0] + total[y0, x0]
+    return (inside / ((x1 - x0) * (y1 - y0)).clamp(min=1)).float()
+
+
 def masks_to_norm_boxes(masks: Tensor, thresh: float = 0.1) -> Tensor:
     """Tight boxes of ``(N, H, W)`` instance masks as normalized ``cxcywh`` ``(N, 4)`` in ``[0, 1]``.
 
@@ -155,10 +166,28 @@ class DetectionLoss(nn.Module):
         predictions_indices = torch.cat([src for (src, _) in indices])
         return batch_indices, predictions_indices
 
-    def loss_labels(self, class_queries_logits, class_labels, indices) -> dict[str, Tensor]:
+    @torch.no_grad()
+    def negative_weights(self, pred_boxes: Tensor, ignore_masks: list[Tensor | None] | None, neg_weight: Tensor | None,
+                         inside: float = 0.5) -> Tensor | None:
+        """As :meth:`eomt.loss.EoMTLoss.negative_weights`: ``(B, Q)`` weights of the "no object" term of every query, 0
+        for one whose predicted box has at least ``inside`` of its area in the photo's ignore region."""
+        if ignore_masks is None and neg_weight is None:
+            return None
+        w = torch.ones(pred_boxes.shape[:2], device=pred_boxes.device)
+        if neg_weight is not None:
+            w = w * neg_weight.to(w).view(-1, 1)
+        for i, region in enumerate(ignore_masks or ()):
+            if region is not None:
+                side = pred_boxes.new_tensor(region.shape[::-1], dtype=torch.float32).repeat(2)
+                boxes = box_cxcywh_to_xyxy(pred_boxes[i].float()) * side
+                w[i] = w[i] * (share_inside(boxes, region.to(w)) < inside).to(w)
+        return w
+
+    def loss_labels(self, class_queries_logits, class_labels, indices, negatives: Tensor | None = None) -> dict[str, Tensor]:
+        """Class CE. ``negatives`` ``(B, Q)`` scales the "no object" term of each unmatched query
+        (:meth:`negative_weights`); the normalisation stays that of the full loss."""
         pred_logits = class_queries_logits
         batch_size, num_queries, _ = pred_logits.shape
-        criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
         idx = self._get_predictions_permutation_indices(indices)
         target_classes_o = torch.cat(
             [target[j] for target, (_, j) in zip(class_labels, indices)]
@@ -168,8 +197,13 @@ class DetectionLoss(nn.Module):
             device=pred_logits.device,
         )
         target_classes[idx] = target_classes_o
-        loss_ce = criterion(pred_logits.transpose(1, 2), target_classes)
-        return {"loss_cross_entropy": loss_ce}
+        if negatives is None:
+            criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
+            return {"loss_cross_entropy": criterion(pred_logits.transpose(1, 2), target_classes)}
+        weight, kept = self.empty_weight[target_classes], negatives.to(pred_logits.device, torch.float32).clone()
+        kept[idx] = 1.0  # the matched ones
+        loss = F.cross_entropy(pred_logits.float().transpose(1, 2), target_classes, reduction="none")
+        return {"loss_cross_entropy": (weight * kept * loss).sum() / weight.sum()}
 
     def loss_boxes(self, pred_boxes, box_labels, indices, num_boxes) -> dict[str, Tensor]:
         idx = self._get_predictions_permutation_indices(indices)
@@ -223,6 +257,8 @@ class DetectionLoss(nn.Module):
         indices: list[tuple[Tensor, Tensor]] | None = None,  # the matching, already made (loss.match_predictions)
         pred_quality: Tensor | None = None,  # (B, Q) box-quality logits: adds loss_quality, as EoMTLoss's
         maps: Tensor | None = None,  # (B, Q, h, w) logits the boxes come from: adds loss_map (:meth:`loss_maps`)
+        ignore_masks: list[Tensor | None] | None = None,  # partial labels (:meth:`negative_weights`)
+        neg_weight: Tensor | None = None,
     ) -> tuple[dict[str, Tensor], list]:
         pred_boxes, box_labels = masks_queries_logits, mask_labels
         if indices is None:
@@ -230,7 +266,8 @@ class DetectionLoss(nn.Module):
         num_boxes = self.get_num_boxes(class_labels, device=class_queries_logits.device)
         losses = {
             **self.loss_boxes(pred_boxes, box_labels, indices, num_boxes),
-            **self.loss_labels(class_queries_logits, class_labels, indices),
+            **self.loss_labels(class_queries_logits, class_labels, indices,
+                               self.negative_weights(pred_boxes, ignore_masks, neg_weight)),
         }
         if maps is not None:
             losses.update(self.loss_maps(maps, box_labels, indices, num_boxes))

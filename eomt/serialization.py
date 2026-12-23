@@ -597,5 +597,5 @@ def format_summary(summary: dict[str, Any]) -> str:
 
 
 #: The metrics :func:`format_summary` shows of a checkpoint's metrics row, when it has them.
-_HEADLINE = ("val/segm/mAP", "val/bbox/mAP", "val/sets/segm/mAP_alone", "val/sets/segm/mAP_set",
-             "val/sets/segm/mAP_linked_set", "val/sets/match/f1", "val/sets/match/cluster_f1")
+_HEADLINE = ("val/segm/mAP", "val/bbox/mAP", *(f"val/sets/{t}/{k}" for t in ("segm", "bbox") for k in (
+    "mAP_alone", "mAP_set", "mAP_linked_set")), "val/sets/match/f1", "val/sets/match/cluster_f1")

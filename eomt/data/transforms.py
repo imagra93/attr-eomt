@@ -19,7 +19,7 @@ Pipeline order (per training sample)::
                                         is not made: the crop below samples the photo's own pixels at that scale)
     choose crop window                 (random, or instance-aware)
     rotate / shear / perspective + crop  (ONE bilinear resampling of image and soft masks / box corners)
-    [mosaic | mixup | copy-paste]      (optional, instance family only)
+    [mosaic | mixup | copy-paste]      (optional)
     colour jitter, gamma, grayscale, noise, glare, safe erasing   (image only)
     ImageNet normalise
 
@@ -48,6 +48,7 @@ from torchvision.transforms import v2
 from torchvision.transforms.v2 import functional as TF  # noqa: N812
 
 from ..config import read_settings
+from ..postprocess import boxes_from_masks
 from ..preprocess import IMAGENET_MEAN, IMAGENET_STD
 
 _MEAN = IMAGENET_MEAN.tolist()
@@ -105,13 +106,14 @@ class AugConfig:
     * ``erasing_*`` — random rectangles filled with a flat colour; with ``erasing_avoid_instances`` they never touch
       an instance (so thin objects are never erased while keeping their label).
 
-    **Multi-image (instance family only; off by default)**
+    **Multi-image (off by default)**
 
     * ``mosaic_prob`` — 2×2 mosaic of four samples (each cell is an independently augmented half-size crop).
     * ``mixup_prob`` / ``mixup_alpha`` — blend two samples, ``λ ~ Beta(α, α)``; instances of both are kept.
     * ``copy_paste_prob`` / ``copy_paste_max`` / ``copy_paste_context_px`` — paste up to ``copy_paste_max`` instances
       (pixels inside their mask, feathered by ``copy_paste_context_px``) from another sample; the pasted instances
-      occlude the existing masks.
+      occlude the existing masks. Without masks (the detect family) an instance is what its box holds, background and
+      all, and the boxes it covers shrink to what is left in view.
     * ``multi_until`` — the share of the training (by epochs) after which none of the three fires: more instances per
       photo while the model learns, then the photos as they are, which the EMA and the last epochs settle on (DEIM);
       ``1.0``: all along. The trainer moves it on at each epoch (:attr:`TrainAugment.progress`).
@@ -140,7 +142,10 @@ class AugConfig:
     * ``ignore_px`` (``0`` = off) — an instance that comes out smaller than this (the side of a square of its area, in
       input pixels) is left out of the loss, neither an instance nor background: at that scale there is nothing to learn
       it from, and the samples that show it larger still teach it (SNIP). A photo with nothing larger, in any of 3 crops,
-      keeps what it has. Instance family, photo by photo.
+      keeps what it has. Photo by photo, not in sets.
+
+    The detect family has no masks: sizes (``zoom_small_px``, ``ignore_px``) are those of the box, which is larger than
+    the object in it, so the same objects need a larger value there.
     """
 
     # geometry
@@ -451,6 +456,18 @@ def _box_area(b: torch.Tensor) -> torch.Tensor:
     return (b[:, 2] - b[:, 0]).clamp(min=0) * (b[:, 3] - b[:, 1]).clamp(min=0)
 
 
+def box_masks(boxes: torch.Tensor, hw: tuple[int, int]) -> torch.Tensor:
+    """``boxes`` ``(N, 4)`` (``xyxy``, pixels) as masks ``(N, *hw)`` float: 1 at the pixels whose centre is in the box."""
+    x0, y0, x1, y1 = boxes[:, :, None].unbind(1)
+    row, col = (torch.arange(n)[None] + 0.5 for n in hw)
+    return (((row >= y0) & (row < y1))[:, :, None] & ((col >= x0) & (col < x1))[:, None]).float()
+
+
+def boxes_left(boxes: torch.Tensor, whole: torch.Tensor, left: torch.Tensor) -> torch.Tensor:
+    """``boxes``, those of which something hides a part around what is ``left`` of them (``whole``: :func:`box_masks`)."""
+    return torch.where((_mass(left) < _mass(whole))[:, None], boxes_from_masks(left > 0).to(boxes), boxes)
+
+
 #: What the augmentation measures per output instance (``TrainAugment.last_info``), carried through the multi-image ops.
 _SIGNALS = ("visible", "flipped")
 
@@ -698,7 +715,7 @@ class TrainAugment:
         w = self._instance_weights(weights, labels)
 
         multi = None
-        if full and not is_boxes and sampler is not None and float(self.progress) < c.multi_until:
+        if full and sampler is not None and float(self.progress) < c.multi_until:
             for name, p in (("mosaic", c.mosaic_prob), ("copy_paste", c.copy_paste_prob), ("mixup", c.mixup_prob)):
                 if _coin(p):
                     multi = name
@@ -876,8 +893,8 @@ class TrainAugment:
                 focus = self._pick_focus(n, weights)
         s = _uniform(c.zoom_scale) if zoom else _uniform((c.min_scale, c.max_scale))
         fit = min(S / H, S / W)
-        if focus is not None and not zoom and c.instance_crop_visibility_px > 0 and not is_boxes:
-            w0 = self._band_width(tgt[focus])
+        if focus is not None and not zoom and c.instance_crop_visibility_px > 0:  # of a box: its short side
+            w0 = float((tgt[focus, 2:] - tgt[focus, :2]).amin()) if is_boxes else self._band_width(tgt[focus])
             if w0 > 0:
                 s = min(max(s, c.instance_crop_visibility_px / (w0 * fit)), c.max_scale * 1.5)
         r = fit * s
@@ -1073,7 +1090,8 @@ class TrainAugment:
 
     def _raw(self, sampler):
         s = sampler()
-        return (_as_tensor(s["image"]), _as_mask(_as_tensor(s["target"])), s["labels"], s["attrs"],
+        target = _as_tensor(s["target"])
+        return (_as_tensor(s["image"]), target if target.dim() == 2 else _as_mask(target), s["labels"], s["attrs"],
                 self._instance_weights(s.get("weights"), s["labels"]))
 
     def _mosaic(self, img, tgt, labels, attrs, weights, sampler, out_hw):
@@ -1088,12 +1106,16 @@ class TrainAugment:
             ri, ci = divmod(cell, 2)
             im_k, t_k, l_k, a_k, w_k = samples[k]
             Ho, Wo = hs[ri], ws[ci]
-            out_i, out_m, info = self._geometry(im_k, t_k, (Ho, Wo), w_k, False, with_focus=self._any(l_k))
+            boxes = t_k.dim() == 2
+            out_i, out_m, info = self._geometry(im_k, t_k, (Ho, Wo), w_k, boxes, with_focus=self._any(l_k))
             y_off, x_off = ri * hs[0], ci * ws[0]
             canvas[:, y_off:y_off + Ho, x_off:x_off + Wo] = out_i
-            full = torch.zeros(out_m.shape[0], H, W)
-            full[:, y_off:y_off + Ho, x_off:x_off + Wo] = out_m
-            masks.append(full)
+            if boxes:
+                masks.append(out_m + out_m.new_tensor([x_off, y_off, x_off, y_off]))
+            else:
+                full = torch.zeros(out_m.shape[0], H, W)
+                full[:, y_off:y_off + Ho, x_off:x_off + Wo] = out_m
+                masks.append(full)
             labs.append(l_k)
             atts.append(a_k)
             sigs.append(info)
@@ -1103,20 +1125,24 @@ class TrainAugment:
     def _mixup(self, img_f, tgt, labels, attrs, signals, sampler):
         """Blend with a second augmented sample (lambda ~ Beta(a, a)); the instances of both are kept."""
         im2, t2, l2, a2, w2 = self._raw(sampler)
-        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False, with_focus=self._any(l2))
+        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, t2.dim() == 2, with_focus=self._any(l2))
         lam = float(torch.distributions.Beta(self.cfg.mixup_alpha, self.cfg.mixup_alpha).sample())
         attrs_o = {k: torch.cat([attrs[k], a2[k]], 0) for k in attrs}
         return lam * img_f + (1.0 - lam) * o2, torch.cat([tgt, m2], 0), torch.cat([labels, l2], 0), attrs_o, _cat_signals([signals, info])
 
     def _copy_paste(self, img_f, tgt, labels, attrs, signals, sampler):
-        """Paste up to ``copy_paste_max`` instances (their pixels, feathered) from another sample; they occlude existing masks."""
+        """Paste up to ``copy_paste_max`` instances (their pixels, feathered) from another sample; they occlude existing masks.
+        Of boxes, all that is in them."""
         c = self.cfg
         im2, t2, l2, a2, w2 = self._raw(sampler)
-        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, False, with_focus=self._any(l2))
+        o2, m2, info = self._geometry(im2, t2, img_f.shape[-2:], w2, t2.dim() == 2, with_focus=self._any(l2))
+        boxes, boxes2 = (tgt, m2) if t2.dim() == 2 else (None, None)
+        if boxes is not None:
+            tgt, m2 = box_masks(boxes, img_f.shape[-2:]), box_masks(boxes2, img_f.shape[-2:])
         mass = m2.flatten(1).sum(1)
         cand = [i for i in range(m2.shape[0]) if float(mass[i]) >= max(c.min_mask_mass, 1.0) and l2[i] >= 0]
         if not cand:
-            return img_f, tgt, labels, attrs, signals
+            return img_f, tgt if boxes is None else boxes, labels, attrs, signals
         perm = torch.randperm(len(cand)).tolist()
         pick = [cand[i] for i in perm[: _randint(1, min(c.copy_paste_max, len(cand)))]]
         sel = m2[pick]
@@ -1130,6 +1156,8 @@ class TrainAugment:
         img_f = img_f * (1.0 - alpha) + o2 * alpha
         occluded = tgt * (1.0 - union)  # occlusion: pasted pixels replace the old instances there
         signals = {**signals, "visible": signals["visible"] * _fraction(_mass(occluded), _mass(tgt))}
+        if boxes is not None:
+            occluded, sel = boxes_left(boxes, tgt, occluded), boxes2[pick]
         return (
             img_f,
             torch.cat([occluded, sel], 0),

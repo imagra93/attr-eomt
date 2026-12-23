@@ -48,6 +48,8 @@ from ..matcher import DEFAULT_MATCHER, set_match_loss
 from ..config import (
     AUTO,
     DEFAULT_IMAGE_SIZE,
+    DEFAULT_LOSS_WEIGHTS,
+    DETECT_LOSS_WEIGHTS,
     EOMT_CONFIGS,
     INFERENCE_DEFAULTS,
     PATCH_SIZE,
@@ -270,7 +272,7 @@ class ValConfig:
     every detection up to ``max_det`` per image scoring at least ``conf_thres`` (0: COCO mAP's convention).
     ``group_by`` (an image field, or several) adds the main metrics per value of that field. ``best_key`` is the
     ``metrics.csv`` validation column (without ``val/``) ``best.pt`` is chosen on, highest first (default: ``segm/mAP``,
-    ``bbox/mAP`` for the detect family, ``sets/segm/mAP_set`` for a multi-view post-training, ``sets/match/f1`` for a
+    ``bbox/mAP`` for the detect family, ``sets/segm/mAP_set`` (``sets/bbox/mAP_set``) for a multi-view post-training, ``sets/match/f1`` for a
     set matcher alone)."""
 
     interval: int = 1
@@ -298,10 +300,10 @@ def _matcher_config(src: Mapping | None, rel_pos: bool) -> dict:
     return {**DEFAULT_MATCHER, **({"rel_pos": False, **src} if src else {"rel_pos": bool(rel_pos)})}
 
 
-def _post_loss_weights(ckpt: Mapping, own: Mapping | None) -> dict:
+def _post_loss_weights(ckpt: Mapping, own: Mapping | None, family: str = "instance") -> dict:
     """The loss weights of a new multi-view post-training: its checkpoint's, with ``multiview.loss_weights`` over
     them. The quality head is the checkpoint's, so its weight cannot go to or from 0."""
-    out = normalize_loss_weights({**ckpt, **{k: v for k, v in (own or {}).items() if v is not None}})
+    out = normalize_loss_weights({**ckpt, **{k: v for k, v in (own or {}).items() if v is not None}}, family=family)
     if bool(out["quality_weight"]) != bool(ckpt["quality_weight"]):
         raise ValueError("multiview.loss_weights cannot add or remove the quality head (quality_weight 0 or not): "
                          "the head is the checkpoint's")
@@ -310,7 +312,7 @@ def _post_loss_weights(ckpt: Mapping, own: Mapping | None) -> dict:
 
 @dataclass
 class MultiviewConfig:
-    """A post-training of an instance-segmentation checkpoint (``init_weights``) on sets of photos of one subject: the
+    """A post-training of a checkpoint (``init_weights``), of masks or of boxes, on sets of photos of one subject: the
     images' ``subject_id`` groups the photos, and the annotations' ``instance_id`` links the instances across them
     (:mod:`eomt.data.subjects`).
 
@@ -360,7 +362,9 @@ class MultiviewConfig:
         if self.loss_weights is not None:
             if not isinstance(self.loss_weights, Mapping):
                 raise ValueError(f"multiview.loss_weights is a dict of loss weights, got {self.loss_weights!r}")
-            normalize_loss_weights(self.loss_weights)  # unknown keys are refused here, before the checkpoint is read
+            known = {**DEFAULT_LOSS_WEIGHTS, **DETECT_LOSS_WEIGHTS}  # (of which family: with the checkpoint)
+            if set(self.loss_weights) - set(known):  # refused here, before the checkpoint is read
+                normalize_loss_weights(self.loss_weights)
             self.loss_weights = dict(self.loss_weights)
         if isinstance(self.sets, Mapping):
             self.sets = SubjectSetConfig(**self.sets)
@@ -473,13 +477,15 @@ def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: flo
 
 #: Parameter groups of a multi-view post-training -> name prefixes (the query blocks are added per model). The detail
 #: branch: its deformable attention goes with the query blocks it lives in, its readouts of the mask with the heads; its
-#: CNN stays frozen, like the FPN.
+#: CNN stays frozen, like the FPN. Of the detect family's boxes, what tells a query its box goes with the blocks, the rest
+#: with the heads.
 _MULTIVIEW_GROUPS = {
     "xview": ("eomt.xview.", "eomt.xview_trunk."),
     "matcher": ("matcher.",),
     "query_blocks": ("eomt.cross_blocks.", "eomt.query.", "eomt.detail_branch.deform.", "eomt.detail_branch.v4.",
-                     "eomt.detail_branch.v_fine."),
-    "heads": ("eomt.class_predictor.", "eomt.mask_head.", "eomt.upscale_block.", "eomt.quality_head.",
+                     "eomt.detail_branch.v_fine.", "eomt.box_refiner.place."),
+    "heads": ("eomt.class_predictor.", "eomt.mask_head.", "eomt.upscale_block.", "eomt.quality_head.", "eomt.box_head.",
+              "eomt.box_refiner.steps.",
               "eomt.layernorm.", "aux_heads.", "eomt.detail_branch.q4.", "eomt.detail_branch.q2."),
 }
 
@@ -660,14 +666,15 @@ def _extra_negatives(model, out: dict, indices, extras: dict | None, conf: float
     """``(B, Q)`` bool: the queries no target matched that score at least ``conf`` (by ``score``, as inference scores
     them), in a fully annotated photo and outside its ignore regions: the false detections and duplicates that make false links at
     inference, negatives of the matching loss."""
-    cls, masks, quality = out["class_queries_logits"], out["masks_queries_logits"], out.get("quality_logits")
+    cls, masks, quality = out["class_queries_logits"], out.get("masks_queries_logits"), out.get("quality_logits")
     unmatched = torch.ones(cls.shape[:2], dtype=torch.bool, device=cls.device)
     for b, (src, _) in enumerate(indices):
         unmatched[b, src.to(cls.device)] = False
-    scores = torch.stack([query_scores(cls[b], masks[b], None if quality is None else quality[b], score=score,
-                                       iou_aware=is_iou_aware(model))[0] for b in range(cls.shape[0])])
+    scores = torch.stack([query_scores(cls[b], None if masks is None else masks[b], None if quality is None else quality[b],
+                                       score=score, iou_aware=is_iou_aware(model))[0] for b in range(cls.shape[0])])
     if extras is not None:
-        unmatched &= model.eomt.criterion.negative_weights(masks, extras["ignore"], extras["neg_weight"]) >= 1.0
+        shapes = out["pred_boxes"] if masks is None else masks
+        unmatched &= model.eomt.criterion.negative_weights(shapes, extras["ignore"], extras["neg_weight"]) >= 1.0
     return unmatched & (scores >= conf)
 
 
@@ -692,7 +699,7 @@ def build_val_parts(*, val_images, val_json, imgsz: int, aug_cfg, aux, is_detect
     if sets is not None:
         parts["sets"] = CocoSubjectSets(val_images, val_json, imgsz=imgsz, aug=aug_cfg, seed=0, augment=False,
                                         sets={**dataclasses.asdict(sets), "p_single": 0.0, "p_hard": 0.0, "p_random": 0.0},
-                                        shared_aux=aux, fixed=fixed, rect=rect, patch_size=patch_size)
+                                        shared_aux=aux, fixed=fixed, rect=rect, patch_size=patch_size, boxes=is_detect)
     return parts
 
 
@@ -710,7 +717,8 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
         for f, values in group_values(ds.coco, ds.ids, group_by).items():
             keys += [f"{f}={v}/{t}/mAP" for v in values for t in (("bbox",) if is_detect else ("segm", "bbox"))]
     if "sets" in parts:
-        keys += set_metric_keys("sets", specs, gated=bool(link_group_by), groups=set_group_values(parts["sets"], group_by))
+        keys += set_metric_keys("sets", specs, gated=bool(link_group_by), groups=set_group_values(parts["sets"], group_by),
+                                boxed=is_detect)
     return keys
 
 
@@ -786,9 +794,9 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
                                      link_score=link_score, thres=thres, group_by=group_by))
         if main:
             g = "_gated" if link_group_by else ""
-            m = lambda k: metrics.get(f"sets/{k}", float("nan"))  # noqa: E731
-            LOG.info(f"{tag} val sets: segm mAP {_fmt(m('segm/mAP_alone'), 4)} alone -> {_fmt(m('segm/mAP_set'), 4)} with "
-                  f"the set (linked instances {_fmt(m('segm/mAP_linked_alone'), 4)} -> {_fmt(m('segm/mAP_linked_set'), 4)});"
+            m, t = lambda k: metrics.get(f"sets/{k}", float("nan")), "bbox" if is_detect else "segm"  # noqa: E731
+            LOG.info(f"{tag} val sets: {t} mAP {_fmt(m(f'{t}/mAP_alone'), 4)} alone -> {_fmt(m(f'{t}/mAP_set'), 4)} with "
+                  f"the set (linked instances {_fmt(m(f'{t}/mAP_linked_alone'), 4)} -> {_fmt(m(f'{t}/mAP_linked_set'), 4)});"
                   f" what each set has: F1 {_fmt(m('subject/f1_alone'), 4)} -> {_fmt(m('subject/f1_set'), 4)};"
                   f" links F1 {_fmt(m(f'match{g}/f1'))} at {_fmt(m(f'match{g}/thres'), 2)} (re-ID of the photos alone "
                   f"{_fmt(m(f'reid{g}/f1'))}), at the stored threshold {_fmt(m('match/f1_stored'))}; identities per "
@@ -1012,8 +1020,8 @@ def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgs
         if train_transform is not None:
             raise ValueError("imgsz_mix: with the built-in augmentation only")
     _rect(rect, family, train_transform)
-    if aug_cfg.ignore_px and (family == "detect" or train_transform is not None or mv is not None):
-        raise ValueError("aug.ignore_px: the instance family photo by photo, with the built-in augmentation, only")
+    if aug_cfg.ignore_px and (train_transform is not None or mv is not None):
+        raise ValueError("aug.ignore_px: photo by photo, with the built-in augmentation, only")
     if inference and set(inference) - set(INFERENCE_DEFAULTS):
         raise ValueError(f"inference: unknown keys {sorted(set(inference) - set(INFERENCE_DEFAULTS))} "
                          f"(allowed: {', '.join(INFERENCE_DEFAULTS)})")
@@ -1038,6 +1046,17 @@ def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgs
     return mcfg, ocfg, acfg, vcfg, mv, aug_cfg, _save_epoch_set(save_epochs, epochs)
 
 
+def _trained_family(a: Mapping) -> str:
+    """The family a run of :func:`train` with these keywords trains: its start checkpoint's (one of masks starts a model of
+    boxes too), or the one asked for when it has none (or one on the Hub, not read here)."""
+    start = a["resume"] or a["init_weights"]
+    if not start or is_hf_ref(start):
+        return a["family"]
+    task = load_raw(resolve_checkpoint(start, prefer="last" if a["resume"] else "best"), mmap=True).get("task")
+    boxes = a["family"] == "detect" and not a["resume"] and a["multiview"] is None
+    return "detect" if boxes or task == "detect" else "instance"
+
+
 def check_train(**kw) -> dict:
     """Check a :func:`train` run without training it, in seconds and without a GPU: its keywords, every settings
     section as :func:`train` checks it (unknown keys, bad values, conflicts), the files it reads (the data, the
@@ -1059,7 +1078,7 @@ def check_train(**kw) -> dict:
         **{k: a[k] for k in inspect.signature(_settings).parameters if k != "switches"},
         switches={k: a[k] for k in _SWITCHES})
     if mv is not None and not (a["init_weights"] or a["resume"]):
-        raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
+        raise ValueError("multiview post-trains a checkpoint: pass init_weights (or resume)")
     if not (a["init_weights"] or a["resume"]) and a["family"] != "detect":
         # a new model's architecture is the model section's: its detail branch can be checked now
         check_detail_branch(mcfg.detail_branch(mcfg.fpn_scales, mcfg.num_upscale_blocks),
@@ -1077,9 +1096,10 @@ def check_train(**kw) -> dict:
         _check_group_by(vcfg.group_by, photos)
         # (an attribute head's metric needs the train data's heads: train() checks it)
         if vcfg.best_key and not re.search(r"(^|/)aux_", vcfg.best_key):
-            keys = val_metric_keys({"photos": photos}, (), is_detect=a["family"] == "detect", group_by=vcfg.group_by)
+            boxed = _trained_family(a) == "detect"
+            keys = val_metric_keys({"photos": photos}, (), is_detect=boxed, group_by=vcfg.group_by)
             if mv is not None:
-                keys += set_metric_keys("sets", (), gated=bool(mv.gate),
+                keys += set_metric_keys("sets", (), gated=bool(mv.gate), boxed=boxed,
                                         groups=group_values(photos.coco, photos.ids, vcfg.group_by))
             _check_best_key(vcfg.best_key, keys)
     start, size = None, a["size"]
@@ -1290,8 +1310,8 @@ def train(
         own_branch = own_branch or is_detect and not box_refine  # the boxes of before the refinement: no branch
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
-            if mv is not None and not resume and not is_detect:
-                kept, loss_weights = loss_weights, _post_loss_weights(loss_weights, mv.loss_weights)
+            if mv is not None and not resume:
+                kept, loss_weights = loss_weights, _post_loss_weights(loss_weights, mv.loss_weights, family)
                 own = {k: v for k, v in loss_weights.items() if v != kept[k]}
                 unread = ", ".join(f"{k}={kept[k]} (model section: {v})" for k, v in mcfg.loss_weights(family).items()
                                    if v != kept[k] and k not in (mv.loss_weights or {}))
@@ -1304,8 +1324,8 @@ def train(
         detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
     mask_anneal = ocfg.mask_anneal and (not is_detect or box_refine) and mv is None
     if mv is not None:
-        if src is None or is_detect:
-            raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
+        if src is None:
+            raise ValueError("multiview post-trains a checkpoint: pass init_weights (or resume)")
         if train_transform is not None:
             raise ValueError("multiview uses the built-in augmentation: train_transform is not supported")
     # the predict defaults saved with the weights: a resume keeps its run's, a multi-view post-training its checkpoint's
@@ -1334,7 +1354,7 @@ def train(
         ck_heads = [h["name"] for h in src.get("aux_heads") or []]
         train_ds = CocoSubjectSets(train_images, train_json, imgsz=imgsz, aug=aug_cfg, sets=mv.sets,
                                    attributes={n: attributes.get(n) for n in ck_heads} if attributes else ck_heads,
-                                   rect=rect, patch_size=patch_size)
+                                   rect=rect, patch_size=patch_size, boxes=is_detect)
         _adopt_checkpoint_aux(train_ds, src)
         from ..reid import validate_group_by
 
@@ -1555,7 +1575,7 @@ def train(
             loss = loss + mv.match_w * m_loss
             stats["match"] = (m_loss.detach(), mstats)
         if attn_w > 0:
-            x_loss = xview_attention_loss(m, out, gated, inst_ids, geom_labels)
+            x_loss = xview_attention_loss(m, out, gated, inst_ids, geom_labels, tuple(pixel_values.shape[-2:]))
             loss = loss + attn_w * x_loss
             stats["attn"] = x_loss.detach()
         if aux_specs:
@@ -1669,8 +1689,9 @@ def train(
                                link_group_by=mv.gate if mv is not None else None)
     csv_fields += [f"val/{k}" for k in val_keys]
     csv_log = _CsvLogger(run_dir / "metrics.csv", csv_fields) if main else None
-    best_key = vcfg.best_key or ("sets/segm/mAP_set" if "sets" in val_parts and cross_view else "sets/match/f1"
-                                 if "sets" in val_parts else "bbox/mAP" if is_detect else "segm/mAP")
+    shape = "bbox" if is_detect else "segm"
+    own_key = f"{shape}/mAP" if "sets" not in val_parts else f"sets/{shape}/mAP_set" if cross_view else "sets/match/f1"
+    best_key = vcfg.best_key or own_key
     _check_best_key(best_key, val_keys)
 
     # --- where a resumed run goes on: the first batch it had not trained on, or the validation it did not finish

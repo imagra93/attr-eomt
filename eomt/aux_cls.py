@@ -186,19 +186,31 @@ def aux_loss(
     return total, per_head
 
 
+def _patches_of_boxes(boxes: torch.Tensor, grid: tuple[int, int], hw: tuple[float, float]) -> torch.Tensor:
+    """``(N, h * w)`` bool: the patches of ``grid`` that each of ``boxes`` ``(N, 4)`` (``cxcywh``, in shares of an input of
+    ``hw`` patches) overlaps."""
+    from .box_loss import box_cxcywh_to_xyxy
+
+    x0, y0, x1, y1 = box_cxcywh_to_xyxy(boxes.float())[:, :, None].unbind(1)
+    row, col = (torch.arange(n, device=boxes.device)[None] for n in grid)
+    rows, cols = (row < y1 * hw[0]) & (row + 1 > y0 * hw[0]), (col < x1 * hw[1]) & (col + 1 > x0 * hw[1])
+    return (rows[:, :, None] & cols[:, None]).flatten(1)
+
+
 def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor],
-                         mask_labels: list[torch.Tensor]) -> torch.Tensor:
+                         geom_labels: list[torch.Tensor], hw: tuple[int, int] | None = None) -> torch.Tensor:
     """Where the queries look in the other photos of their set (``out["xview_attn"]``, a forward with
     ``keep_xview_attn=True``): for each query matched (``indices``) to an instance of known id that another photo of
     the set shows, in every cross-view sublayer, ``-log`` of the attention (averaged over the heads) it puts on that
-    instance in the other photos: the patches under its mask there (``mask_labels``, at the input size) and the query
-    matched to it there. The mean over those queries and sublayers; 0 when no instance is shown by two photos."""
+    instance in the other photos: the patches under its mask there (``geom_labels``, at the input size), or that its box
+    overlaps (the detect family's, in shares of the batch's input of ``hw`` pixels), and the query matched to it there. The
+    mean over those queries and sublayers; 0 when no instance is shown by two photos."""
     cache = out.get("xview_attn") or []
     zero = out["query_embed"].sum() * 0.0
     if not cache:
         return zero
     start, dev = model.config.num_queries + model.eomt.embeddings.num_prefix_tokens, zero.device
-    ps = model.config.patch_size
+    ps, boxed = model.config.patch_size, "pred_boxes" in out
     ids = [i.tolist() for i in inst_ids]
     target_of = [{i: t for t, i in enumerate(photo) if i >= 0} for photo in ids]  # photo -> {id: its target}
     query_of = [{ids[b][t]: q for q, t in zip(src.tolist(), tgt.tolist()) if ids[b][t] >= 0}  # and its matched query
@@ -218,10 +230,14 @@ def xview_attention_loss(model, out: dict, indices, inst_ids: list[torch.Tensor]
         tokens = [torch.zeros(len(row), start + gh * gw, dtype=torch.bool, device=dev) for gh, gw in grids]
         for v, b in enumerate(photos):
             here, (gh, gw) = [i for i in row if i in target_of[b]], grids[v]
-            if here:  # its masks on its own input (the batch may be padded)
-                masks = mask_labels[b][_index([target_of[b][i] for i in here], dev)][:, :gh * ps, :gw * ps].float()
-                tokens[v][_index([row[i] for i in here], dev), start:] = (
-                    F.adaptive_max_pool2d(masks[None], grids[v])[0] > 0.5).flatten(1)
+            if here:  # on its own input (the batch may be padded)
+                shapes = geom_labels[b][_index([target_of[b][i] for i in here], dev)]
+                if boxed:
+                    under = _patches_of_boxes(shapes, grids[v], (hw[0] / ps, hw[1] / ps))
+                else:
+                    masks = shapes[:, :gh * ps, :gw * ps].float()
+                    under = (F.adaptive_max_pool2d(masks[None], grids[v])[0] > 0.5).flatten(1)
+                tokens[v][_index([row[i] for i in here], dev), start:] = under
             seen = [(row[i], q) for i, q in query_of[b].items() if i in row]
             if seen:
                 tokens[v][_index(seen, dev).unbind(1)] = True

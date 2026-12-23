@@ -14,6 +14,8 @@ import torch
 from PIL import Image
 
 from eomt import EoMT, build_model
+from eomt.aux_cls import _patches_of_boxes, xview_attention_loss
+from eomt.box_loss import masks_to_norm_boxes, share_inside
 from eomt.lora import add_lora, merged_state_dict
 from eomt.matcher import SetMatcher, dual_log_softmax, mask_boxes, matcher_loss
 from eomt.data import CocoInstanceSeg, CocoSubjectSets, collate_sets, subjects_from_file_names
@@ -66,6 +68,13 @@ def _subject_coco(tmp_path, n_s2: int = 2, heights=(120,)):
     jf = tmp_path / "subjects.json"
     jf.write_text(json.dumps(coco))
     return img_dir, jf
+
+
+def _without_masks(jf):
+    """The same file with boxes only."""
+    coco = json.loads(jf.read_text())
+    coco["annotations"] = [{k: v for k, v in a.items() if k != "segmentation"} for a in coco["annotations"]]
+    jf.write_text(json.dumps(coco))
 
 
 # ------------------------------------------------------------------------------------------------------------ sets
@@ -194,6 +203,44 @@ def test_hard_anchors_change_the_anchor_only(tmp_path):
     assert np.median(ratios) < 0.5  # the anchor shrunk (0.35-0.6x the photo), its companion as usual
 
 
+@pytest.mark.parametrize("rect", [False, True])
+def test_sets_of_boxes_are_those_of_the_masks(tmp_path, rect):
+    """The same photos, labels, links and regions to ignore, with the boxes around the masks; from a file without masks."""
+    img_dir, jf = _subject_coco(tmp_path, n_s2=3, heights=(120, 160))
+    kw = dict(imgsz=112, aug={**AUG, "flip_prob": 0.5, "min_scale": 0.6, "max_scale": 1.0}, seed=0, sets={"max_views": 3}, rect=rect)
+    masks = CocoSubjectSets(img_dir, jf, **kw)
+    _without_masks(jf)
+    boxes = CocoSubjectSets(img_dir, jf, boxes=True, **kw)
+    assert len(masks) == len(boxes) > 0
+    regions = 0
+    for a, b in zip(masks, boxes):
+        assert a["photos"] == b["photos"] and a.get("canvas") == b.get("canvas")
+        for (im_a, m, cls_a, at_a, id_a), (im_b, x, cls_b, at_b, id_b), ea, eb in zip(a["views"], b["views"], a["extras"], b["extras"]):
+            assert (im_a - im_b).abs().mean() < 0.02 and ea["neg"] == eb["neg"]
+            assert torch.equal(cls_a, cls_b) and torch.equal(id_a, id_b) and torch.equal(at_a["side"], at_b["side"])
+            assert torch.allclose(masks_to_norm_boxes(m, 0.5), x, atol=1.5 / 112)
+            assert (ea["ignore"] - eb["ignore"]).abs().sum() <= 0.1 * ea["ignore"].sum() + 1
+            regions += bool(eb["ignore"].any())
+    assert regions
+
+
+def test_a_band_leaves_what_it_does_not_cover_of_a_box(tmp_path, monkeypatch):
+    img_dir, jf = _subject_coco(tmp_path)
+    ds = CocoSubjectSets(img_dir, jf, imgsz=112, aug=AUG, boxes=True, sets={"max_views": 2, "p_hard": 1.0, "hard": {"occluded": 1.0}})
+    boxes, tf = torch.tensor([[10.5, 20.0, 50.5, 60.0], [70.0, 70.0, 90.0, 90.0]]), ds._tf[0]
+    seen = set()
+    for i in range(40):
+        torch.manual_seed(i)
+        tf.last_info = {"visible": torch.ones(2)}
+        img, left = ds._occlude_boxes(torch.zeros(3, 112, 112), boxes, tf, n_inst=1)
+        assert torch.equal(left[1], boxes[1]) or tf.last_info["visible"][1] < 1
+        assert (left[:, :2] >= boxes[:, :2] - 0.51).all() and (left[:, 2:] <= boxes[:, 2:] + 0.51).all()
+        assert 0 <= tf.last_info["visible"][0] < 1 and img.abs().sum() > 0
+        seen.add(torch.equal(left[0].round(), boxes[0].round()))
+    assert seen == {True, False}  # a band across the middle leaves the box, one along a side takes from it
+    assert any((v[1][:, 2:] > 0).all() and len(v[1]) for v in ds[0]["views"])
+
+
 def test_subjects_from_file_names(tmp_path):
     src = tmp_path / "a.json"
     src.write_text(json.dumps({"images": [{"id": 1, "file_name": "x/c1_a.jpg"}, {"id": 2, "file_name": "c1_b.jpg"},
@@ -228,6 +275,54 @@ def test_partial_labels_only_remove_no_object_terms():
 
 
 # ------------------------------------------------------------------------------------------- model and losses
+
+
+def test_partial_labels_of_boxes_only_remove_no_object_terms():
+    region = torch.zeros(100, 100)
+    region[:, 50:] = 1.0
+    share = share_inside(torch.tensor([[40.0, 0, 60, 10], [60, 60, 90, 90], [0, 0, 20, 20], [90, 90, 140, 140], [5, 5, 5, 5]]), region)
+    assert share.tolist() == [0.5, 1.0, 0.0, 1.0, 0.0]
+    model = build_model("s", nc=2, imgsz=112, family="detect", box_refine=True)
+    loss = model.eomt.criterion
+    boxes = torch.tensor([[0.2, 0.2, 0.2, 0.2], [0.75, 0.75, 0.2, 0.2], [0.3, 0.8, 0.2, 0.2]])[None].repeat(2, 1, 1)
+    logits, targets = torch.randn(2, 3, 3), [boxes[0, :1], boxes[0, :0]]
+    classes = [torch.tensor([1]), torch.zeros(0, dtype=torch.long)]
+    full, pairs = loss(boxes, logits, targets, classes)
+    same, _ = loss(boxes, logits, targets, classes, ignore_masks=[None, None], neg_weight=torch.ones(2))
+    assert same["loss_cross_entropy"] == pytest.approx(float(full["loss_cross_entropy"]), abs=1e-6)
+    w = loss.negative_weights(boxes, [region, None], torch.tensor([1.0, 0.0]))
+    assert w.tolist() == [[1.0, 0.0, 1.0], [0.0, 0.0, 0.0]]
+    part, _ = loss(boxes, logits, targets, classes, ignore_masks=[region, None], neg_weight=torch.tensor([1.0, 0.0]))
+    nll, eos = -logits.log_softmax(-1), loss.eos_coef
+    q = int(pairs[0][0])  # the matched query of the first photo
+    total = nll[0, q, 1] + eos * sum(nll[0, i, 2] for i in range(3) if i != q and i != 1)
+    assert float(part["loss_cross_entropy"]) == pytest.approx(float(total / (1 + 5 * eos)), abs=1e-5)
+    assert all(torch.equal(part[k], full[k]) for k in full if k != "loss_cross_entropy")
+
+
+def test_boxes_of_photos_of_several_shapes_are_each_photos_own():
+    """On its own input inside a larger square, a photo gives the boxes it gives alone, in shares of the square, and so
+    does its loss reach every weight; photos together start as they are alone."""
+    torch.manual_seed(0)
+    model = build_model("s", nc=2, imgsz=112, family="detect", box_refine=True, xview={"max_views": 2}, fpn_scales=(2.0, 1.0),
+                        detail_branch={}).eval()
+    x = torch.randn(2, 3, 112, 112)
+    x[1, :, 84:] = 0
+    canvas = [(112, 112), (84, 112)]
+    with torch.no_grad():
+        alone = [model(x[:1])["pred_boxes"][0], model(x[1:, :, :84])["pred_boxes"][0] * torch.tensor([1, 0.75, 1, 0.75])]
+        for kw in ({}, {"set_ids": torch.zeros(2)}):
+            both = model(x, canvas=canvas, **kw)["pred_boxes"]
+            assert all(torch.allclose(a, b, atol=1e-4) for a, b in zip(alone, both))
+    model.train()
+    target = torch.tensor([[0.5, 0.3, 0.3, 0.3]])
+    out = model(x, box_labels=[target, target], class_labels=[torch.tensor([0])] * 2, canvas=canvas, set_ids=torch.zeros(2),
+                keep_xview_attn=True)
+    attn = xview_attention_loss(model, out, out["indices"], [torch.tensor([5]), torch.tensor([5])], [target, target], (112, 112))
+    (out["loss"] + attn).backward()
+    assert attn > 0 and all(p.grad is not None and p.grad.isfinite().all() for n, p in model.named_parameters() if "xview" in n)
+    assert _patches_of_boxes(torch.tensor([[0.5, 0.3, 0.3, 0.3]]), (6, 8), (8, 8)).view(6, 8).nonzero().tolist() == [
+        [r, c] for r in range(1, 4) for c in range(2, 6)]
 
 
 def test_cross_view_starts_as_the_identity_and_leaves_a_photo_alone_unchanged():
@@ -368,13 +463,14 @@ def test_multi_view_checkpoints_before_3_1_are_refused():
 # ------------------------------------------------------------------------------------- post-training end to end
 
 
-def _init_checkpoint(tmp_path, img_dir, jf, **meta):
+def _init_checkpoint(tmp_path, img_dir, jf, family="instance", **meta):
     """A single-photo checkpoint to post-train: ``(model, path)``."""
     specs = CocoInstanceSeg(img_dir, jf, imgsz=112).aux_specs
     torch.manual_seed(0)
-    start = build_model("s", nc=2, imgsz=112, aux_heads=specs)
+    start = build_model("s", nc=2, imgsz=112, aux_heads=specs, family=family, box_refine=family == "detect")
     init = tmp_path / "init.pt"
-    save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, aux_heads=specs,
+    save_checkpoint(wrap_checkpoint(start.state_dict(), size="s", nc=2, imgsz=112, aux_heads=specs, task=family,
+                                    box_refine=start.box_refine or None,
                                     aux_head_arch=start.aux_head_arch, fpn_scales=start.fpn_scales,
                                     loss_weights=start.loss_weights, inference={"conf_thres": 0.0}, **meta), init)
     return start, init
@@ -408,12 +504,16 @@ def test_the_links_are_made_of_the_detections_inference_keeps(tmp_path, monkeypa
     assert load_model(res["final"], device="cpu").inference == {"conf_thres": last, "score": "presence"}
 
 
-@pytest.mark.parametrize("rect", [False, True])
-def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone(tmp_path, monkeypatch, rect):
-    """``rect``: from a checkpoint of rectangular inputs, each photo of a set in its own shape."""
+@pytest.mark.parametrize("family, rect", [("instance", False), ("instance", True), ("detect", False), ("detect", True)])
+def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone(tmp_path, monkeypatch, family, rect):
+    """``rect``: from a checkpoint of rectangular inputs, each photo of a set in its own shape. ``detect``: from the boxes
+    alone, with no mask in the data."""
     trainer = importlib.import_module("eomt.engine.train")  # eomt.engine.train is also the function's name
     img_dir, jf = _subject_coco(tmp_path, n_s2=5, heights=(120, 160))
-    start, init = _init_checkpoint(tmp_path, img_dir, jf, rect=rect)
+    start, init = _init_checkpoint(tmp_path, img_dir, jf, family, rect=rect)
+    kind = "segm" if family == "instance" else "bbox"
+    if family == "detect":
+        _without_masks(jf)
     seen, forward = [], trainer._Forward.forward
     monkeypatch.setattr(trainer._Forward, "forward", lambda self, *a: seen.append(a[6]["canvas"]) or forward(self, *a))
     res = _post_train(tmp_path, img_dir, jf, init, "xv", gate=["class"])
@@ -422,12 +522,12 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
     before, after = start.state_dict(), post.state_dict()
     assert all(torch.equal(before[k], after[k]) for k in before)        # "new": only the added modules trained
     assert post.eomt.xview is not None and post.matcher is not None
-    assert post.link_group_by == ("class",) and res["best_key"] == "sets/segm/mAP_set"
+    assert post.link_group_by == ("class",) and res["best_key"] == f"sets/{kind}/mAP_set"
     row = next(csv.DictReader(open(tmp_path / "runs" / "xv" / "metrics.csv")))
     thres = float(row["val/sets/match_gated/thres"])  # the links are calibrated as they are made: within the gate
     assert post.match_thres == pytest.approx(thres) if math.isfinite(thres) else post.match_thres is None
-    for key in ("val/segm/mAP", "val/photo/f1", "val/sets/photo/f1_alone", "val/sets/subject/f1_set",
-                "val/sets/segm/mAP_set", "val/sets/match/f1", "val/sets/match_gated/f1",
+    for key in (f"val/{kind}/mAP", "val/photo/f1", "val/sets/photo/f1_alone", "val/sets/subject/f1_set",
+                f"val/sets/{kind}/mAP_set", "val/sets/match/f1", "val/sets/match_gated/f1",
                 "val/sets/reid/f1", "val/sets/match/cluster_f1", "val/sets/match_oracle/f1", "val/sets/reid_oracle/f1",
                 "train/match_loss", "train/match/pos_p"):
         assert key in row
@@ -435,8 +535,8 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
     model = EoMT(res["best"], device="cpu")
     for kw in ({}, {"sets_file": str(tmp_path / "runs" / "xv" / "val_sets.json")}):
         got = model.val(multiview=True, workers=0, **kw)
-        for key in ("segm/mAP", "photo/f1", "photo/conf", "sets/photo/f1_alone", "sets/subject/f1_set", "sets/segm/mAP_alone",
-                    "sets/segm/mAP_set", "sets/match/f1", "sets/reid/f1", "sets/match_oracle/f1"):
+        for key in (f"{kind}/mAP", "photo/f1", "photo/conf", "sets/photo/f1_alone", "sets/subject/f1_set",
+                    f"sets/{kind}/mAP_alone", f"sets/{kind}/mAP_set", "sets/match/f1", "sets/reid/f1", "sets/match_oracle/f1"):
             assert got[key] == pytest.approx(float(row[f"val/{key}"]), abs=1e-6), (kw, key)
 
     # a subject of more photos than a set holds: predicted max_views at a time, linked across the groups
@@ -450,7 +550,7 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
     folder.mkdir()
     for i, p in enumerate(photos):
         p.save(folder / f"{i}.png")
-    linked = model.match(folder, plot=False, save=None, max_det=5)     # 5 photos: more than max_views is fine
+    linked = model.match(folder, plot=True, save=str(tmp_path / "match"), max_det=5)     # 5 photos: more than max_views is fine
     from eomt.engine.predict import link_defaults
 
     assert linked["num_images"] == 5 and linked["config"]["sim_thres"] == pytest.approx(link_defaults(post)[0])

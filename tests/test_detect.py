@@ -11,7 +11,7 @@ from eomt import EoMT
 from eomt.box_loss import box_cxcywh_to_xyxy, box_iou, paired_box_iou
 from eomt.data import AugConfig
 from eomt.data.coco import CocoDetection, collate_train
-from eomt.data.transforms import TrainAugment
+from eomt.data.transforms import TrainAugment, box_masks
 from eomt.engine.predict import predict_batch
 from eomt.engine.train import ModelConfig, train
 from eomt.model import DeformableQueryAttention, build_model, map_boxes
@@ -172,6 +172,114 @@ def test_a_turned_box_is_of_the_object_not_of_its_corners():
         else:
             hull = 40 * cos + 20 * sin
             assert 0.9 * hull < got[2] - got[0] < hull
+
+
+@pytest.fixture
+def flat(tmp_path):
+    """Six photos of 160 x 120, each with a box of its class's colour (red, green or blue) on grey, no two alike."""
+    img_dir = tmp_path / "flat"
+    img_dir.mkdir()
+    images, anns = [], []
+    for i in range(6):
+        img = np.full((120, 160, 3), 124, dtype=np.uint8)
+        x, y, w, h = 10 + 12 * i, 20 + 6 * i, 60, 40
+        img[y:y + h, x:x + w] = np.eye(3, dtype=np.uint8)[i % 3] * 255
+        Image.fromarray(img).save(img_dir / f"{i}.png")
+        images.append({"id": i, "file_name": f"{i}.png", "width": 160, "height": 120})
+        anns.append({"id": i + 1, "image_id": i, "category_id": i % 3 + 1, "bbox": [x, y, w, h], "area": w * h,
+                     "iscrowd": 0, "attributes": {"kind": i % 3 + 1}})
+    jf = tmp_path / "flat.json"
+    kinds = [{"id": k + 1, "name": n} for k, n in enumerate("rgb")]
+    jf.write_text(json.dumps({"images": images, "annotations": anns, "categories": kinds,
+                              "attributes": [{"name": "kind", "categories": kinds}]}))
+    return img_dir, jf
+
+
+@pytest.mark.parametrize("op,most", [("mosaic", 4), ("mixup", 2), ("copy_paste", 2)])
+def test_what_other_photos_bring_is_in_its_box(flat, op, most):
+    torch.manual_seed(0)
+    aug = {**PLAIN, "flip_prob": 0.5, "min_scale": 0.7, "max_scale": 1.0, "color_jitter_prob": 0, "gamma_prob": 0,
+           "grayscale_prob": 0, "blur_prob": 0, "noise_prob": 0, "jpeg_prob": 0, "glare_prob": 0, "multi_until": 1.0,
+           "mixup_alpha": 50.0, f"{op}_prob": 1.0}
+    ds = CocoDetection(*flat, imgsz=112, aug=aug)
+    seen = []
+    for i in list(range(6)) * 4:
+        x, boxes, classes, attrs = ds[i]
+        assert len(boxes) == len(classes) and torch.equal(attrs["kind"], classes) and ds.transform.last_info["multi"] == op
+        seen.append(len(boxes))
+        rgb = x * torch.tensor([0.229, 0.224, 0.225])[:, None, None] + torch.tensor([0.485, 0.456, 0.406])[:, None, None]
+        for box, c in zip(box_cxcywh_to_xyxy(boxes) * 112, classes):
+            if op != "mosaic" and (box_iou(box[None], box_cxcywh_to_xyxy(boxes) * 112)[0] > 0).sum() > 1:
+                continue  # one over the other
+            x0, y0, x1, y1 = box.round().long().tolist()
+            inside = rgb[:, y0 + 2:y1 - 2, x0 + 2:x1 - 2].flatten(1)
+            if inside.numel():
+                assert (inside[c] > inside.mean(0) + 0.1).float().mean() > 0.9, (box, c)
+    assert max(seen) == most
+
+
+def test_what_a_pasted_box_hides_is_out_of_the_old_one():
+    torch.manual_seed(0)
+    from torchvision import tv_tensors
+
+    def photo(*box):
+        return torch.zeros(3, 96, 96, dtype=torch.uint8), tv_tensors.BoundingBoxes(
+            torch.tensor([box], dtype=torch.float32), format="XYXY", canvas_size=(96, 96))
+
+    tf = TrainAugment(96, AugConfig(**{**PLAIN, "copy_paste_prob": 1.0, "multi_until": 1.0, "copy_paste_context_px": 0}))
+
+    def pasted(old, new):
+        image, box = photo(*new)
+        other = {"image": image, "target": box, "labels": torch.tensor([1]), "attrs": {}, "weights": None}
+        _, boxes, labels, _ = tf(*photo(*old), torch.tensor([0]), {}, sampler=lambda: other)
+        assert labels.tolist() == [0, 1] and boxes[1].tolist() == list(new)
+        return boxes[0].tolist(), round(float(tf.last_info["visible"][0]), 3)
+
+    assert pasted((10, 10, 50, 50), (30, 0, 90, 90)) == ([10, 10, 30, 50], 0.5)  # its right half
+    assert pasted((10, 10, 50, 50), (30, 30, 90, 90)) == ([10, 10, 50, 50], 0.75)  # a corner: still as wide and as high
+    assert pasted((10, 10, 50, 50), (60, 60, 90, 90)) == ([10, 10, 50, 50], 1.0)
+    old, visible = pasted((10, 10, 50, 50), (0, 0, 90, 90))
+    assert visible == 0 and old[2] - old[0] <= 1  # nothing left: the dataset drops it
+
+
+def test_crowds_and_tiny_boxes_are_left_out(data):
+    img_dir, jf = data
+
+    def first(**aug):
+        torch.manual_seed(0)  # the same place in the square
+        return CocoDetection(img_dir, jf, imgsz=168, aug={**PLAIN, **aug})[0]
+
+    _, boxes, classes, _ = first()
+    assert classes.tolist() == [0, 1]
+    # under 20 px of side: the 8 x 8 box is neither an object nor background, with 2 px around it
+    _, kept, classes, _, region = first(ignore_px=20)
+    assert classes.tolist() == [0] and torch.equal(kept[0], boxes[0])
+    tiny = box_cxcywh_to_xyxy(boxes[1:]) * 168
+    assert torch.equal(region, box_masks(tiny + torch.tensor([-2, -2, 2, 2]), (168, 168))[0]) and region.sum() > 100
+    coco = json.loads(jf.read_text())
+    coco["annotations"][1]["iscrowd"] = 1
+    jf.write_text(json.dumps(coco))
+    _, kept, classes, _, region = crowd = first()
+    assert classes.tolist() == [0] and torch.equal(kept[0], boxes[0]) and torch.equal(region, box_masks(tiny, (168, 168))[0])
+    batch = collate_train([crowd, crowd])
+    assert torch.equal(batch[4]["ignore"][1], region) and batch[4]["neg_weight"] is None
+
+
+def test_the_sweep_scores_boxes_as_the_evaluation_does(data):
+    from eomt.data import CocoValImages
+    from eomt.engine import evaluate, sweep
+
+    torch.manual_seed(0)
+    m = _model().eval()
+    val = CocoValImages(*data, imgsz=112, letterbox=True)
+    kw = dict(device="cpu", batch_size=2, num_workers=0, verbose=False)
+    ref = evaluate(m, val, conf_thres=0.0, max_det=100, **kw)
+    rows = sweep(m, val, grid=[{"conf_thres": 0.0, "max_det": 100}, {"conf_thres": 0.99}], **kw)
+    assert [r["conf_thres"] for r in rows] == [0.0, 0.99] and not [k for k in rows[0] if k.startswith("segm/")]
+    for k in ("bbox/mAP", "bbox/mAP50", "bbox/AR100"):
+        assert rows[0][k] == pytest.approx(ref[k], abs=1e-6), k
+    with pytest.raises(ValueError, match="mask_thresh"):
+        sweep(m, val, grid=[{"mask_thresh": 0.4}], **kw)
 
 
 def test_train_predict_and_resave(data, tmp_path):

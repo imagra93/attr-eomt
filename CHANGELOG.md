@@ -22,6 +22,15 @@ loss_weights keys"). Models with masks go both ways between 3.3.0 and 3.3.1.
   default, is the class probability times it. Fit a `conf_thres` again; `score="class"` is the score of before.
 - **A detector from a model trained with masks**: a warm start with `family="detect"` (`--task detect --weights masks.pt`)
   from an `instance` checkpoint. It was ignored, and trained an instance model.
+- **Training on several photos, with boxes** (`multiview` from a `detect` checkpoint): the cross-view attention, the set
+  matcher, LoRA, the attention loss (`attn_w`: at the patches of the object's box), the partial labels and the hard
+  anchors, with `sets/bbox/*` in the validation, and then `predict(subject=True)`, `match()`, `val(multiview=True)` and
+  `scripts/average.py --calibrate`. `multiview.loss_weights` takes the keys of the checkpoint's family.
+- **Every augmentation acts on boxes**: `aug.mosaic_prob`, `mixup_prob`, `copy_paste_prob` and
+  `instance_crop_visibility_px` were read and did nothing in a `detect` training. Without masks, copy-paste brings all
+  that is in the box, and a box partly covered shrinks to what is in view. `aug.ignore_px` too, on the box's area.
+- **Crowds are left out of a detector's loss**, as of the masks' (they were background).
+- **`eomt.engine.sweep` for a detector**, over `conf_thres` and `max_det`.
 - **Now for boxes too**: each photo in its own shape (`rect`, on for a new model), negatives (`keep_empty`), close-ups on
   small objects (`aug.zoom_*`), several input sizes (`imgsz_mix`), `augment` / `tiles` (each edge of a merged box is the
   score-weighted mean of the views' that see it), what each photo has (`photo/*`, `subject/*`) and `conf_thres: auto`.
