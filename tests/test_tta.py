@@ -218,6 +218,29 @@ def test_evaluate_with_tta_and_tiles_scores_the_ground_truth(tmp_path):
                      tiles=tiles)
         assert m["segm/mAP50"] > 0.99, (augment, tiles, m)
         assert m["photo/f1"] == m["photo/precision"] == m["photo/recall"] == 1.0  # each photo has a blob, and it is found
+        assert "subject/f1" not in m  # no photo says its subject
+
+
+def test_evaluate_counts_what_each_subject_has(tmp_path):
+    from eomt.data import CocoValImages
+    from eomt.engine.train import val_metric_keys
+    from eomt.engine.validate import evaluate
+
+    images, anns = [], []
+    for i, subject in enumerate(("a", "a", "b", None)):  # the blob of the second photo is annotated in the first alone
+        Image.fromarray(_image(140, 420, 70, 42, 315, 98)).save(tmp_path / f"{i}.png")
+        images.append({"id": i + 1, "file_name": f"{i}.png", "width": 420, "height": 140,
+                       **({} if subject is None else {"subject_id": subject})})
+        if i != 1:
+            anns.append({"id": i + 1, "image_id": i + 1, "category_id": 1, "iscrowd": 0, "area": 245 * 56,
+                         "bbox": [70, 42, 245, 56], "segmentation": [[70, 42, 315, 42, 315, 98, 70, 98]]})
+    jf = tmp_path / "val.json"
+    jf.write_text(json.dumps({"images": images, "annotations": anns, "categories": [{"id": 1, "name": "blob"}]}))
+    ds = CocoValImages(tmp_path, jf, imgsz=IMGSZ)
+    m = evaluate(_Blobs(), ds, device="cpu", batch_size=2, num_workers=0, verbose=False)
+    assert m["photo/precision"] == 0.75 and m["photo/recall"] == 1.0
+    assert m["subject/f1"] == m["subject/precision"] == m["subject/recall"] == 1.0
+    assert set(m) == set(val_metric_keys({"photos": ds}, []))
 
 
 class _Sided(_Blobs):

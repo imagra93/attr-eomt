@@ -209,6 +209,16 @@ def test_what_a_photo_has_is_counted_by_its_labels():
     assert _photo_metrics([([], 0)])["f1"] == 0.0
 
 
+def test_what_a_subject_has_is_what_its_photos_have_between_them():
+    from eomt.engine.validate import _subject_counts
+
+    photos = [("a", {(0, 1): 0.4, (1, 1): 0.6}, [(0, 1)], []), ("b", {(0, 1): 0.7}, [], []),
+              ("a", {(0, 1): 0.9}, [(0, 1), (2, 1)], []), ("a", {}, [(1, -100)], [])]
+    a, b = _subject_counts(photos)
+    assert a == ([(0.9, True), (0.6, True)], 3)  # once each, at the photo that shows it best; (2, 1) is not found
+    assert b == ([(0.7, False)], 0)  # of another subject: not there
+
+
 def test_the_training_of_the_links_takes_the_detections_inference_keeps():
     import importlib
 

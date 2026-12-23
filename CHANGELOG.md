@@ -106,6 +106,10 @@ it did):
   the objects of a photo reports, and the mAP of a model can go one way and this the other. `val.best_key: photo/f1`
   keeps the best epoch by it. A validation of sets adds `sets/photo/*` and `sets/subject/*` (what a whole set has), of
   the photos alone and with their set. A label with an attribute nobody annotated is right with any value of it.
+- **What each subject has, its photos predicted one by one** (`subject/{f1,precision,recall,conf}`; validation photos with
+  their `subject_id`, some subject with two): each label once, at the score of the photo that shows it best, against
+  those its photos have between them. It is the number of an application that predicts each photo alone and lists what
+  the subject has, and a photo-by-photo training can keep its best epoch by it (`val.best_key: subject/f1`).
 - **Fix**: the attribute gate's class check (`aux.class_gate`) reads the most likely real class, not "no object".
 - **Fix**: close-ups of small instances (`aug.zoom_small_px`) never happened. The instances' size was measured on masks
   taken as 0 / 255, and the datasets decode them to 0 / 1: every instance measured 0 px, so none was small. A run of

@@ -340,6 +340,25 @@ def _photo_labels(val_ds, img_id: int, specs) -> tuple[list[tuple], list[tuple]]
 _PHOTO_KEYS = ("f1", "precision", "recall", "conf")
 
 
+def photo_subjects(val_ds) -> dict:
+    """``{image id: subject}`` of the photos of ``val_ds`` that say theirs (``subject_id``); empty unless a subject has two."""
+    of = {i["id"]: i["subject_id"] for i in val_ds.coco.loadImgs(val_ds.ids) if i.get("subject_id") is not None}
+    return of if len(set(of.values())) < len(of) else {}
+
+
+def _subject_counts(photos: list[tuple]) -> list[tuple[list, int]]:
+    """:func:`_label_hits` of each subject from ``(subject, labels found, there, crowd)`` of its photos: a label at the
+    score of the photo that shows it best, against the labels its photos have between them."""
+    subjects: dict = {}
+    for subject, found, there, crowd in photos:
+        seen = subjects.setdefault(subject, ({}, [], []))
+        for label, s in found.items():
+            seen[0][label] = max(s, seen[0].get(label, 0.0))
+        seen[1].extend(there)
+        seen[2].extend(crowd)
+    return [_label_hits(*seen) for seen in subjects.values()]
+
+
 def _photo_metrics(counts: list[tuple[list, int]]) -> dict[str, float]:
     """F1, precision and recall of the labels found in the photos (:func:`_label_hits` of each) at the score of the
     best F1 (``conf``)."""
@@ -481,6 +500,9 @@ def evaluate(
     the model has, found by the detections scoring at least ``photo/conf``, the score of the best F1 (an optimistic
     number, as any threshold chosen on the photos it is scored on). The score is ``presence``
     (:data:`eomt.config.SCORES`), however the detections are ranked for the mAP; under ``augment`` / ``tiles``, theirs.
+    ``subject/...``: the same of each subject (its photos' ``subject_id``), every photo predicted by itself: a label counts
+    once, at the score of the photo that shows it best, against those its photos have between them. Only with photos that
+    say their subject.
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
@@ -506,6 +528,7 @@ def evaluate(
     heads = {s.name: s for s in getattr(model, "aux_specs", []) if not s.regression}
     label_specs = [s for s in getattr(val_ds, "aux_specs", []) if s.name in heads and s.names == heads[s.name].names]
     photo_counts: list[tuple[list, int]] = []
+    subjects, by_subject = photo_subjects(val_ds), []
 
     bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
     if cfg is not None:
@@ -541,9 +564,12 @@ def evaluate(
             found = _found_labels(
                 _instance_labels(res["classes"].tolist(), {s.name: res["aux"][s.name]["ids"].tolist() for s in label_specs},
                                  label_specs), res["presence"] if "presence" in res else res["scores"].tolist())
-            photo_counts.append(_label_hits(found, *_photo_labels(val_ds, int(img_id), label_specs)))
+            there = _photo_labels(val_ds, int(img_id), label_specs)
+            photo_counts.append(_label_hits(found, *there))
+            if int(img_id) in subjects:
+                by_subject.append((subjects[int(img_id)], found, *there))
 
-    parts = gather((segm_results, bbox_results, attr_hits, attr_tot, attr_reg, photo_counts))
+    parts = gather((segm_results, bbox_results, attr_hits, attr_tot, attr_reg, photo_counts, by_subject))
     if parts is None:  # several GPUs: the main process scores the results of all
         return {}
     segm_results = [r for p in parts for r in p[0]]
@@ -560,6 +586,9 @@ def evaluate(
             hit, tot = sum(p[2][s.name] for p in parts), sum(p[3][s.name] for p in parts)
             metrics[f"aux_acc/{s.name}"] = hit / tot if tot else float("nan")
     metrics.update({f"photo/{k}": v for k, v in _photo_metrics([c for p in parts for c in p[5]]).items()})
+    if subjects:
+        counts = _subject_counts([x for p in parts for x in p[6]])
+        metrics.update({f"subject/{k}": v for k, v in _photo_metrics(counts).items()})
     metrics.update(_group_metrics(val_ds.coco, val_ds.ids, group_by,
                                   {"segm": segm_results, **({"bbox": bbox_results} if also_bbox else {})}))
     return metrics

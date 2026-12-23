@@ -86,6 +86,7 @@ from .validate import (
     evaluate_detection,
     evaluate_sets,
     group_values,
+    photo_subjects,
     set_group_values,
     set_metric_keys,
 )
@@ -691,7 +692,8 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
         ds = parts["photos"]
         keys += [] if is_detect else [f"segm/{k}" for k in _SEGM_KEYS]
         keys += [f"bbox/{k}" for k in _SEGM_KEYS]
-        keys += [] if is_detect else [f"photo/{k}" for k in _PHOTO_KEYS]
+        units = () if is_detect else ("photo", "subject") if photo_subjects(ds) else ("photo",)
+        keys += [f"{unit}/{k}" for unit in units for k in _PHOTO_KEYS]
         if ds.targets:
             keys += [n for s in specs for n in attr_metric_names(s)]
         for f, values in group_values(ds.coco, ds.ids, group_by).items():
@@ -731,7 +733,9 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
             t = "bbox" if is_detect else "segm"
             LOG.info(f"{tag} {t} mAP {metrics.get(f'{t}/mAP', 0):.4f} mAP50 {metrics.get(f'{t}/mAP50', 0):.4f}"
                   + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}; what each photo has: F1 "
-                     f"{metrics.get('photo/f1', 0):.4f} at presence {_fmt(metrics.get('photo/conf'), 2)}"))
+                     f"{metrics.get('photo/f1', 0):.4f} at presence {_fmt(metrics.get('photo/conf'), 2)}")
+                  + (f"; each subject, photo by photo: F1 {metrics['subject/f1']:.4f} at {_fmt(metrics['subject/conf'], 2)}"
+                     if "subject/f1" in metrics else ""))
         if matched is not None:  # held-out matched-query accuracy per head
             val_aux, aux_pc = matched.result()
             metrics.update(val_aux)

@@ -198,7 +198,7 @@ inference: {conf_thres: 0.3}             # saved with the model: the defaults of
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default) |
-| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `photo/f1`, ...) |
+| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `photo/f1`, `subject/f1`, ...) |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, below) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
 
@@ -430,6 +430,9 @@ calibrates its links on the detections those settings keep. The mAP ranks by `qu
 Every validation counts that decision too: `photo/{f1,precision,recall}` is how well the different labels of each photo
 (the class and the categorical attributes of its instances) are found, whatever their masks, at the `presence` threshold
 of the best F1, `photo/conf`: where to start for `conf_thres`. `val: {best_key: photo/f1}` keeps the best epoch by it.
+When the validation photos say their subject (`subject_id`), `subject/{f1,precision,recall,conf}` is the same of each
+subject with its photos predicted one by one: every label once, at the score of the photo that shows it best. It is the
+number for an application that lists what a subject has (`best_key: subject/f1`).
 
 ### `torch.compile`
 
