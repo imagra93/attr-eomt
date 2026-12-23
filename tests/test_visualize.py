@@ -112,6 +112,19 @@ def test_the_links_of_a_grid_leave_the_objects_and_the_labels_to_be_seen():
     assert labels.sum() > 1000 and not (changed & labels).any()
 
 
+def test_a_mask_colours_its_pixels_and_no_other():
+    rng = np.random.default_rng(0)
+    image = rng.integers(0, 255, (60, 90, 3), dtype=np.uint8)
+    masks = torch.from_numpy(rng.random((3, 60, 90)) > 0.5)
+    masks[0, :, :70], masks[1] = False, False  # one on a side, one empty
+    result = {"masks": masks, "boxes": torch.zeros(3, 4), "scores": torch.ones(3), "classes": torch.tensor([0, 1, 2])}
+    drawn = np.asarray(draw_instances(Image.fromarray(image), result, alpha=0.4, draw_boxes=False))
+    want = image.astype(np.float32)
+    for mask, k in zip(masks.numpy(), range(3)):
+        want[mask] = want[mask] * (1.0 - 0.4) + np.array(class_color(k), dtype=np.float32) * 0.4
+    assert (drawn == want.clip(0, 255).astype(np.uint8)).all()
+
+
 def test_drawing_leaves_the_result_as_it_was():
     result = _result([(10, 10, 30, 30), (50, 20, 90, 70)], 100, 120)
     before = {k: v.clone() for k, v in result.items() if torch.is_tensor(v)}

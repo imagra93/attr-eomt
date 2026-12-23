@@ -20,6 +20,7 @@ less. Everything else computes what it did.
   - `.inventory()`, of what `track()` returns or of a tracker: the objects of the video, one row for each, with a score by all
     its frames, its attributes and the frames it was in.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
+- **Drawing the masks of a frame or a photo is faster**, with the same pixels: 15 masks on 720 x 1280, 75 -> 27 ms.
 - **`train(mode="video")`** from a checkpoint, on the same photos, and a `video` section for its clips. It keeps the
   checkpoint's architecture, loss weights, attribute heads and `inference` settings; `batch` counts clips. Each validation
   adds `clips/{idf1,f1,kept,new,flicker}` to the mAP of the photos, with the memory and without, and `best.pt` is the best

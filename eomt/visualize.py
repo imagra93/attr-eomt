@@ -185,10 +185,14 @@ def _draw_objects(image: Image.Image, result: dict, names, *, aux_names, alpha: 
     # Composite colored masks (skipped when the model emits boxes only).
     for i in range(n) if have_masks else ():
         m = masks[i].cpu().numpy().astype(bool)
-        if not m.any():
+        rows = np.flatnonzero(m.any(1))
+        if not len(rows):
             continue
+        cols = np.flatnonzero(m[rows[0] : rows[-1] + 1].any(0))
+        at = slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1)  # only where it is: the photo is large
+        m, part = m[at], img[at]
         color = np.array(_color(i, int(classes[i])), dtype=np.float32)
-        img[m] = img[m] * (1.0 - alpha) + color * alpha
+        part[m] = part[m] * (1.0 - alpha) + color * alpha
 
     out = Image.fromarray(img.clip(0, 255).astype(np.uint8))
     draw = ImageDraw.Draw(out)
