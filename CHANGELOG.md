@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: video
+
+The base for a model that follows objects through a video, for masks and for boxes. **Not trainable from `train()` yet**:
+`train(mode="video")`, and `EoMT.track()` / `EoMT.tracker()`, come next. A model without it computes what it did.
+
+- **A memory of the frame before** (`build_model(propagate=True)`, as VidEoMT): each query starts a frame from its learned
+  embedding plus a linear layer of what it was at the end of the one before. The layer starts at 0, so a trained model of
+  photos predicts the same until it is trained. `forward(memory=...)` for a frame, `forward(clip=T)` for clips. With the
+  weights of VidEoMT-S, the masks and classes are those of its authors' code.
+- **An object keeps its query through a clip** (`eomt.loss.match_clips`): the one it was matched to where it first appears.
+- **Clips made of annotated photos** (`eomt.data.clips`: `CocoClips`, `VideoConfig`): a camera that pans, zooms and turns,
+  instances of other photos that move over it, something that hides an object for a moment, light and motion blur. The
+  masks, boxes and identities of every frame are exact. An object that turns or bends is what they cannot show.
+- **`eomt.engine.video`**: `Tracker` and `track` (a `track_ids` for each object of each frame), and `evaluate_clips`
+  (IDF1, F1, identities kept, new objects found, with the memory and without).
+
 ## 3.3.0 (unreleased)
 
 New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as

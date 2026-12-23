@@ -585,6 +585,46 @@ What is different without masks:
 - **A turned box is an estimate** of the object's own (rotation, shear). Flips, quarter turns and crops are exact.
 - With masks at hand, train with them: in our runs the `instance` family gave somewhat better boxes from the same photos.
 
+## Video
+
+**In progress.** What follows works from Python, for masks and for boxes. `train(mode="video")`, `EoMT.track()` and
+`EoMT.tracker()` come next, and no model trained this way has been measured yet. For a model of photos on a video there
+is [`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py) (ByteTrack).
+
+A model of photos predicts each frame on its own, so an object near the threshold flickers and nothing says who is who. A
+model for video starts each query from what it was at the end of the frame before (`propagate`, as
+[VidEoMT](https://github.com/tue-mps/videomt)): an object stays with its query, and its query is its identity. That memory
+is one linear layer which starts at 0, so a model trained on photos predicts the same until it learns to use it.
+
+```python
+from eomt.engine.video import Tracker, track
+
+for r in track(model, "video.mp4"):                     # a model with propagate; a file, a folder or any frames in order
+    r["track_ids"], r["boxes"], r["classes"], r["scores"]
+tracker = Tracker(model)                                # or a frame at a time: tracker(frame), and tracker.reset()
+```
+
+### Video out of photos
+
+Annotated video is scarce, so the clips to train on are made of annotated photos (`eomt.data.clips.CocoClips`): each is one
+photo seen by a camera that moves. The masks, boxes and identities of every frame are exact, because the motion is ours.
+
+| `VideoConfig` | default | what it teaches | seen in |
+|---|---|---|---|
+| `frames` | 5 | the frames of a clip | [MOTR](https://arxiv.org/abs/2105.03247) |
+| `pan`, `zoom`, `rotate` | 0.15, 1.15, 5° | the same object elsewhere; objects that enter, leave and are cut | [CenterTrack](https://arxiv.org/abs/2004.01177), [CTVIS](https://arxiv.org/abs/2307.12616), [MASA](https://arxiv.org/abs/2406.04221) |
+| `paste_prob`, `paste_max` | 0.3, 2 | objects of another photo that move their own way and cross | [CTVIS](https://arxiv.org/abs/2307.12616) |
+| `occlude_prob` | 0.3 | an object hidden for a moment is the same one after | |
+| `light`, `motion_blur_prob` | 0.08, 0.2 | changes of light, a fast camera | [MASA](https://arxiv.org/abs/2406.04221) |
+| `query_drop` | 0.1 | to keep looking for new objects: some queries forget the frame before | [MOTR](https://arxiv.org/abs/2105.03247) |
+
+The photo's own augmentation (`aug`: scale, crop, flips, colours) is drawn once for the clip, the same in all its frames.
+What a photo cannot show is an object that turns, bends or changes: that takes real video.
+
+`eomt.engine.video.evaluate_clips` scores a model on such clips, with the memory and with each frame alone: `clips/idf1`
+(objects found, with the right identity), `clips/f1`, `clips/kept` (identities kept) and `clips/new` (objects found in the
+frame they enter). They are made-up clips: a guide between models, not the result on real video.
+
 ## Inference
 
 ```python

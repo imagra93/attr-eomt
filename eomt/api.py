@@ -482,7 +482,7 @@ class EoMT:
             loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
             norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, rect=m.rect or None, xview=m.xview_cfg,
             matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
-            box_maps=getattr(m, "box_maps", False) or None,
+            box_maps=getattr(m, "box_maps", False) or None, propagate=getattr(m, "propagate", False) or None,
             link_group_by=list(m.link_group_by) if m.link_group_by else None,
             inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
         )

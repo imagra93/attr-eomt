@@ -46,7 +46,7 @@ from .config import (
     build_eomt_config,
     normalize_loss_weights,
 )
-from .loss import EoMTLoss, MaskTargets, match_predictions
+from .loss import EoMTLoss, MaskTargets, match_clips, match_predictions
 from .matcher import DEFAULT_MATCHER, SetMatcher
 from .preprocess import IMAGENET_MEAN, IMAGENET_STD
 
@@ -78,6 +78,7 @@ class EoMTOutput:
     last_hidden_state: torch.Tensor | None = None
     indices: list | None = None  # training: the final prediction's query -> target matching
     xview_attn: list | None = None  # keep_xview_attn: per cross-view sublayer and set, its query rows and keys
+    memory: torch.Tensor | None = None  # a model for video: its queries after the last block, what the next frame takes
 
 
 def _act(name: str):
@@ -700,6 +701,8 @@ class _Photos:
         self.rows, self.x = rows, x
         self.grid = (x.shape[-2] // patch, x.shape[-1] // patch)
         self.hidden = self.detail = self.bank = self.deform_values = None
+        #: what its queries take of the frame before (:meth:`EoMTEncoder.recall`), what they end as, its quality logits
+        self.recall = self.memory = self.quality = None
         self.geometry, self.classes = [], []  # its predictions, one per supervised block and the final one
         self.maps, self.marked = [], None  # and, with boxes from maps, those maps, and the last of them
 
@@ -984,6 +987,16 @@ class EoMTEncoder(nn.Module):
                                               deform_levels=2 if has_fine else 1)
         self.box_place = BoxPlace(config) if self.box_maps and db and db.get("deform") else None
 
+        # Optional memory of the frame before (video, as VidEoMT): what each query ended the last frame as, through a
+        # linear layer, is added to the learned query it starts the next one from. At 0 when new: the model of photos.
+        self.propagate = None
+        if getattr(config, "propagate", False):
+            self.propagate = nn.Linear(config.hidden_size, config.hidden_size)
+            nn.init.zeros_(self.propagate.weight)
+            nn.init.zeros_(self.propagate.bias)
+        #: Training on clips: the share of the queries that forget the frame before, at each frame.
+        self.query_drop = 0.0
+
     # --- loss plumbing (mirrors HF get_loss_dict / get_loss) ----------------
 
     def get_loss_dict(self, masks_queries_logits, class_queries_logits, mask_labels, class_labels,
@@ -1089,6 +1102,9 @@ class EoMTEncoder(nn.Module):
         keep_xview_attn: bool = False,
         one_set: bool = False,
         canvas: list[tuple[int, int]] | None = None,
+        memory: torch.Tensor | None = None,
+        clip: int | None = None,
+        inst_ids: list[torch.Tensor] | None = None,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -1105,9 +1121,20 @@ class EoMTEncoder(nn.Module):
         query blocks (e.g. a set predicted alone and together). ``keep_xview_attn`` keeps each cross-view sublayer's query
         rows and keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`. ``one_set`` makes every photo of the
         batch one set, as ``set_ids`` all equal would, without reading ids (so the forward exports, e.g. to
-        TensorRT)."""
+        TensorRT).
+
+        A model for video (:attr:`propagate`): ``memory`` ``(B, Q, hidden)`` is the output's ``memory`` of the frame before
+        each photo's (None: a first frame, as any photo). ``clip``: the batch is clips of that many frames, each one's in a
+        row, predicted frame by frame with their memory; in training ``inst_ids``, per photo, says which instance of its
+        clip each target is, and an instance keeps the query it was first matched to
+        (:func:`~eomt.loss.match_clips`)."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
+        if (memory is not None or clip) and self.propagate is None:
+            raise ValueError("this model has no memory of the frame before: train it on video first (mode='video')")
+        if clip:
+            return self._forward_clips(pixel_values, clip, trunk, box_labels if self.family == "detect" else mask_labels,
+                                       class_labels, inst_ids, ignore_masks, neg_weight)
         device = pixel_values.device
         shapes = _Photos.of(pixel_values, canvas, self.config.patch_size)
         if self.xview is None:
@@ -1119,10 +1146,59 @@ class EoMTEncoder(nn.Module):
             groups = _set_groups(torch.zeros(pixel_values.shape[0]) if one_set else set_ids)
             sets = _places(groups, shapes, device)
         xview_cache = [] if keep_xview_attn and sets else None
-        is_detect = self.family == "detect"
-        geom_labels = box_labels if is_detect else mask_labels  # GT geometry for this family
+        geom_labels = box_labels if self.family == "detect" else mask_labels  # GT geometry for this family
         training = self.training and geom_labels is not None
+        hw = tuple(pixel_values.shape[-2:])
+        if memory is not None:
+            recall = self.recall(memory)
+            for p in shapes:
+                p.recall = recall if len(shapes) == 1 else recall[_index(p.rows, device)]
+        self._run(shapes, trunk, sets, training, xview_cache)
+        out = self._finish(shapes, hw, geom_labels if training else None, class_labels, ignore_masks, neg_weight)
+        out.xview_attn = xview_cache
+        return out
 
+    def recall(self, memory: torch.Tensor) -> torch.Tensor:
+        """What each query takes of what it was at the end of the frame before, ``(B, Q, hidden)`` both."""
+        return self.propagate(memory)
+
+    def _forward_clips(self, pixel_values, frames: int, trunk, geom_labels, class_labels, inst_ids, ignore_masks,
+                       neg_weight) -> EoMTOutput:
+        """:meth:`forward` for clips of ``frames`` photos in a row: the blocks below the queries on all of them at once,
+        the query blocks frame after frame, each frame's queries with what those of the one before ended as."""
+        b, hw = pixel_values.shape[0], tuple(pixel_values.shape[-2:])
+        if b % frames:
+            raise ValueError(f"{b} photos are no whole number of clips of {frames} frames")
+        training = self.training and geom_labels is not None
+        trunk = self._trunk(pixel_values) if trunk is None else trunk
+        runs, memory, forgot = [], None, [None]
+        for t in range(frames):  # frame t of every clip
+            p = _Photos(list(range(b // frames)), pixel_values[t::frames], self.config.patch_size)
+            if memory is not None:
+                p.recall = self.recall(memory)
+                if training and self.query_drop > 0:
+                    forgot.append(torch.rand(p.recall.shape[:2]) < self.query_drop)  # on the CPU: the matching reads it
+                    p.recall = p.recall.masked_fill(forgot[-1].to(p.recall.device, non_blocking=True)[..., None], 0.0)
+                else:
+                    forgot.append(None)
+            self._run([p], trunk[t::frames], [], training, None)
+            memory = p.memory
+            runs.append(p)
+
+        def in_a_row(parts: list[torch.Tensor]) -> torch.Tensor:
+            return torch.stack(parts, 1).flatten(0, 1)  # the batch's order: each clip's frames together
+
+        whole = _Photos(list(range(b)), pixel_values, self.config.patch_size)
+        for name in ("geometry", "classes", "maps"):
+            setattr(whole, name, [in_a_row(list(x)) for x in zip(*(getattr(p, name) for p in runs))])
+        whole.hidden, whole.memory = in_a_row([p.hidden for p in runs]), in_a_row([p.memory for p in runs])
+        whole.quality = in_a_row([p.quality for p in runs]) if self.quality_head is not None else None
+        return self._finish([whole], hw, geom_labels if training else None, class_labels, ignore_masks, neg_weight,
+                            partial(match_clips, inst_ids=inst_ids, frames=frames, forgot=forgot))
+
+    def _run(self, shapes: list[_Photos], trunk, sets: list, training: bool, xview_cache: list | None) -> None:
+        """The blocks on the photos of ``shapes`` (those below the queries but for what ``trunk`` holds), and the
+        predictions they leave in each: every query block's in training, and the final one."""
         nq, prefix = self.config.num_queries, self.embeddings.num_prefix_tokens
         first_query_block = self.num_hidden_layers - self.config.num_blocks
         if trunk is None:
@@ -1152,35 +1228,43 @@ class EoMTEncoder(nn.Module):
             if sets:
                 together(self.xview[block], nq, xview_cache)
 
-        quality, marked = [], self.box_maps
         for p in shapes:
+            p.memory = p.hidden[:, :nq] if self.propagate is not None else None
             p.hidden = self.layernorm(p.hidden)
             geom, cls = self._predict(p.hidden, p.grid, None, p.detail)
-            if marked:
+            if self.box_maps:
                 p.maps.append(geom)
                 geom = map_boxes(geom)
             p.geometry.append(geom)
             p.classes.append(cls)
-            if self.quality_head is not None:
-                quality.append(self.quality_head(p.hidden[:, :nq])[..., 0])
+            p.quality = self.quality_head(p.hidden[:, :nq])[..., 0] if self.quality_head is not None else None
+
+    def _finish(self, shapes: list[_Photos], hw: tuple[int, int], geom_labels, class_labels, ignore_masks, neg_weight,
+                match=match_predictions) -> EoMTOutput:
+        """The final prediction of the photos of ``shapes`` as one batch of ``hw`` px and, given what they show
+        (training), the loss of every supervised prediction, with the targets of each query as ``match`` gives them."""
+        is_detect = self.family == "detect"
         geom_per_layer, class_per_layer, quality_logits, sequence_output = self._as_batch(
-            shapes, tuple(pixel_values.shape[-2:]), quality)
+            shapes, hw, [p.quality for p in shapes] if self.quality_head is not None else [])
         geom_final, class_queries_logits = geom_per_layer[-1], class_per_layer[-1]
 
         loss = indices = None
-        if training and class_labels is not None:
+        if geom_labels is not None and class_labels is not None:
             loss = 0.0
             last = len(geom_per_layer) - 1
             # the targets prepared once for every prediction, and all their matchings solved together
             targets = geom_labels if is_detect else MaskTargets(geom_labels)
             predictions = list(zip(geom_per_layer, class_per_layer))
-            matchings = match_predictions(self.criterion.matcher, predictions, targets, class_labels)
-            maps = self._batch_maps(shapes, tuple(pixel_values.shape[-2:])) if marked else [None] * len(predictions)
+            matchings = match(self.criterion.matcher, predictions, targets, class_labels)
+            maps = self._batch_maps(shapes, hw) if self.box_maps else [None] * len(predictions)
             for i, ((g, c), indices) in enumerate(zip(predictions, matchings)):
                 loss_dict, _ = self.get_loss_dict(g, c, targets, class_labels, quality_logits if i == last else None,
                                                   ignore_masks, neg_weight, indices, maps[i])
                 loss = loss + self.get_loss(loss_dict)
 
+        memory = None
+        if self.propagate is not None:
+            memory = shapes[0].memory if self._is_batch(shapes, hw) else self._batch(shapes, hw, [p.memory for p in shapes])
         return EoMTOutput(
             loss=loss,
             masks_queries_logits=None if is_detect else geom_final,
@@ -1189,7 +1273,7 @@ class EoMTEncoder(nn.Module):
             class_queries_logits=class_queries_logits,
             last_hidden_state=sequence_output,
             indices=indices,
-            xview_attn=xview_cache,
+            memory=memory,
         )
 
     def _add_queries(self, p: _Photos) -> None:
@@ -1207,6 +1291,8 @@ class EoMTEncoder(nn.Module):
             fine = levels[self.fpn_scales.index(2.0)] if levels is not None and 2.0 in self.fpn_scales else None
             p.deform_values = self.detail_branch.deform_values(p.detail, fine)
         query = self.query.weight[None, :, :].expand(p.hidden.shape[0], -1, -1).to(p.hidden.device)
+        if p.recall is not None:  # a frame after another: what its queries were at the end of the one before
+            query = query + p.recall.to(query.dtype)
         p.hidden = torch.cat((query, p.hidden), dim=1)
 
     def _query_block(self, p: _Photos, block: int, layer: Layer, training: bool) -> None:
@@ -1402,6 +1488,7 @@ def build_model(
     detail_branch: dict | None = None,
     patch_size: int = PATCH_SIZE,
     box_maps: bool = False,
+    propagate: bool = False,
 ) -> "EoMTModel":
     """Build an :class:`EoMTModel`.
 
@@ -1414,7 +1501,9 @@ def build_model(
     predicted together, and ``matcher`` (see :data:`~eomt.matcher.DEFAULT_MATCHER`) the set matcher that links the
     instances of several photos (:class:`~eomt.matcher.SetMatcher`). ``detail_branch`` (see
     :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`). ``box_maps``: the detect
-    family's boxes read from maps of the photo (:func:`map_boxes`), not regressed from the queries. ``patch_size``:
+    family's boxes read from maps of the photo (:func:`map_boxes`), not regressed from the queries. ``propagate``: for
+    video, each query starts a frame from what it was at the end of the one before (:attr:`EoMTEncoder.propagate`).
+    ``patch_size``:
     the input pixels a token covers, which divides ``imgsz`` (21 at 966 px makes the tokens of 14 at 644 px, from a finer
     photo; pretrained weights are resized to it).
     """
@@ -1436,6 +1525,7 @@ def build_model(
         matcher=matcher,
         detail_branch=detail_branch,
         box_maps=box_maps,
+        propagate=propagate,
     )
 
 
@@ -1465,6 +1555,7 @@ class EoMTModel(nn.Module):
         matcher: dict | None = None,
         detail_branch: dict | None = None,
         box_maps: bool = False,
+        propagate: bool = False,
     ):
         super().__init__()
         self.size = size
@@ -1499,6 +1590,7 @@ class EoMTModel(nn.Module):
         config.class_scale = float(self.loss_weights["class_scale"])
         config.quality_weight = float(self.loss_weights["quality_weight"])
         self.box_maps = config.box_maps = bool(box_maps) and family == "detect"
+        self.propagate = config.propagate = bool(propagate)
         if family == "detect":
             config.l1_weight = float(self.loss_weights["l1_weight"])
             config.giou_weight = float(self.loss_weights["giou_weight"])
@@ -1602,7 +1694,11 @@ class EoMTModel(nn.Module):
         keep_xview_attn: bool = False,
         one_set: bool = False,
         canvas: list[tuple[int, int]] | None = None,
+        memory: torch.Tensor | None = None,
+        clip: int | None = None,
+        inst_ids: list[torch.Tensor] | None = None,
     ):
+        video = {} if memory is None and not clip else {"memory": memory, "clip": clip, "inst_ids": inst_ids}
         out = self.eomt(
             pixel_values=pixel_values,
             mask_labels=mask_labels,
@@ -1615,6 +1711,7 @@ class EoMTModel(nn.Module):
             keep_xview_attn=keep_xview_attn,
             one_set=one_set,
             canvas=canvas,
+            **video,
         )
         training = out.loss is not None
         if self.family == "detect":
@@ -1629,6 +1726,8 @@ class EoMTModel(nn.Module):
         # read it, and so does re-identification on checkpoints without a set matcher.
         q = out.last_hidden_state[:, : self.config.num_queries, :]
         result["query_embed"] = q
+        if out.memory is not None:  # what the next frame of a video takes (``memory``)
+            result["memory"] = out.memory
         # The photo's embedding [B, hidden]: the mean of its final patch tokens over the photo itself, what comparing
         # photos by appearance reads (e.g. grouping a subject's photos, :func:`eomt.engine.predict.similar_groups`).
         # A patch whose pixels are all exactly 0 is letterbox padding (the preprocessing fills it with 0, which no

@@ -391,6 +391,7 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
         detail_branch=ckpt.get("detail_branch"),
         patch_size=int(ckpt.get("patch_size") or PATCH_SIZE),
         box_maps=bool(ckpt.get("box_maps")),
+        propagate=bool(ckpt.get("propagate")),
     )
     state = ckpt["model"]
     if ema:

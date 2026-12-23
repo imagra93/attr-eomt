@@ -602,7 +602,7 @@ def _jpeg_u8(img: torch.Tensor, quality: int) -> torch.Tensor:
 
 def _glare(img: torch.Tensor, strength: tuple[float, float]) -> torch.Tensor:
     """1-2 soft highlights (some elongated into streaks) blended with the 'screen' operator, so they only brighten."""
-    _, h, w = img.shape
+    h, w = img.shape[-2:]
     yy, xx = torch.meshgrid(torch.arange(h, dtype=torch.float32), torch.arange(w, dtype=torch.float32), indexing="ij")
     out = img
     for _ in range(_randint(1, 2)):
@@ -622,7 +622,7 @@ def _glare(img: torch.Tensor, strength: tuple[float, float]) -> torch.Tensor:
 def _erase(img: torch.Tensor, occupied: torch.Tensor | None, scale: tuple[float, float]) -> torch.Tensor:
     """Fill one random rectangle with a flat colour; if ``occupied`` (bool HxW) is given, never overlap it."""
     img = img.contiguous()  # rgb_to_grayscale returns an expanded (aliased) view; in-place writes need real memory
-    _, h, w = img.shape
+    h, w = img.shape[-2:]
     for _ in range(12):
         area = _uniform(scale) * h * w
         ar = math.exp(_uniform((math.log(0.3), math.log(3.3))))
@@ -632,7 +632,7 @@ def _erase(img: torch.Tensor, occupied: torch.Tensor | None, scale: tuple[float,
         y0, x0 = _randint(0, h - eh), _randint(0, w - ew)
         if occupied is not None and bool(occupied[y0:y0 + eh, x0:x0 + ew].any()):
             continue
-        img[:, y0:y0 + eh, x0:x0 + ew] = torch.rand(3, 1, 1)
+        img[..., y0:y0 + eh, x0:x0 + ew] = torch.rand(3, 1, 1)
         break
     return img
 
@@ -864,6 +864,13 @@ class TrainAugment:
     def _geometry(self, img, tgt, out_hw, weights, is_boxes, *, with_focus=True, zoom_ok=None):
         """Flip/turn, source optics, LSJ (or a close-up), window choice, rotate/shear/perspective + crop. Returns
         (img [0,1], tgt, info)."""
+        img, tgt, hw, fwd, info = self._place(img, tgt, out_hw, weights, is_boxes, with_focus=with_focus, zoom_ok=zoom_ok)
+        out_img, out_tgt, visible = self._crop(img, tgt, is_boxes, hw, out_hw, info["origin"], fwd)
+        return out_img, out_tgt, {**info, "visible": visible}
+
+    def _place(self, img, tgt, out_hw, weights, is_boxes, *, with_focus=True, zoom_ok=None):
+        """Every draw of :meth:`_geometry`, before the crop: ``(img, tgt, hw, fwd, info)``, the photo and its target as
+        :meth:`_crop` takes them, the resized frame ``hw``, the warp (None: none) and what was drawn."""
         c = self.cfg
         S = self.imgsz
         Ho, Wo = out_hw
@@ -946,10 +953,9 @@ class TrainAugment:
             if focus is None or self._focus_visible(cand, seen, (Ho, Wo)):
                 fwd = cand
                 break
-        out_img, out_tgt, visible = self._crop(img, tgt, is_boxes, (Hs, Ws), (Ho, Wo), (y0, x0), fwd)
         info = {"scale": s, "eff_scale": r, "mode": mode, "focus": focus, "warp": fwd is not None, "origin": (y0, x0),
-                "visible": visible, "flipped": torch.full((visible.shape[0],), mirrored, dtype=torch.bool)}
-        return out_img, out_tgt, info
+                "flipped": torch.full((n,), mirrored, dtype=torch.bool)}
+        return img, tgt, (Hs, Ws), fwd, info
 
     def _pick_focus(self, n, weights) -> int:
         if weights is None or len(weights) != n or float(np.sum(weights)) <= 0:

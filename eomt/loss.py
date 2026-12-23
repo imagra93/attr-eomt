@@ -193,15 +193,26 @@ def solve_assignments(costs: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
     targets. On the costs' device, with ONE device-to-host copy for all of them (one per image would wait for the GPU
     once per image) and one non-blocking copy of all the indices back: indices on the CPU would make every CUDA tensor
     they index wait for the GPU."""
+    pairs = []
+    for c in _on_host(costs):
+        tgt, src = linear_sum_assignment(c.T)  # sorted by its rows: the targets
+        pairs.append((src, tgt))
+    return _pairs_on(costs[0].device if costs else torch.device("cpu"), pairs)
+
+
+def _on_host(costs: list[Tensor]) -> list[np.ndarray]:
+    """The cost matrices in the host's memory, with one copy for all of them."""
     costs = [torch.nan_to_num(c.float().clamp(-1e10, 1e10), 0) for c in costs]
     flat = torch.cat([c.flatten() for c in costs]).cpu().numpy() if costs else np.zeros(0)
-    pairs, at = [], 0
+    out, at = [], 0
     for c in costs:
-        n = c.numel()
-        tgt, src = linear_sum_assignment(flat[at:at + n].reshape(c.shape).T)  # sorted by its rows: the targets
-        pairs.append((src, tgt))
-        at += n
-    dev = costs[0].device if costs else torch.device("cpu")
+        out.append(flat[at:at + c.numel()].reshape(c.shape))
+        at += c.numel()
+    return out
+
+
+def _pairs_on(dev: torch.device, pairs: list[tuple[np.ndarray, np.ndarray]]) -> list[tuple[Tensor, Tensor]]:
+    """``(src, tgt)`` pairs as tensors on ``dev``, with one copy for all of them."""
     if dev.type != "cuda":
         return [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in pairs]
     sizes = [len(i) for i, _ in pairs]
@@ -222,6 +233,43 @@ def match_predictions(matcher, predictions, targets, class_labels) -> list[list[
     costs = [c for geometry, classes in predictions for c in matcher.costs(geometry, classes, targets, class_labels)]
     pairs, b = solve_assignments(costs), len(class_labels)
     return [pairs[i:i + b] for i in range(0, len(pairs), b)]
+
+
+def match_clips(matcher, predictions, targets, class_labels, *, inst_ids: list[Tensor], frames: int,
+                forgot: list[Tensor | None] | None = None) -> list[list[tuple[Tensor, Tensor]]]:
+    """:func:`match_predictions` for clips of ``frames`` photos in a row: an instance (``inst_ids``, per photo the
+    instance each of its targets is) goes with one query through its clip, as a tracker should have it.
+
+    In the first frame that shows it, it takes the query that suits it best (:class:`HungarianMatcher`), of those no other
+    instance of the clip has taken; each supervised prediction may choose its own there, as with a photo, and the final
+    one's is the query it keeps. From then on every prediction has it at that query, whatever it costs; while it is out of
+    sight that query is of nothing ("no object") and still its own. ``forgot`` ``(clips, Q)`` bool, per frame (None: none):
+    the queries that lost their memory before it, whose instances are matched afresh. A negative id: matched in each frame
+    on its own."""
+    costs = _on_host([c for geometry, classes in predictions for c in matcher.costs(geometry, classes, targets, class_labels)])
+    b, dev = len(class_labels), predictions[0][1].device
+    out: list[list] = [[None] * b for _ in predictions]
+    for first in range(0, b, frames):
+        owner: dict[int, int] = {}  # instance -> its query
+        for t in range(frames):
+            k = first + t
+            if forgot is not None and forgot[t] is not None:
+                lost = set(forgot[t][first // frames].nonzero().flatten().tolist())
+                owner = {i: q for i, q in owner.items() if q not in lost}
+            ids = inst_ids[k].tolist()
+            known = [j for j, i in enumerate(ids) if i in owner]
+            new = [j for j, i in enumerate(ids) if i not in owner]
+            free = np.setdiff1d(np.arange(costs[k].shape[0]), list(owner.values()))
+            for layer in range(len(predictions)):
+                cost = costs[layer * b + k]
+                rows, cols = linear_sum_assignment(cost[free][:, new].T) if new else (np.zeros(0, int),) * 2
+                tgt = np.array(known + [new[r] for r in rows], dtype=np.int64)
+                src = np.array([owner[ids[j]] for j in known] + free[cols].tolist(), dtype=np.int64)
+                order = np.argsort(tgt)  # the order of the targets, as the losses take them
+                out[layer][k] = (src[order], tgt[order])
+            owner.update({ids[j]: int(q) for q, j in zip(*out[-1][k]) if ids[j] >= 0})
+    flat = _pairs_on(dev, [p for layer in out for p in layer])
+    return [flat[i:i + b] for i in range(0, len(flat), b)]
 
 
 class HungarianMatcher(nn.Module):
