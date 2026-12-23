@@ -630,8 +630,12 @@ model.train("run.yaml", mode="video", epochs=4, batch=2, video={"frames": 5})   
 **New: it flickers less, and the gain depends on the model.** A model of photos predicts each frame on its own, so an object
 near the threshold comes and goes. A model for video starts each query from what it was at the end of the frame before
 (`propagate`, as [VidEoMT](https://github.com/tue-mps/videomt)). On clips that move as a video of 30 frames a second does, the
-objects found in one of two frames in a row and not in the other went from 5.8 to 3.9 % with S; with L, which flickers half as
-much to begin with, from 2.7 to 2.4 %, with the same F1 (one short training each).
+objects found in one of two frames in a row and not in the other went from 5.8 to 3.7 % with S; with L, which flickers half as
+much to begin with, from 2.7 to 2.4 %, with the same F1 (one short training each; the L with `memory: all`).
+
+Only the queries that held an object remember it (`memory: found`): the others look at the frame as at a photo, and find what
+comes in. When every query remembers (`memory: all`, as VidEoMT), of the objects that enter a clip S found half as many in
+their first frame (11 against 21 %), and was no better at anything else.
 
 That memory is one linear layer which starts at 0, so a model trained on photos predicts the same until it learns to use it.
 The training keeps the checkpoint's architecture, loss weights, attribute heads and `inference` settings, and the first frame
@@ -653,10 +657,16 @@ by a camera that moves. The masks, boxes and identities of every frame are exact
 | `paste_prob`, `paste_max` | 0.3, 2 | objects of another photo that move their own way and cross | [CTVIS](https://arxiv.org/abs/2307.12616) |
 | `occlude_prob` | 0.3 | an object hidden for a moment is the same one after | |
 | `light`, `motion_blur_prob` | 0.08, 0.2 | changes of light, a fast camera | [MASA](https://arxiv.org/abs/2406.04221) |
+| `closeup_prob`, `closeup_zoom` | 0, 8 | instead of all that, a camera that inspects: from the whole photo in to one object, on to another and back | |
 | `query_drop` | 0.1 | to keep looking for new objects: some queries forget the frame before | [MOTR](https://arxiv.org/abs/2105.03247) |
 
 The photo's own augmentation (`aug`: scale, crop, flips, colours) is drawn once for the clip, the same in all its frames.
 What a photo cannot show is an object that turns, bends or changes: that takes real video.
+
+**If your videos go up to things, try `closeup_prob: 0.4`.** With S, in 150 zooms from a whole held-out photo in to one part,
+the parts found were 34 -> 44 % at 10x and 62 -> 66 % at 6x, and the attribute that says front or back was wrong 20 -> 11 %
+at 10x; which side a part is on did not clearly change, nor did the mAP of the photos (32.9 -> 33.1). It is off by default
+because the rest did not gain: the objects that flicker in the ordinary clips, 3.7 -> 3.9 % (one training each).
 
 Each validation scores the model on fixed clips of `val_clips` (200) of the validation photos, with the memory and
 (`..._alone`) with each frame on its own, who is who by the query: `clips/idf1` (objects found, with the right identity: what `best.pt` is the best

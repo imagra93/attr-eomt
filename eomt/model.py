@@ -989,8 +989,11 @@ class EoMTEncoder(nn.Module):
 
         # Optional memory of the frame before (video, as VidEoMT): what each query ended the last frame as, through a
         # linear layer, is added to the learned query it starts the next one from. At 0 when new: the model of photos.
-        self.propagate = None
-        if getattr(config, "propagate", False):
+        # ``propagate="found"``: as much as the query held an object there (1 - its "no object"), so that an empty one looks
+        # at the next frame as at a photo and finds what comes in (MOTR and TrackFormer carry on what was found alone).
+        how = getattr(config, "propagate", False)
+        self.propagate, self.recall_found = None, how == "found"
+        if how:
             self.propagate = nn.Linear(config.hidden_size, config.hidden_size)
             nn.init.zeros_(self.propagate.weight)
             nn.init.zeros_(self.propagate.bias)
@@ -1161,7 +1164,12 @@ class EoMTEncoder(nn.Module):
     def recall(self, memory: torch.Tensor) -> torch.Tensor:
         """What each query takes of what it was at the end of the frame before, ``(B, Q, hidden)`` both. A row of zeros is no
         memory: that query starts as it does in a photo."""
-        return self.propagate(memory) * memory.detach().any(-1, keepdim=True)
+        recall = self.propagate(memory) * memory.detach().any(-1, keepdim=True)
+        if self.recall_found:
+            with torch.no_grad():
+                empty = self.class_predictor(self.layernorm(memory)).float().softmax(-1)[..., -1:]
+            recall = recall * (1 - empty).to(recall.dtype)
+        return recall
 
     def _forward_clips(self, pixel_values, frames: int, trunk, geom_labels, class_labels, inst_ids, ignore_masks,
                        neg_weight) -> EoMTOutput:
@@ -1489,7 +1497,7 @@ def build_model(
     detail_branch: dict | None = None,
     patch_size: int = PATCH_SIZE,
     box_maps: bool = False,
-    propagate: bool = False,
+    propagate: bool | str = False,
 ) -> "EoMTModel":
     """Build an :class:`EoMTModel`.
 
@@ -1503,7 +1511,8 @@ def build_model(
     instances of several photos (:class:`~eomt.matcher.SetMatcher`). ``detail_branch`` (see
     :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`). ``box_maps``: the detect
     family's boxes read from maps of the photo (:func:`map_boxes`), not regressed from the queries. ``propagate``: for
-    video, each query starts a frame from what it was at the end of the one before (:attr:`EoMTEncoder.propagate`).
+    video, each query starts a frame from what it was at the end of the one before (:attr:`EoMTEncoder.propagate`),
+    or with ``"found"`` those alone that held an object there.
     ``patch_size``:
     the input pixels a token covers, which divides ``imgsz`` (21 at 966 px makes the tokens of 14 at 644 px, from a finer
     photo; pretrained weights are resized to it).
@@ -1556,7 +1565,7 @@ class EoMTModel(nn.Module):
         matcher: dict | None = None,
         detail_branch: dict | None = None,
         box_maps: bool = False,
-        propagate: bool = False,
+        propagate: bool | str = False,
     ):
         super().__init__()
         self.size = size
@@ -1591,7 +1600,9 @@ class EoMTModel(nn.Module):
         config.class_scale = float(self.loss_weights["class_scale"])
         config.quality_weight = float(self.loss_weights["quality_weight"])
         self.box_maps = config.box_maps = bool(box_maps) and family == "detect"
-        self.propagate = config.propagate = bool(propagate)
+        if propagate not in (True, False, None, "found"):
+            raise ValueError(f"propagate={propagate!r}: False, True (every query) or 'found' (those that held an object)")
+        self.propagate = config.propagate = propagate or False
         if family == "detect":
             config.l1_weight = float(self.loss_weights["l1_weight"])
             config.giou_weight = float(self.loss_weights["giou_weight"])

@@ -1556,7 +1556,7 @@ def train(
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
                       fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch,
-                      patch_size=patch_size, box_maps=box_maps, propagate=vid is not None).to(dev)
+                      patch_size=patch_size, box_maps=box_maps, propagate=vid is not None and (vid.memory == "all" or vid.memory)).to(dev)
     net.rect = rect
     if vid is not None:
         net.eomt.query_drop = vid.query_drop

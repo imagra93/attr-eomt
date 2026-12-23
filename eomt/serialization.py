@@ -391,7 +391,7 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
         detail_branch=ckpt.get("detail_branch"),
         patch_size=int(ckpt.get("patch_size") or PATCH_SIZE),
         box_maps=bool(ckpt.get("box_maps")),
-        propagate=bool(ckpt.get("propagate")),
+        propagate=ckpt.get("propagate") or False,
     )
     state = ckpt["model"]
     if ema:
@@ -504,7 +504,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "num_upscale_blocks": ckpt.get("num_upscale_blocks"),
         "fpn_scales": ckpt.get("fpn_scales"),
         "detail_branch": ckpt.get("detail_branch"),
-        "propagate": bool(ckpt.get("propagate")),
+        "propagate": ckpt.get("propagate") or False,
         "xview": ckpt.get("xview"),
         "matcher": ckpt.get("matcher"),
         "match_thres": ckpt.get("match_thres"),

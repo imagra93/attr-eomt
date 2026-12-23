@@ -73,9 +73,10 @@ def test_a_new_memory_changes_nothing(family):
         video(x, clip=3)
 
 
+@pytest.mark.parametrize("propagate", [True, "found"])
 @pytest.mark.parametrize("family", FAMILIES)
-def test_a_clip_is_its_frames_one_after_another(family):
-    m = _remember(_model(family)).eval()
+def test_a_clip_is_its_frames_one_after_another(family, propagate):
+    m = _remember(_model(family, propagate=propagate)).eval()
     x = torch.randn(6, 3, 112, 112)  # two clips of three frames
     with torch.no_grad():
         whole, memory = m(x, clip=3), None
@@ -150,6 +151,29 @@ def test_the_targets_of_a_clip_follow_its_objects(data, boxes):
     assert moved == len(ds)
 
 
+@pytest.mark.parametrize("boxes", [False, True])
+def test_a_camera_that_inspects_goes_up_to_an_object(data, boxes):
+    video = {**STILL, "frames": 5, "closeup_prob": 1.0, "closeup_zoom": 4.0}
+    ds = CocoClips(*data, imgsz=112, boxes=boxes, seed=1, augment=False, video=video)
+    nearest = []
+    for clip in (ds[i] for i in range(len(ds))):
+        sizes = {}
+        for img, shapes, classes, _, _, ids in clip:
+            assert classes.tolist() == ids.tolist()
+            for s, c in zip(shapes, classes.tolist()):
+                own = (img[c] > 0.7) & (img[1 - c] < 0.45)
+                if boxes:
+                    x0, y0, x1, y1 = (box_cxcywh_to_xyxy(s) * 112).round().long().tolist()
+                    s = torch.zeros(112, 112)
+                    s[y0:y1, x0:x1] = 1
+                assert ((s > 0.5) & own).sum() / ((s > 0.5) | own).sum() > 0.8
+                sizes.setdefault(c, []).append(float((s > 0.5).float().mean()))
+        nearest.append(max(max(v) / min(v) for v in sizes.values()))
+    assert min(nearest) > 1.5  # some object of each clip is seen from afar and from near
+    with pytest.raises(ValueError, match="closeup_zoom"):
+        VideoConfig(closeup_zoom=1.0)
+
+
 def test_clips_with_a_seed_are_the_same_each_time(data):
     ds = CocoClips(*data, imgsz=112, seed=0, limit=2, video={"paste_prob": 1.0, "occlude_prob": 1.0})
     assert len(ds) == 2
@@ -160,15 +184,16 @@ def test_clips_with_a_seed_are_the_same_each_time(data):
         VideoConfig(frames=0)
 
 
+@pytest.mark.parametrize("propagate", [True, "found"])
 @pytest.mark.parametrize("family", FAMILIES)
-def test_a_checkpoint_keeps_the_memory(family, tmp_path):
-    m = _remember(_model(family))
-    save_checkpoint(wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, names=["a", "b"], propagate=True,
+def test_a_checkpoint_keeps_the_memory(family, propagate, tmp_path):
+    m = _remember(_model(family, propagate=propagate))
+    save_checkpoint(wrap_checkpoint(m.state_dict(), size="s", nc=2, imgsz=112, names=["a", "b"], propagate=propagate,
                                     task=family, loss_weights=m.loss_weights,
                                     box_maps=family == "detect" or None), tmp_path / "v.pt")
     EoMT(str(tmp_path / "v.pt"), device="cpu").save(tmp_path / "again.pt")
     again = EoMT(str(tmp_path / "again.pt"), device="cpu").model
-    assert again.propagate and torch.equal(again.eomt.propagate.weight, m.eomt.propagate.weight)
+    assert again.propagate == propagate and torch.equal(again.eomt.propagate.weight, m.eomt.propagate.weight)
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -320,7 +345,7 @@ def test_a_training_on_video_from_a_model_of_photos(family, data, tmp_path):
     assert check["mode"] == "video" and check["video"]["frames"] == 3
     m = EoMT(str(ck), device="cpu")
     out = m.train(str(path), epochs=2, video={"val_clips": 3}, **kw)
-    assert out["best_key"] == "clips/idf1" and m.model.propagate
+    assert out["best_key"] == "clips/idf1" and m.model.propagate == "found"
     run = Path(out["weights_dir"]).parent
     rows = list(csv.DictReader((run / "metrics.csv").open()))
     assert len(rows) == 2 and all(rows[-1][f"val/{k}"] for k in (*clip_metric_keys()[:2], "bbox/mAP"))
@@ -381,3 +406,18 @@ def test_no_memory_is_a_row_of_zeros(family):
         after = m(x[1:], memory=first["memory"])
     assert torch.equal(alone["class_queries_logits"], blank["class_queries_logits"])
     assert not torch.equal(alone["class_queries_logits"], after["class_queries_logits"])
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_query_that_found_nothing_starts_as_in_a_photo(family):
+    m = _remember(_model(family, propagate="found")).eval()
+    x = torch.randn(1, 3, 112, 112)
+    with torch.no_grad():
+        first = m(x)
+        empty = first["class_queries_logits"].softmax(-1)[..., -1:]
+        linear = m.eomt.propagate(first["memory"])
+        assert torch.allclose(m.eomt.recall(first["memory"]), linear * (1 - empty), atol=1e-5)
+        m.eomt.class_predictor.bias[-1] += 100.0  # nothing is found any more
+        assert m.eomt.recall(first["memory"]).abs().max() < 1e-6
+    with pytest.raises(ValueError, match="found"):
+        _model(family, propagate="some")

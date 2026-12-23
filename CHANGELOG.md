@@ -19,12 +19,16 @@ less. Everything else computes what it did.
   `clips/idf1`.
 - **A memory of the frame before** (`build_model(propagate=True)`, as VidEoMT): each query starts a frame from its learned
   embedding plus a linear layer of what it was at the end of the one before. The layer starts at 0, so a trained model of
-  photos predicts the same until it is trained. `forward(memory=...)` for a frame, `forward(clip=T)` for clips. With the
-  weights of VidEoMT-S, the masks and classes are those of its authors' code.
+  photos predicts the same until it is trained. In a training on video only the queries that held an object remember it
+  (`propagate="found"`, `video.memory`), so that the rest find what comes in: of the objects that enter a clip, S found 21 % in
+  their first frame, and 11 % when every query remembers. `forward(memory=...)` for a frame, `forward(clip=T)` for clips.
+  With the weights of VidEoMT-S, the masks and classes are those of its authors' code.
 - **An object keeps its query through a clip** (`eomt.loss.match_clips`): the one it was matched to where it first appears.
 - **Clips made of annotated photos** (`eomt.data.clips`: `CocoClips`, `VideoConfig`): a camera that pans, zooms and turns,
-  instances of other photos that move over it, something that hides an object for a moment, light and motion blur. The
-  masks, boxes and identities of every frame are exact. An object that turns or bends is what they cannot show.
+  instances of other photos that move over it, something that hides an object for a moment, light and motion blur; or, with
+  `closeup_prob` (off by default), a camera that goes in to one object, on to another and back, for videos that go up to
+  things: S found 44 % of the parts at 10x of zoom, and 34 % without it. The masks, boxes and identities of every frame are
+  exact. An object that turns or bends is what they cannot show.
 
 ## 3.3.0 (unreleased)
 

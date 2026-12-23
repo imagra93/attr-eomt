@@ -12,6 +12,8 @@ once, and are the same in all its frames) seen by a camera that moves (:class:`V
 * instances of another photo are laid over it, each moving its own way (``paste_prob``): several objects that move, look
   alike and cross. They are instances to find too;
 * something that is no object goes past one of them (``occlude_prob``): there, hidden, and there again;
+* or the camera inspects (``closeup_prob``): from the whole photo in to one instance, on to another beside it, and back.
+  What a part is of, and on which side, shows at first and no longer in the close-up;
 * the light changes a little between frames (``light``) and the frames of a fast camera smear (``motion_blur_prob``).
 
 Where they come from: clips out of photos, CenterTrack (2004.01177) and TrackFormer (2101.02702); a turning camera, crops
@@ -55,6 +57,12 @@ class VideoConfig:
     way. ``paste_prob``: clips with 1 to ``paste_max`` instances of another photo on top, each moving its own way.
     ``occlude_prob``: clips where something goes past an instance and hides it for a moment.
 
+    ``closeup_prob``: clips where the camera inspects the photo instead: from all of it in to one of its instances, up to
+    ``closeup_zoom`` times as near, on to another or back out. For videos that go up to things.
+
+    ``memory``: which queries start a frame from what they were in the one before, ``found`` (those that held an object) or
+    ``all`` (as VidEoMT; a new object then waits for a query with nothing else in mind). The weights are the same ones.
+
     ``query_drop``: the share of the queries that forget, at each frame. An object whose query forgot has to be found
     again, by any query: without it a model stops looking for new objects.
 
@@ -69,6 +77,9 @@ class VideoConfig:
     paste_prob: float = 0.3
     paste_max: int = 2
     occlude_prob: float = 0.3
+    closeup_prob: float = 0.0
+    closeup_zoom: float = 8.0
+    memory: str = "found"
     query_drop: float = 0.1
     val_clips: int = 200
 
@@ -77,13 +88,17 @@ class VideoConfig:
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int) or v < least:
                 raise ValueError(f"video.{name}={v!r}: a whole number, {least} or more")
-        for name in ("motion_blur_prob", "paste_prob", "occlude_prob", "query_drop"):
+        for name in ("motion_blur_prob", "paste_prob", "occlude_prob", "closeup_prob", "query_drop"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"video.{name}={getattr(self, name)}: from 0 to 1")
+        if self.memory not in ("found", "all"):
+            raise ValueError(f"video.memory={self.memory!r}: found or all")
         if not 0 <= self.pan < 1 or not 0 <= self.light < 1:
             raise ValueError(f"video.pan={self.pan}, video.light={self.light}: shares, from 0 up to 1")
         if not self.zoom >= 1:
             raise ValueError(f"video.zoom={self.zoom}: a factor, 1 (none) or more")
+        if not self.closeup_zoom >= 2:
+            raise ValueError(f"video.closeup_zoom={self.closeup_zoom}: a factor, 2 or more")
         if not 0 <= self.rotate <= 45:
             raise ValueError(f"video.rotate={self.rotate}: degrees between two frames, 0 to 45")
 
@@ -285,6 +300,75 @@ class ClipAugment(TrainAugment):
                 rows, cols, x = landed
                 self._lay(clip, t, rows, cols, x[:3], x[3:4], x[3])
 
+    def _inspect(self, img: torch.Tensor, tgt: torch.Tensor, labels: torch.Tensor, out_hw: tuple[int, int], boxes: bool) -> dict:
+        """The frames of a camera that inspects the photo: from all of it in to one of its instances, on to another beside it
+        or back out, at a pace that changes; or from the close-up out. Each frame is cut from the photo at its own
+        resolution, so a close-up has the detail that the photo has."""
+        v, (H, W), (Ho, Wo) = self.video, img.shape[-2:], out_hw
+        img, flip = img.float() / 255.0, _coin(self.cfg.flip_prob)
+        if flip:
+            img = img.flip(-1)
+            tgt = torch.stack([W - tgt[:, 2], tgt[:, 1], W - tgt[:, 0], tgt[:, 3]], 1) if boxes else tgt.flip(-1)
+        whole = _box_area(tgt) if boxes else _mass(tgt)
+        share = whole / (H * W)
+        there = ((labels >= 0) & (share > 5e-4) & (share < 0.15)).nonzero().flatten()  # what one goes up to: no speck, nor
+        there = there if len(there) else (labels >= 0).nonzero().flatten()  # what fills the photo already, if there is another
+        if boxes:
+            middle = torch.stack([tgt[there][:, [0, 2]].mean(1), tgt[there][:, [1, 3]].mean(1)], 1)
+        else:
+            m = tgt[there].float()
+            middle = torch.stack([(m.sum(1) * torch.arange(W)).sum(1), (m.sum(2) * torch.arange(H)).sum(1)], 1)
+            middle /= m.flatten(1).sum(1).clamp(min=1e-6)[:, None]
+
+        def far() -> np.ndarray:  # a stop of the camera: (x, y, log of the zoom)
+            return np.array([W * _uniform((0.45, 0.55)), H * _uniform((0.45, 0.55)), math.log(_uniform((1.0, 1.4)))])
+
+        def near(j: int) -> np.ndarray:
+            z = _uniform((math.log(2.0), math.log(v.closeup_zoom)))
+            return np.array([float(middle[j, i]) + _uniform((-0.25, 0.25)) * side * math.exp(-z) for i, side in enumerate((W, H))] + [z])
+
+        j = _randint(0, len(there) - 1)
+        beside = (middle - middle[j]).norm(dim=1).argsort()[1:4].tolist()
+        kind = _rand()
+        if kind < 0.45 or not beside:
+            stops = [far(), near(j)]
+        elif kind < 0.70:
+            stops = [far(), near(j), near(beside[_randint(0, len(beside) - 1)])]
+        elif kind < 0.85:
+            stops = [far(), near(j), far()]
+        else:
+            stops = [near(j), far()]
+        when = [0.0, 1.0] if len(stops) == 2 else [0.0, _uniform((0.35, 0.65)), 1.0]
+        pace = [math.exp(_uniform((-0.6, 0.6))) for _ in stops]
+        frames, shapes, visible = [], [], []
+        for t in range(v.frames):
+            at = t / (v.frames - 1)
+            leg = 0 if len(stops) == 2 or at < when[1] else 1
+            along = min(max((at - when[leg]) / (when[leg + 1] - when[leg]), 0.0), 1.0) ** pace[leg]
+            x, y, z = (1 - along) * stops[leg] + along * stops[leg + 1]
+            w, h = W / math.exp(z), H / math.exp(z)
+            x0 = int(min(max(x + _uniform((-0.02, 0.02)) * w - w / 2, 0.0), W - w))
+            y0 = int(min(max(y + _uniform((-0.02, 0.02)) * h - h / 2, 0.0), H - h))
+            x1, y1 = min(max(int(x0 + w), x0 + 2), W), min(max(int(y0 + h), y0 + 2), H)
+            k = min(Ho / (y1 - y0), Wo / (x1 - x0))
+            h, w = min(Ho, max(1, round((y1 - y0) * k))), min(Wo, max(1, round((x1 - x0) * k)))
+            frame = self._mean.expand(3, Ho, Wo).clone()
+            frame[:, :h, :w] = F.interpolate(img[None, :, y0:y1, x0:x1], (h, w), mode="bilinear", antialias=True, align_corners=False)[0]
+            if boxes:
+                cut = tgt - tgt.new_tensor([x0, y0, x0, y0])
+                cut[:, [0, 2]], cut[:, [1, 3]] = cut[:, [0, 2]].clamp(0, x1 - x0), cut[:, [1, 3]].clamp(0, y1 - y0)
+                visible.append(_fraction(_box_area(cut), whole))
+                own = cut * k
+            else:
+                cut, own = tgt[:, y0:y1, x0:x1], torch.zeros(len(tgt), Ho, Wo)
+                visible.append(_fraction(_mass(cut), whole))
+                how = {"mode": "area"} if k < 1 else {"mode": "bilinear", "align_corners": False}
+                own[:, :h, :w] = F.interpolate(cut[None].float(), (h, w), **how)[0]
+            frames.append(frame.clamp_(0.0, 1.0))
+            shapes.append(own)
+        return {"frames": torch.stack(frames), "shapes": shapes, "visible": visible,
+                "flipped": torch.full((len(labels),), flip)}
+
     # ------------------------------------------------------------------------------------------------ the clip
 
     def clip(self, image, target, labels, attrs, *, weights=None, sampler=None, out_hw: tuple[int, int] | None = None) -> dict:
@@ -296,6 +380,9 @@ class ClipAugment(TrainAugment):
         out_hw = out_hw or (self.imgsz, self.imgsz)
         img, tgt = _as_tensor(image), _as_tensor(target)
         tgt = tgt if boxes else _as_mask(tgt)
+        if _coin(v.closeup_prob) and self._any(labels):
+            clip = {**self._inspect(img, tgt, labels, out_hw, boxes), "labels": labels, "attrs": dict(attrs), "boxes": boxes}
+            return self._lit(clip, out_hw)
         img, tgt, hw, fwd, info = self._place(
             img, tgt, out_hw, self._instance_weights(weights, labels), boxes, with_focus=self._any(labels),
             zoom_ok=self._zoom_ok(tgt, attrs, boxes, labels, img.shape[-2:]))
@@ -319,12 +406,17 @@ class ClipAugment(TrainAugment):
                 move = (_apply_h(at[b] @ np.linalg.inv(at[a]), centre) - centre)[0] * open_for
                 move *= min(1.0, _LONGEST_SMEAR / max(float(np.abs(move).max()), 1e-6))
                 frames[t] = _smear(frames[t], *move)
+        return self._lit(clip, out_hw)
+
+    def _lit(self, clip: dict, out_hw: tuple[int, int]) -> dict:
+        """``clip`` with the light of each frame and the photo's augmentation of colour, the same in all of them."""
+        v, frames = self.video, clip["frames"]
         if v.light > 0:  # the brightness and, less, the white balance
             gain = 1.0 + v.light * (torch.rand(len(frames), 1, 1, 1) * 2 - 1) + 0.25 * v.light * (torch.rand(len(frames), 3, 1, 1) * 2 - 1)
             frames = (frames * gain).clamp_(0.0, 1.0)
 
         def occupied() -> torch.Tensor:
-            return torch.stack([self._occupied(s, boxes, out_hw) for s in clip["shapes"]]).any(0)
+            return torch.stack([self._occupied(s, clip["boxes"], out_hw) for s in clip["shapes"]]).any(0)
 
         clip["frames"] = self._finalize(frames, occupied if self.cfg.erasing_avoid_instances else None)
         return clip
