@@ -33,7 +33,7 @@ from ..preprocess import open_image, rect_inputs
 from ..progress import progress
 from ..visualize import draw_instances
 from .distributed import shard, sum_over_processes
-from .predict import _amp_dtype, _aux_scopes, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
+from .predict import _amp_dtype, _aux_scopes, _forward, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
 from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _shape_iou, binarize_gt, encode_masks
 
 
@@ -287,8 +287,8 @@ class Tracker:
     ``max_gap``: the frames an object can be away and still be the same one (None: the whole video). ``same_iou``: two finds of
     a class with that IoU are one object, and only one stays (1: both do). ``average``: the categorical attributes (``aux``)
     are the object's, by all the frames it was seen in so far (False: this frame's alone); the regressed ones are always the
-    frame's. The rest as in :meth:`eomt.EoMT.predict`. The blocks run in PyTorch (or ``compile("torch")``): the TensorRT
-    engines are of photos."""
+    frame's. The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
+    TensorRT engines, unless it remembers: they are of photos, and there it runs in PyTorch (or ``compile("torch")``)."""
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
@@ -386,9 +386,12 @@ class Tracker:
         model, device = self.model, next(self.model.parameters()).device
         prepared = _preprocess(model, frame, self.imgsz, bool(getattr(model, "preprocess_letterbox", True)), device)
         (_, x, metas), = rect_inputs(_stack([prepared], device), [prepared[1]], model)
-        dtype = _amp_dtype(device, self._amp)
-        with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
-            out = type(model).forward(model, x, **({"memory": self._objects.memory} if self.remembers else {}))
+        if self.remembers:
+            dtype = _amp_dtype(device, self._amp)
+            with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
+                out = type(model).forward(model, x, memory=self._objects.memory)
+        else:  # a photo after another: by the model's engines, if it has them
+            out = _forward(model, x, device, self._amp)
         k = self._keep
         conf = k["conf_thres"]
         result = _postprocess(model, out, 0, _size(frame), metas[0], conf if self.window == 1 else conf * _LOW, k["max_det"],

@@ -374,6 +374,15 @@ def test_a_reset_forgets_and_a_model_of_photos_is_followed_too(remembers):
     assert torch.equal(first["scores"], again["scores"]) and again["track_ids"].tolist() == first["track_ids"].tolist() and again["frame"] == 0
 
 
+def test_the_engines_of_a_compiled_model_take_its_frames_if_it_remembers_nothing():
+    x, calls = Image.new("RGB", (80, 60)), []
+    for remembers in (False, True):
+        m = _model(propagate=remembers)
+        m.forward = lambda *args, m=m, **kw: calls.append(remembers) or type(m).forward(m, *args, **kw)  # as install() does
+        Tracker(m, conf_thres=0.0, max_det=5)(x)
+    assert calls == [False]
+
+
 def test_clip_scores_by_hand():
     s = ClipScores()
     hit = np.eye(2)

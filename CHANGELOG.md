@@ -20,6 +20,8 @@ less. Everything else computes what it did.
   - `.inventory()`, of what `track()` returns or of a tracker: the objects of the video, one row for each, with a score by all
     its frames, its attributes and the frames it was in.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
+  - A model with TensorRT engines (`compile()`) runs a video by them: 63 -> 34 ms a frame with an L on an RTX 3090 (720p, 14
+    objects a frame). Not one with a memory of the frame before.
 - **Drawing the masks of a frame or a photo is faster**, with the same pixels: 15 masks on 720 x 1280, 75 -> 27 ms.
 - **`train(mode="video")`** from a checkpoint, on the same photos, and a `video` section for its clips. It keeps the
   checkpoint's architecture, loss weights, attribute heads and `inference` settings; `batch` counts clips. Each validation

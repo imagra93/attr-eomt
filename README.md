@@ -636,6 +636,10 @@ An attribute is of the object and not of the frame, so `aux` is what all the fra
 frame's alone). Which side of its subject a part is on shows from afar and not in a close-up: past 4x of zoom, 27 % of those
 answers of an S were wrong frame by frame, and 7 % this way.
 
+**How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
+one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
+takes that to 26 and 34 ms: 39 and 29 frames a second. A model with a memory (below) runs in PyTorch.
+
 On 57 clips made of held-out photos of one dataset (a camera goes in to one part, on to another and back out, so that nearly
 everything leaves the frame and returns; masks, one seed each), of the objects that came back, those with the identity they
 had:
