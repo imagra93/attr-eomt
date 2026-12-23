@@ -384,6 +384,10 @@ def test_a_new_model_starts_from_a_trained_eomt(tmp_path, monkeypatch):
     load_eomt_weights(m, str(tmp_path / "few"), verbose=False)
     q = m.eomt.query.weight
     assert torch.equal(q[:60], few["query.weight"]) and torch.equal(q[60:], fresh["query.weight"][60:])
+    # fewer upscale blocks than it: its first ones; a shape of another model is still an error
+    m = _model(num_upscale_blocks=1)
+    load_eomt_weights(m, str(tmp_path / "coco"), verbose=False)
+    assert torch.equal(m.eomt.upscale_block.block[0].conv1.weight, src["upscale_block.block.0.conv1.weight"])
     (tmp_path / "wide").mkdir()
     save_file({"query.weight": torch.zeros(200, 768)}, str(tmp_path / "wide" / "model.safetensors"))
     with pytest.raises(ValueError, match="not an EoMT of size 's'"):
@@ -397,6 +401,30 @@ def test_a_new_model_starts_from_a_trained_eomt(tmp_path, monkeypatch):
     assert recorded == str((tmp_path / "coco").resolve())
     with pytest.raises(ValueError, match="pretrained='cocoo'"):
         check_train(**{**kw, "pretrained": "cocoo"})
+
+
+@pytest.mark.parametrize("family", ["instance", "detect"])
+def test_a_new_model_starts_from_coco_unless_told_otherwise(tmp_path, monkeypatch, family):
+    import eomt.model as model_module
+    from eomt import EoMT
+    from eomt.engine.train import check_train, train
+
+    src = _hf_eomt(tmp_path / "coco")
+    monkeypatch.setitem(model_module.COCO_WEIGHTS, "s", str(tmp_path / "coco"))  # nothing is downloaded
+    dino = []
+    monkeypatch.setattr(model_module, "load_dinov2_backbone", lambda m, **kw: dino.append(m))
+    first = src["layers.0.attention.q_proj.weight"]
+    m = EoMT("s", device="cpu", nc=3, imgsz=140, family=family).model
+    assert torch.equal(m.eomt.layers[0].attention.q_proj.weight, first) and not dino
+    kw = _quick(tmp_path, name=family, family=family, optim={"warmup_steps": (1, 1), "lr0": 1e-12, "ema": False})
+    del kw["pretrained"]
+    assert check_train(**{k: v for k, v in kw.items() if k != "device"})["pretrained"] == "coco"
+    back = load_model(train(epochs=1, **kw)["last"], device="cpu")
+    assert torch.allclose(back.eomt.layers[0].attention.q_proj.weight, first, atol=1e-6) and not dino
+    assert yaml.safe_load((tmp_path / "runs" / family / "args.yaml").read_text())["pretrained"] == "coco"
+    # true is the DINOv2 backbone, as before
+    m = EoMT("s", device="cpu", nc=3, imgsz=140, family=family, pretrained=True).model
+    assert len(dino) == 1 and not torch.equal(m.eomt.layers[0].attention.q_proj.weight, first)
 
 
 def test_a_larger_patch_makes_the_same_tokens_from_a_finer_photo(tmp_path):

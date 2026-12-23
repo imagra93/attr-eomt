@@ -1,53 +1,21 @@
 # Changelog
 
-## 3.3.1 (unreleased)
-
-**The `detect` family (boxes only) catches up.** The instance family is as it was: the same samples, initial weights,
-loss, gradients and predictions, bit for bit.
-
-**A detector saved with 3.3.1 needs 3.3.1**, also one from before that 3.3.1 saved again: 3.3.0 refuses it ("unknown
-loss_weights keys"). Models with masks go both ways between 3.3.0 and 3.3.1.
-
-- **New detectors find where things are** (`model.box_maps`, on for a new model; `false`: as in 3.3.0). A query marks its
-  object on a map of the photo, made as the masks are but learned from the box alone (`model.map_weight`: the map's rows
-  and columns on where the box spans them, off elsewhere, BoxInst's projection loss). The box is the one around what the
-  map marks, its L1 and GIoU errors teach the map too, and the pixel-detail branch is sampled inside it. Early in the
-  training the map also masks the query's attention, annealed away as the masks' is. Before, a box came out of a
-  regression head alone, which needs a very long training. S from `pretrained: coco`, 4,000 photos, 8 epochs, one seed:
-  box mAP 0.06 -> 0.32 on one dataset, where a model trained with the masks of the same photos has 0.35, and what each
-  photo has (`photo/f1`) is a tie, 0.83; 0.03 -> 0.32 on photos of COCO (this one before the masked attention, which was
-  worth 0.02 on the other).
-  - A checkpoint keeps its own way, and its predictions are the same.
-  - With `pretrained: coco` the maps start from that model's mask head.
-- **A box-quality head** (`model.quality_weight`, as the masks'): it predicts each box's IoU, and `score="quality"`, the
-  default, is the class probability times it. Fit a `conf_thres` again; `score="class"` is the score of before.
-- **A detector from a model trained with masks**: a warm start with `family="detect"` (`--task detect --weights masks.pt`)
-  from an `instance` checkpoint. It was ignored, and trained an instance model.
-- **Training on several photos, with boxes** (`multiview` from a `detect` checkpoint): the cross-view attention, the set
-  matcher, LoRA, the attention loss (`attn_w`: at the patches of the object's box), the partial labels and the hard
-  anchors, with `sets/bbox/*` in the validation, and then `predict(subject=True)`, `match()`, `val(multiview=True)` and
-  `scripts/average.py --calibrate`. `multiview.loss_weights` takes the keys of the checkpoint's family.
-- **Every augmentation acts on boxes**: `aug.mosaic_prob`, `mixup_prob`, `copy_paste_prob` and
-  `instance_crop_visibility_px` were read and did nothing in a `detect` training. Without masks, copy-paste brings all
-  that is in the box, and a box partly covered shrinks to what is in view. `aug.ignore_px` too, on the box's area.
-- **Crowds are left out of a detector's loss**, as of the masks' (they were background).
-- **`eomt.engine.sweep` for a detector**, over `conf_thres` and `max_det`.
-- **Now for boxes too**: each photo in its own shape (`rect`, on for a new model), negatives (`keep_empty`), close-ups on
-  small objects (`aug.zoom_*`), several input sizes (`imgsz_mix`), `augment` / `tiles` (each edge of a merged box is the
-  score-weighted mean of the views' that see it), what each photo has (`photo/*`, `subject/*`) and `conf_thres: auto`.
-- **The box of a turned object is closer to it**: rotation, shear and perspective took the hull of the box's corners, which
-  an object seldom fills. Now, of a rounded shape that touches the four sides. Against the objects' own outlines, turned up
-  to 10 degrees: mean IoU 0.89 instead of 0.86, and 0.91 instead of 0.86 on COCO.
-- **One evaluation for both families**: `eomt.engine.validate.evaluate` (`evaluate_detection` is another name of it).
-
 ## 3.3.0 (unreleased)
 
 New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as
-it did).
+it did), and the `detect` family (boxes only) up to date with the masks': [its own list](#boxes-only-the-detect-family).
 
 **A checkpoint written by 3.3.0 needs 3.3.0**: 3.2.0 and earlier refuse it ("unknown loss_weights keys"), also one of
 theirs that 3.3.0 saved again. Upgrade first where the models are served.
 
+- **A new model starts from EoMT trained on COCO** (`pretrained: coco`, now the default of `EoMT("l")`, `train()` and
+  `check_train()`): the ViT, the queries, the mask head and its upscaling, from the weights its authors publish on the
+  Hugging Face Hub (MIT licence; instance segmentation for L, panoptic for S and B, the only ones of them), downloaded on
+  first use. It was the DINOv2 backbone alone, which `pretrained: true` still is, so a run config that says it does not
+  change. S, 16,000 photos, 8 epochs, one seed: mask mAP 0.18 -> 0.43. A longer training should gain less (not measured).
+  - The classes and what that model has not (the pyramid, the pixel-detail branch, the attribute heads) start fresh. Its
+    16 px patch embedding is converted to this model's 14 px: each patch gives the token it gave enlarged to 16 px.
+  - Or from any EoMT in Hugging Face's format: `pretrained` takes a repository or a folder.
 - **The class target of a new model no longer carries the mask IoU** (`model.iou_aware_cls`, now `false`; `true`: as in
   3.2): a matched query's class is taught as 1, not as `(1 + IoU) / 2`, and the quality head alone says how good the mask
   is. Against `true`, with one seed each: the same mAP on one dataset (S); on another, of small, ambiguous objects
@@ -101,23 +69,17 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
     another shape goes in the smallest that holds it. The photos of a set (`compile(sets=True)`) take an engine of the
     ViT blocks before the queries for each shape, and the rest of their pass runs in PyTorch: 25 % less time for a set
     of 4 (L, 644 px, RTX 3090), where the engines of a whole set of squares save more.
-  - Instance family with the built-in augmentation; the detect family keeps square inputs.
-- **A new model can start from EoMT trained on COCO** (`pretrained: coco`, `EoMT("l", pretrained="coco")`; default: the
-  DINOv2 backbone alone, as before): the authors' weights of each size on the Hugging Face Hub (MIT licence; instance
-  segmentation for L, panoptic for S and B, the only ones of them), or any EoMT in Hugging Face's format (a repository
-  or a folder). The queries, the mask head and its upscaling start trained too; the classes
-  and what that model has not (the pyramid, the pixel-detail branch, the attribute heads) start fresh. Its 16 px patch
-  embedding is converted to this model's 14 px: each patch gives the token it gave enlarged to 16 px.
+  - With the built-in augmentation.
 - **Several input sizes in one training** (`train(imgsz_mix={966: 0.33})`, default off): that share of the batches at
   each other size, with the same augmentation settings, for a model also run larger (the 1.5x pass of `augment=True`).
-  Instance family, photo by photo or in sets; validation and the checkpoints keep `imgsz`.
+  Photo by photo or in sets; validation and the checkpoints keep `imgsz`.
 - **The photos of rare classes more often, as an option** (`train(balance=0.2)`, default off): repeat factor sampling, as
   LVIS does. A class that fewer than that share of the photos hold brings its photos `sqrt(balance / share)` times as
   often as the others, each time with another augmentation; an epoch has as many photos as before. The log says each
   class's factor. Photo by photo (masks or boxes), not for the sets of a multi-view post-training.
 - **Instances too small to learn from left out, as an option** (`aug.ignore_px`, default 0: off): an instance that comes
   out of a crop smaller than this (the side of a square of its area, in input pixels) is neither an instance nor
-  background there; the samples that show it larger still teach it (SNIP). Instance family, photo by photo.
+  background there; the samples that show it larger still teach it (SNIP). Photo by photo.
 - **A heavier class loss, as an option** (`model.class_scale`, default 1): the class loss times that, with the matching as
   it is (`class_weight` counts in both). That loss is an average over all the queries, the mask losses one over the
   instances, so with few instances per photo it counts little: 8 % of the gradient with 1.5 per photo, 20 % with 12.
@@ -153,8 +115,8 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
   - `--alone` (`alone=True`) leaves out what a multi-view post-training has for sets of photos, for a model that predicts
     each photo by itself. The average of one and of a fine-tune of the same start on the data of both had a better F1 per
     subject than the first (one dataset).
-- **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and `metrics.csv`;
-  instance family): the different labels of a photo's instances (the class and every categorical attribute) found
+- **What each photo has, in every validation** (`photo/{f1,precision,recall,conf}` in `val()` and
+  `metrics.csv`): the different labels of a photo's instances (the class and every categorical attribute) found
   whatever their masks, at the `presence` threshold of the best F1 (`photo/conf`). It is what an application that lists
   the objects of a photo reports, and the mAP of a model can go one way and this the other. `val.best_key: photo/f1`
   keeps the best epoch by it. A validation of sets adds `sets/photo/*` and `sets/subject/*` (what a whole set has), of
@@ -262,6 +224,40 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
   `labels_mass`, the mass of each target (`eomt.loss.MaskTargets` holds it), and `eomt.aux_cls.xview_attention_loss` has
   no `grid`. `encode_trunk` stops below the first cross-view sublayer of the trunk (the part a photo has the same alone
   and in its set), and `forward(trunk=...)` runs the rest.
+
+### Boxes only: the `detect` family
+
+- **New detectors find where things are** (`model.box_maps`, on for a new model; `false`: as in 3.2). A query marks its
+  object on a map of the photo, made as the masks are but learned from the box alone (`model.map_weight`: the map's rows
+  and columns on where the box spans them, off elsewhere, BoxInst's projection loss). The box is the one around what the
+  map marks, its L1 and GIoU errors teach the map too, and the pixel-detail branch is sampled inside it. Early in the
+  training the map also masks the query's attention, annealed away as the masks' is. Before, a box came out of a
+  regression head alone, which needs a very long training. S from `pretrained: coco`, 4,000 photos, 8 epochs, one seed:
+  box mAP 0.06 -> 0.32 on one dataset, where a model trained with the masks of the same photos has 0.35, and what each
+  photo has (`photo/f1`) is a tie, 0.83; 0.03 -> 0.32 on photos of COCO (this one before the masked attention, which was
+  worth 0.02 on the other). From DINOv2 that training is too short for either: 0.002 -> 0.015, and 0.014 with masks.
+  - A checkpoint keeps its own way, and its predictions are the same.
+  - From COCO the maps start from that model's mask head.
+- **A box-quality head** (`model.quality_weight`, as the masks'): it predicts each box's IoU, and `score="quality"`, the
+  default, is the class probability times it. Fit a `conf_thres` again; `score="class"` is the score of before.
+- **A detector from a model trained with masks**: a warm start with `family="detect"` (`--task detect --weights masks.pt`)
+  from an `instance` checkpoint. It was ignored, and trained an instance model.
+- **Training on several photos, with boxes** (`multiview` from a `detect` checkpoint): the cross-view attention, the set
+  matcher, LoRA, the attention loss (`attn_w`: at the patches of the object's box), the partial labels and the hard
+  anchors, with `sets/bbox/*` in the validation, and then `predict(subject=True)`, `match()`, `val(multiview=True)` and
+  `scripts/average.py --calibrate`. `multiview.loss_weights` takes the keys of the checkpoint's family.
+- **Every augmentation acts on boxes**: `aug.mosaic_prob`, `mixup_prob`, `copy_paste_prob` and
+  `instance_crop_visibility_px` were read and did nothing in a `detect` training. Without masks, copy-paste brings all
+  that is in the box, and a box partly covered shrinks to what is in view. `aug.ignore_px` too, on the box's area.
+- **Crowds are left out of a detector's loss**, as of the masks' (they were background).
+- **`eomt.engine.sweep` for a detector**, over `conf_thres` and `max_det`.
+- **Now for boxes too**: each photo in its own shape (`rect`, on for a new model), negatives (`keep_empty`), close-ups on
+  small objects (`aug.zoom_*`), several input sizes (`imgsz_mix`), `augment` / `tiles` (each edge of a merged box is the
+  score-weighted mean of the views' that see it), what each photo has (`photo/*`, `subject/*`) and `conf_thres: auto`.
+- **The box of a turned object is closer to it**: rotation, shear and perspective took the hull of the box's corners, which
+  an object seldom fills. Now, of a rounded shape that touches the four sides. Against the objects' own outlines, turned up
+  to 10 degrees: mean IoU 0.89 instead of 0.86, and 0.91 instead of 0.86 on COCO.
+- **One evaluation for both families**: `eomt.engine.validate.evaluate` (`evaluate_detection` is another name of it).
 
 ## 3.2.0 (2026-12-08)
 

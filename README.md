@@ -32,7 +32,7 @@ pip install attr-eomt
 ```python
 from eomt import EoMT
 
-model = EoMT("l")                            # a new model on DINOv2 ("s" and "b" are smaller)
+model = EoMT("l")                            # a new model, pretrained on COCO ("s", "b": smaller)
 model.train(data="run.yaml")                 # your photos, your labels and the settings
 
 for photo in model.predict("photos/"):       # every object: its mask, class and attributes
@@ -273,7 +273,7 @@ inference: {conf_thres: 0.3}             # saved with the model: defaults of pre
 
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
-| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `imgsz_mix` (`{966: 0.33}`: a third of the batches at that size), `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `pretrained` (what a new model starts from: DINOv2, or `coco` for EoMT trained on COCO), `init_weights`, `balance` (`0.2`: more often the photos with a class that fewer than 20 % of them show), `compile` (`torch.compile` on a GPU, on), `recompute_masks` (less memory, about 10 % slower), `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`), `save_minutes` (30: `last.pt` is written within an epoch too) |
+| `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `imgsz_mix` (`{966: 0.33}`: a third of the batches at that size), `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `pretrained` (what a new model starts from: `coco`, the default, EoMT trained on COCO, or `true`, DINOv2 alone; [below](#training-recipe)), `init_weights`, `balance` (`0.2`: more often the photos with a class that fewer than 20 % of them show), `compile` (`torch.compile` on a GPU, on), `recompute_masks` (less memory, about 10 % slower), `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`), `save_minutes` (30: `last.pt` is written within an epoch too) |
 | `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `patch_size` (the pixels of a ViT token, 14: with 21 at `imgsz` 966 that branch sees a finer photo at the cost of 644 px), `iou_aware_cls` (`true`: the class target is `(1 + mask IoU) / 2` and not 1; off), `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), `mal_gamma` (DEIM's MAL as the class loss, with `iou_aware_cls: true`), `near_points` (the share of the mask loss's points drawn around the objects, for small ones), the attribute heads' shape; of the `detect` family, `box_maps`, `l1_weight`, `giou_weight`, `map_weight` |
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
@@ -459,6 +459,24 @@ layer-wise LR decay `0.8` (the top ViT block at the full LR: the last blocks pro
 sixth of training is mask-free, and an EMA of the weights. `epochs=12` is the official COCO instance recipe.
 
 <details>
+<summary><b>What a new model starts from</b></summary>
+
+`train.pretrained`, or `EoMT("l", pretrained=...)`. The weights are downloaded on first use and cached:
+
+| `pretrained` | what starts trained | the weights |
+|---|---|---|
+| `coco` (default) | the ViT, the queries and the mask head | EoMT trained on COCO by its authors, MIT: [`s`](https://huggingface.co/tue-mps/coco_panoptic_eomt_small_640_2x) (96 MB), [`b`](https://huggingface.co/tue-mps/coco_panoptic_eomt_base_640_2x) (375 MB), [`l`](https://huggingface.co/tue-mps/coco_instance_eomt_large_640) (1.3 GB) |
+| `true` or `dinov2` | the ViT | DINOv2 with registers, Apache-2.0 |
+| a Hub repository or a folder | as `coco` | an EoMT of that size in Hugging Face's format |
+| `false` | nothing | |
+
+The classes, the attribute heads, the pyramid and the pixel-detail branch always start fresh. DINOv2 needs a much longer
+training: at size S, with 16,000 photos and 8 epochs, mask mAP 0.43 from `coco` and 0.18 from DINOv2. To start from a
+model of yours, give its checkpoint (`EoMT("best.pt")`, `--weights`, `train.init_weights`).
+
+</details>
+
+<details>
 <summary><b>Checkpoints, and how to resume</b></summary>
 
 Validation runs in the regime the model is trained in (masked attention at the epoch's annealing), so `best.pt` — the
@@ -548,9 +566,9 @@ python scripts/val.py runs/train/boxes --data run.yaml                          
 
 Each query marks its object on a map of the photo, as the masks are made but learned from the boxes alone: the map's
 rows and columns must be on where the box spans them and off elsewhere. The box is the one around what the map marks,
-its errors correct the map, and the query then samples the pixel detail inside it. So a detector starts from the mask head of
-`pretrained: coco`, or of a model of yours with masks, and learns where things are much sooner than one that regresses
-boxes out of nothing.
+its errors correct the map, and the query then samples the pixel detail inside it. So a detector starts from the mask head
+of `pretrained: coco` (the default), or of a model of yours with masks, and learns where things are much sooner than one
+that regresses boxes out of nothing.
 
 | | `detect` |
 |---|---|
@@ -709,8 +727,7 @@ A checkpoint is a self-describing `torch.save` dict: the weights plus everything
 (size, classes, attribute heads, input size and preprocessing, link calibration, inference settings, the run). It loads
 with `weights_only=True`, so loading one never runs code. Checkpoints of earlier versions are upgraded on load
 (`eomt.migrate_checkpoint`). The other way round it does not work: 3.2.0 and earlier stop at a checkpoint of 3.3.0
-(`unknown loss_weights keys`), and 3.3.0 at a detector of 3.3.1, so upgrade first where the model is
-served. `scripts/info.py <ckpt>` prints one.
+(`unknown loss_weights keys`), so upgrade first where the model is served. `scripts/info.py <ckpt>` prints one.
 
 ## Command line
 
@@ -739,4 +756,4 @@ served. `scripts/info.py <ckpt>` prints one.
 
 Apache-2.0. It builds on [EoMT](https://github.com/tue-mps/eomt) (MIT), on Hugging Face's implementation of it and on
 DINOv2 with registers (both Apache-2.0), credited in [NOTICE](https://github.com/imagra93/attr-eomt/blob/main/NOTICE). The
-COCO weights that `pretrained: coco` downloads are EoMT's (MIT).
+COCO weights that a new model starts from are EoMT's (MIT).

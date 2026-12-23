@@ -1829,7 +1829,8 @@ def load_dinov2_backbone(model: EoMTModel, *, verbose: bool = True) -> dict[str,
 
 
 #: EoMT trained on COCO by its authors (https://huggingface.co/tue-mps, MIT licence), per size: what a new model starts
-#: from with ``pretrained="coco"``. Instance segmentation for L, panoptic for S and B, the only ones there are of them.
+#: from (``pretrained="coco"``, the default). Instance segmentation for L, panoptic for S and B, the only ones there are
+#: of them.
 COCO_WEIGHTS = {"s": "tue-mps/coco_panoptic_eomt_small_640_2x", "b": "tue-mps/coco_panoptic_eomt_base_640_2x",
                 "l": "tue-mps/coco_instance_eomt_large_640"}
 
@@ -1869,7 +1870,8 @@ def load_eomt_weights(model: EoMTModel, source: str, *, verbose: bool = True) ->
             v = torch.cat([v[:n], own[k][n:].to(v)])
         if k in own and own[k].shape == v.shape:
             new[k] = v
-        elif model.family != "detect":  # which has no mask head
+        elif model.family != "detect" and (k in own or not k.startswith("upscale_block.")):
+            # what a model may do without: a detector, the mask head; fewer ``num_upscale_blocks``, the last ones
             raise ValueError(f"{source}: {k} {tuple(v.shape)} does not fit the model")
     model.eomt.load_state_dict(new, strict=False)
     if verbose:
@@ -1877,10 +1879,10 @@ def load_eomt_weights(model: EoMTModel, source: str, *, verbose: bool = True) ->
     return {"matched": len(new), "fresh": len(own) - len(new), "interpolated": resized}
 
 
-def load_pretrained(model: EoMTModel, pretrained: bool | str = True, *, verbose: bool = True) -> dict[str, int]:
-    """The weights a new model starts from: ``True`` or ``"dinov2"``, the DINOv2 backbone
-    (:func:`load_dinov2_backbone`); ``"coco"``, EoMT trained on COCO (:data:`COCO_WEIGHTS`); a Hub repository or a
-    folder, that EoMT (:func:`load_eomt_weights`)."""
+def load_pretrained(model: EoMTModel, pretrained: bool | str = "coco", *, verbose: bool = True) -> dict[str, int]:
+    """The weights a new model starts from: ``"coco"``, EoMT trained on COCO (:data:`COCO_WEIGHTS`); ``True`` or
+    ``"dinov2"``, the DINOv2 backbone alone (:func:`load_dinov2_backbone`); a Hub repository or a folder, that EoMT
+    (:func:`load_eomt_weights`)."""
     if pretrained is True or pretrained == "dinov2":
         return load_dinov2_backbone(model, verbose=verbose)
     return load_eomt_weights(model, COCO_WEIGHTS[model.size] if pretrained == "coco" else str(pretrained), verbose=verbose)
@@ -1890,5 +1892,6 @@ def check_pretrained(pretrained) -> None:
     """Raise unless ``pretrained`` is a value :func:`load_pretrained` takes, or ``False``."""
     if not (isinstance(pretrained, bool) or pretrained in ("dinov2", "coco")
             or isinstance(pretrained, str) and ("/" in pretrained or Path(pretrained).is_dir())):
-        raise ValueError(f"pretrained={pretrained!r}: True or 'dinov2' (the DINOv2 backbone), 'coco' (EoMT trained on "
-                         "COCO), a Hub repository ('org/name') or a folder of an EoMT in Hugging Face's format, or False")
+        raise ValueError(f"pretrained={pretrained!r}: 'coco' (EoMT trained on COCO), True or 'dinov2' (the DINOv2 "
+                         "backbone), a Hub repository ('org/name') or a folder of an EoMT in Hugging Face's format, or "
+                         "False")

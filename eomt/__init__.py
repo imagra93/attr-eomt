@@ -1,7 +1,7 @@
 """attr-eomt: EoMT instance segmentation with per-instance attributes, multi-view prediction and instance matching.
 
     >>> from eomt import EoMT
-    >>> model = EoMT("l")                          # a new model (DINOv2 backbone)
+    >>> model = EoMT("l")                          # a new model (from EoMT trained on COCO)
     >>> model.train(data="run.yaml")               # the run config: data, attribute heads, settings
     >>> model = EoMT("runs/train/eomt-l")          # a trained run (everything read from its checkpoint)
     >>> results = model.predict("images/", plot=True)

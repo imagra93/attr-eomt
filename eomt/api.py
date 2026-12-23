@@ -2,7 +2,7 @@
 
     from eomt import EoMT
 
-    model = EoMT("l")                               # a new large model (DINOv2 backbone)
+    model = EoMT("l")                               # a new large model (from EoMT trained on COCO)
     model.train(data="run.yaml")                    # the run config: data, attribute heads, settings
     model = EoMT("runs/train/eomt-l")               # a trained run (everything read from its checkpoint)
     model.val()                                     # on its own validation data
@@ -160,7 +160,7 @@ def check_train(data: str | Path | None = None, start: str | Path = "l", *, resu
     if resume and ckpt is None:
         raise ValueError("resume=True continues the run of a checkpoint: check_train(data, '<run>/weights/last.pt')")
     kwargs = _train_kwargs(data, kw, ckpt=ckpt, resume=resume, size="l" if ckpt else str(start), device="cpu",
-                           pretrained=True, autodownload=False)
+                           pretrained="coco", autodownload=False)
     kwargs.pop("device")
     if ckpt is not None:
         kwargs.pop("size")  # the run takes it from the checkpoint
@@ -170,10 +170,10 @@ def check_train(data: str | Path | None = None, start: str | Path = "l", *, resu
 class EoMT:
     """An EoMT model with ``train`` / ``val`` / ``predict`` / ``match``.
 
-    Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model with a pretrained DINOv2 backbone and
-    randomly initialised heads, or with ``pretrained="coco"`` from EoMT trained on COCO:
-    :func:`eomt.model.load_pretrained`) or a checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference:
-    the size, classes, input size, attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
+    Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model that starts from EoMT trained on COCO, all but
+    its classes, or with ``pretrained=True`` from the DINOv2 backbone alone: :func:`eomt.model.load_pretrained`) or a
+    checkpoint (a ``.pt`` file, a run / weights folder or a ``hf://`` reference: the size, classes, input size,
+    attribute heads and settings are read from it). ``ema=True`` loads a trainer state's
     (``last.pt``) EMA weights instead of its raw ones.
 
     ``tensorrt`` compiles a checkpoint's model as it loads (:meth:`compile`), in any form a service keeps the setting
@@ -181,7 +181,7 @@ class EoMT:
     says the same, so a service turns TensorRT on from its environment alone. ``tensorrt=False`` keeps PyTorch.
     """
 
-    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool | str = True,
+    def __init__(self, model: str | Path = "l", *, device: str = "auto", pretrained: bool | str = "coco",
                  ema: bool = False, tensorrt=None, **build_kwargs):
         check_pretrained(pretrained)
         self.device = device
@@ -197,7 +197,7 @@ class EoMT:
             raise ValueError("ema=True loads a trainer state's EMA weights: give a checkpoint, not a size")
         elif str(model) in SIZES:
             self.size = str(model)
-            self._model = None  # built lazily (no wasted DINOv2 load before train())
+            self._model = None  # built lazily (no wasted load of its start before train())
         else:
             raise ValueError(f"{model!r} is neither a known size {tuple(SIZES)} nor an existing checkpoint.")
 
@@ -209,7 +209,7 @@ class EoMT:
         "owner/eomt-l-coco")``. ``revision`` pins a branch, tag or commit; ``filename`` selects the checkpoint;
         ``tensorrt`` as in the constructor."""
         self = cls.__new__(cls)
-        self.device, self._pretrained, self._build_kwargs = device, True, {}
+        self.device, self._pretrained, self._build_kwargs = device, "coco", {}
         self._model = load_model(download_from_hub(f"hf://{repo_id}/{filename}", revision=revision), device=device)
         self._ckpt = f"hf://{repo_id}/{filename}"
         self.size = self._model.size

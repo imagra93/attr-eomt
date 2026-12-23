@@ -1,6 +1,6 @@
 """Training loop for EoMT (instance segmentation or detection) with per-instance attribute heads.
 
-:func:`train` follows the reference EoMT recipe (DINOv2 initialisation, AdamW with layer-wise LR decay, a two-stage
+:func:`train` follows the reference EoMT recipe (a pretrained start, AdamW with layer-wise LR decay, a two-stage
 warmup and polynomial decay, masked attention annealed block by block, EMA of the weights) and validates with COCO mAP
 in the regime the model is trained in, as the official code does. Its settings are grouped by concern, each section a
 dataclass or a plain mapping of its fields (the run config YAML's sections, :mod:`eomt.data.config`):
@@ -134,7 +134,7 @@ class ModelConfig:
     ``box_maps`` (the detect family, on for a new model; a checkpoint keeps its own): each query marks its object on a map
     of the photo, learned from the boxes with the weight ``map_weight``, its box is the one around what the map marks,
     and the pixel detail is sampled inside it (:func:`~eomt.model.map_boxes`); its ``quality_weight``
-    is of the predicted box IoU. ``False``: the box comes out of a regression head alone, as up to 3.3.0.
+    is of the predicted box IoU. ``False``: the box comes out of a regression head alone, as up to 3.2.0.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
     """
@@ -1151,7 +1151,7 @@ def train(
     name: str | None = None,
     resume: str | None = None,
     init_weights: str | None = None,
-    pretrained: bool | str = True,
+    pretrained: bool | str = "coco",
     keep_empty: bool = False,
     balance: float = 0.0,
     stop_after_epochs: int | None = None,
@@ -1173,9 +1173,9 @@ def train(
     """Train an EoMT model on a COCO-format dataset (the module docstring lists the settings sections).
 
     ``size`` (``"s"``, ``"b"``, ``"l"``) and ``family`` (``"instance"`` masks, ``"detect"`` boxes) define a new model,
-    which starts from ``pretrained``: ``True``, the DINOv2 backbone, the rest random; ``"coco"``, EoMT trained on COCO,
-    all but its classes (or a Hub repository or folder of another EoMT in Hugging Face's format:
-    :func:`eomt.model.load_pretrained`); ``False``, random. ``init_weights`` warm-starts from a checkpoint instead
+    which starts from ``pretrained``: ``"coco"``, EoMT trained on COCO, all but its classes (or a Hub repository or
+    folder of another EoMT in Hugging Face's format: :func:`eomt.model.load_pretrained`); ``True``, the DINOv2 backbone,
+    the rest random; ``False``, all random. ``init_weights`` warm-starts from a checkpoint instead
     (weights only, a new run from epoch 0); ``resume`` continues a run from its ``last.pt`` exactly (epoch, optimizer,
     schedule, EMA, best, random numbers), from the middle of an epoch too: what it sees next are the photos and
     augmentations it would have seen. The two exclude each other, and both keep their checkpoint's size and family; its
@@ -1305,7 +1305,7 @@ def train(
         if not warm or (src.get("detail_branch") and mcfg.detail_width):
             detail_branch, own_branch = src.get("detail_branch"), True
         box_maps = is_detect and (mcfg.box_maps if src["task"] == "instance" else bool(src.get("box_maps")))
-        own_branch = own_branch or is_detect and not box_maps  # regressed boxes, as up to 3.3.0: no branch
+        own_branch = own_branch or is_detect and not box_maps  # regressed boxes, as up to 3.2.0: no branch
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
             if mv is not None and not resume:
