@@ -695,7 +695,8 @@ A checkpoint is a self-describing `torch.save` dict: the weights plus everything
 (size, classes, attribute heads, input size and preprocessing, link calibration, inference settings, the run). It loads
 with `weights_only=True`, so loading one never runs code. Checkpoints of earlier versions are upgraded on load
 (`eomt.migrate_checkpoint`). The other way round it does not work: 3.2.0 and earlier stop at a checkpoint of 3.3.0
-(`unknown loss_weights keys`), so upgrade first where the model is served. `scripts/info.py <ckpt>` prints one.
+(`unknown loss_weights keys`), and 3.3.0 at a detector of 3.3.1, so upgrade first where the model is
+served. `scripts/info.py <ckpt>` prints one.
 
 ## Command line
 

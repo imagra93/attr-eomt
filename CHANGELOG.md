@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 3.3.1 (unreleased)
 
 **The `detect` family (boxes only) catches up.** The instance family is as it was: the same samples, initial weights,
 loss, gradients and predictions, bit for bit.
+
+**A detector saved with 3.3.1 needs 3.3.1**, also one from before that 3.3.1 saved again: 3.3.0 refuses it ("unknown
+loss_weights keys"). Models with masks go both ways between 3.3.0 and 3.3.1.
 
 - **New detectors find where things are** (`model.box_refine`, on for a new model; `false`: as in 3.3.0). A query marks its
   object on a map of the photo, made as the masks are but learned from the box alone (`model.map_weight`: the map's rows
@@ -13,7 +16,7 @@ loss, gradients and predictions, bit for bit.
   needs a very long training. S from `pretrained: coco`, 4,000 photos, 8 epochs, one seed: box mAP 0.06 -> 0.32 on one
   dataset, where a model trained with the masks of the same photos has 0.35, and what each photo has (`photo/f1`) is a
   tie, 0.83; 0.03 -> 0.32 on photos of COCO (this one before the masked attention, which was worth 0.02 on the other).
-  - A checkpoint keeps its own way, and its predictions are the same. One written with this needs this version.
+  - A checkpoint keeps its own way, and its predictions are the same.
   - With `pretrained: coco` the maps start from that model's mask head.
 - **A box-quality head** (`model.quality_weight`, as the masks'): it predicts each box's IoU, and `score="quality"`, the
   default, is the class probability times it. Fit a `conf_thres` again; `score="class"` is the score of before.
