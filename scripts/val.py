@@ -23,7 +23,7 @@ from eomt.config import SCORES
 
 
 def add_tta_args(p: argparse.ArgumentParser) -> None:
-    g = p.add_argument_group("test-time augmentation / tiled inference (instance family; see eomt/tta.py)")
+    g = p.add_argument_group("test-time augmentation / tiled inference (see eomt/tta.py)")
     g.add_argument("--augment", action="store_true", help="Also run the image at 1.5x imgsz and merge.")
     g.add_argument("--tiles", type=int, nargs="?", const=True, default=False, metavar="SIZE",
                    help="Overlapping tiles (SIZE px, default the model's imgsz) plus the whole image, merged.")

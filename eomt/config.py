@@ -267,13 +267,18 @@ DEFAULT_LOSS_WEIGHTS: dict = {
 
 #: Detection (box-head) criterion weights. The shared ``no_object_weight`` /
 #: ``class_weight`` / ``class_scale`` keep the same meaning as for masks; the mask/dice terms are
-#: replaced by DETR's box ``l1_weight`` and ``giou_weight`` (see :mod:`eomt.box_loss`).
+#: replaced by DETR's box ``l1_weight`` and ``giou_weight``, and ``quality_weight`` is the box IoU's (see
+#: :mod:`eomt.box_loss`).
 DETECT_LOSS_WEIGHTS: dict = {
     "no_object_weight": 0.1,
     "class_weight": 2.0,
     "class_scale": 1.0,
     "l1_weight": 5.0,
     "giou_weight": 2.0,
+    # The maps the boxes come from (:class:`eomt.model.BoxRefiner`), learned from the boxes (DetectionLoss.loss_maps).
+    "map_weight": 5.0,
+    # Box-quality head, as the masks': predicts each matched query's box IoU (BCE); the score is class x predicted IoU.
+    "quality_weight": 2.0,
 }
 
 

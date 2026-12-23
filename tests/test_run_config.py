@@ -106,8 +106,8 @@ def test_conf_thres_auto_is_fitted_on_the_validation_photos(tmp_path):
     assert mean.model.inference == {"score": "presence", "conf_thres": round(mean.val(workers=0)["photo/conf"], 4)}
 
     check_train(**kw, inference=auto)
-    for bad in ({"inference": {"conf_thres": "auto"}}, {"inference": auto, "family": "detect"},
-                {"inference": auto, "val_json": None}):
+    check_train(**kw, inference=auto, family="detect")
+    for bad in ({"inference": {"conf_thres": "auto"}}, {"inference": auto, "val_json": None}):
         with pytest.raises(ValueError, match="conf_thres: auto"):
             check_train(**{**kw, **bad})
     for bad in ("high", 1.5, True):

@@ -531,7 +531,31 @@ class _InstanceWeights:
         return np.array([freq.get(k, common) ** (-power) for k in keys], dtype=np.float64)
 
 
-class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
+class _Sized:
+    """A training dataset with the built-in augmentation, at its input size and at others."""
+
+    def _canvases(self, imgsz: int) -> np.ndarray:
+        """Each photo's input shape at ``imgsz`` (:func:`rect_canvases`)."""
+        return rect_canvases(self.coco, self.ids, imgsz, self.patch_size)
+
+    def at_imgsz(self, imgsz: int, aug: AugConfig | None = None) -> _Sized:
+        """This dataset at another input size: the same images and annotations, sharing the loaded COCO index (a large
+        train JSON is not read again), with the same augmentation settings or ``aug`` (the instance weights stay those of
+        this dataset's) and the same training progress. Built-in augmentation only: a custom ``transform`` cannot be
+        resized."""
+        if not getattr(self.transform, "is_train_augment", False):
+            raise ValueError("at_imgsz needs the built-in augmentation: a custom transform cannot be resized")
+        view = copy.copy(self)
+        view.imgsz = imgsz
+        view.canvas = self._canvases(imgsz) if self.canvas is not None else None
+        view.aug = aug or self.aug
+        view.transform = TrainAugment(imgsz, view.aug)
+        view.transform.progress = self.transform.progress
+        view._fallback_transform = build_val_transform(imgsz)
+        return view
+
+
+class CocoInstanceSeg(_FromRecords, _InstanceWeights, _Sized, Dataset):
     """COCO instance segmentation -> ``(pixel_values, masks, class_labels)``.
 
     Each item is an augmented, ImageNet-normalized square tensor plus a stack of
@@ -622,27 +646,6 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
 
     def __len__(self) -> int:
         return len(self.ids)
-
-    def _canvases(self, imgsz: int) -> np.ndarray:
-        """:func:`~eomt.preprocess.rect_canvas` of every photo, ``(photos, 2)`` (the square where its size is unknown)."""
-        shapes = [(i.get("height") or 1, i.get("width") or 1) for i in self.coco.loadImgs(self.ids)]
-        return np.array([rect_canvas(h, w, imgsz, self.patch_size) for h, w in shapes], dtype=np.int32).reshape(-1, 2)
-
-    def at_imgsz(self, imgsz: int, aug: AugConfig | None = None) -> CocoInstanceSeg:
-        """This dataset at another input size: the same images and annotations, sharing the loaded COCO index (a large
-        train JSON is not read again), with the same augmentation settings or ``aug`` (the instance weights stay those of
-        this dataset's) and the same training progress. Built-in augmentation only: a custom ``transform`` cannot be
-        resized."""
-        if not getattr(self.transform, "is_train_augment", False):
-            raise ValueError("at_imgsz needs the built-in augmentation: a custom transform cannot be resized")
-        view = copy.copy(self)
-        view.imgsz = imgsz
-        view.canvas = self._canvases(imgsz) if self.canvas is not None else None
-        view.aug = aug or self.aug
-        view.transform = TrainAugment(imgsz, view.aug)
-        view.transform.progress = self.transform.progress
-        view._fallback_transform = build_val_transform(imgsz)
-        return view
 
     def _load_raw(self, idx: int):
         """Decode one sample *before* augmentation: ``(image_tv, masks_tv, class_t, attr_t, rarity_keys)``. Its crowd
@@ -770,24 +773,33 @@ class CocoInstanceSeg(_FromRecords, _InstanceWeights, Dataset):
         return image_t, masks_t.float(), class_t, attr_t, crowd
 
 
-def _norm_cxcywh(boxes_xyxy: torch.Tensor, imgsz: int) -> torch.Tensor:
-    """``xyxy`` pixel boxes of an ``imgsz`` square -> normalized ``cxcywh`` in ``[0, 1]``, clamped to it."""
-    b = boxes_xyxy.clamp(min=0, max=imgsz)
+def rect_canvases(coco, ids: list, imgsz: int, patch_size: int) -> np.ndarray:
+    """:func:`~eomt.preprocess.rect_canvas` of every photo, ``(photos, 2)`` (the square where its size is unknown)."""
+    shapes = [(i.get("height") or 1, i.get("width") or 1) for i in coco.loadImgs(ids)]
+    return np.array([rect_canvas(h, w, imgsz, patch_size) for h, w in shapes], dtype=np.int32).reshape(-1, 2)
+
+
+def _norm_cxcywh(boxes_xyxy: torch.Tensor, hw: tuple[int, int]) -> torch.Tensor:
+    """``xyxy`` pixel boxes of an input of ``hw`` px -> normalized ``cxcywh`` in ``[0, 1]``, clamped to it."""
+    whwh = boxes_xyxy.new_tensor([hw[1], hw[0], hw[1], hw[0]])
+    b = boxes_xyxy.clamp(min=0).minimum(whwh)
     w = (b[:, 2] - b[:, 0]).clamp(min=0)
     h = (b[:, 3] - b[:, 1]).clamp(min=0)
     cx = b[:, 0] + 0.5 * w
     cy = b[:, 1] + 0.5 * h
-    return torch.stack([cx, cy, w, h], dim=1) / imgsz
+    return torch.stack([cx, cy, w, h], dim=1) / whwh
 
 
-class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
+class CocoDetection(_FromRecords, _InstanceWeights, _Sized, Dataset):
     """COCO object detection -> ``(pixel_values, boxes, class_labels, attrs)``.
 
     The detection counterpart to :class:`CocoInstanceSeg` for ``family="detect"``.
-    Each item is an augmented, ImageNet-normalized square tensor plus per-instance
+    Each item is an augmented, ImageNet-normalized tensor plus per-instance
     **normalized ``cxcywh`` boxes** ``(num_inst, 4)`` in ``[0, 1]`` (relative to the
-    square input) and their contiguous class ids. Boxes ride the **same** transforms
+    input) and their contiguous class ids. Boxes ride the **same** transforms
     as masks via ``tv_tensors.BoundingBoxes``, so LSJ/flip/crop apply identically.
+    ``keep_empty`` keeps the images without annotations, as negatives, and ``rect`` gives each photo in its own shape,
+    both as in :class:`CocoInstanceSeg`.
     """
 
     def __init__(
@@ -803,11 +815,15 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
         aug: AugConfig | dict | None = None,
         attributes: list[str] | dict | bool = True,
         shared_aux: tuple[list[AuxHeadSpec], dict] | None = None,
+        keep_empty: bool = False,
+        rect: bool = False,
+        patch_size: int = PATCH_SIZE,
     ):
         from pycocotools.coco import COCO
 
         self.img_dir = Path(img_dir)
         self.imgsz = imgsz
+        self.keep_empty = keep_empty
         self.aug = AugConfig.resolve(aug, flip_prob=flip_prob, min_scale=min_scale, max_scale=max_scale)
         self.coco = COCO(str(json_file))
         _sanitize_annotations(self.coco, json_file, masks=False)
@@ -827,8 +843,11 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
         self.ids = [
             i
             for i in self.coco.getImgIds()
-            if len(self.coco.getAnnIds(imgIds=i, iscrowd=False)) > 0
+            if keep_empty or len(self.coco.getAnnIds(imgIds=i, iscrowd=False)) > 0
         ]
+        #: Each photo's input ``(height, width)`` with ``rect``, else None (the square).
+        self.patch_size = patch_size
+        self.canvas = self._canvases(imgsz) if rect else None
         self._pack()
         self._init_weights()
         self.transform = transform or TrainAugment(imgsz, self.aug)
@@ -839,6 +858,8 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
 
     def __getitem__(self, idx: int):
         from torchvision import tv_tensors
+
+        out_hw = tuple(self.canvas[idx].tolist()) if self.canvas is not None else None
 
         info, anns = self._records[idx]
         anns = [a for a in anns if not a["iscrowd"]]
@@ -872,7 +893,7 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
             )
             class_t = torch.tensor(classes, dtype=torch.long)
             attr_t = {s.name: _attr_tensor(s, attrs[s.name]) for s in self.aux_specs}
-        else:  # should not happen (filtered), but stay safe: no target, never an invented one
+        else:  # a negative (keep_empty), or only boxes without an area: no target, never an invented one
             boxes_tv = tv_tensors.BoundingBoxes(
                 torch.zeros((0, 4), dtype=torch.float32),
                 format=tv_tensors.BoundingBoxFormat.XYXY,
@@ -888,14 +909,15 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
         weights = self._instance_weights(keys) if built_in else None
         for _ in range(3):
             if built_in:
-                image_t, boxes_t = self.transform(image_tv, boxes_tv, weights=weights)
+                image_t, boxes_t, class_o, attr_o = self.transform(image_tv, boxes_tv, class_t, attr_t, weights=weights,
+                                                                   out_hw=out_hw)
             else:
                 image_t, boxes_t = self.transform(image_tv, boxes_tv)
             boxes_t = torch.as_tensor(boxes_t)
             keep = ((boxes_t[:, 2] - boxes_t[:, 0]) > 1) & ((boxes_t[:, 3] - boxes_t[:, 1]) > 1)
-            if keep.any():
+            if keep.any() or not boxes:  # a negative: augmented once
                 if built_in:
-                    attr_t = _follow_aug(self.aux_specs, attr_t, self.transform.last_info)
+                    class_t, attr_t = class_o, _follow_aug(self.aux_specs, attr_o, self.transform.last_info)
                 break
         else:
             image_t, boxes_t = self._fallback_transform(image_tv, boxes_tv)
@@ -909,7 +931,9 @@ class CocoDetection(_FromRecords, _InstanceWeights, Dataset):
             class_t = torch.zeros((0,), dtype=torch.long)
             attr_t = {s.name: _attr_ignored(s, 0) for s in self.aux_specs}
 
-        return image_t, _norm_cxcywh(boxes_t, self.imgsz), class_t, attr_t
+        if out_hw is not None:  # a letterboxed square (no augmentation) without the rest of its padding
+            image_t = image_t[..., :out_hw[0], :out_hw[1]]
+        return image_t, _norm_cxcywh(boxes_t, image_t.shape[-2:]), class_t, attr_t
 
 
 class CocoValImages(_FromRecords, Dataset):
@@ -1003,7 +1027,7 @@ class CocoValImages(_FromRecords, Dataset):
             fmt = tv_tensors.BoundingBoxFormat.XYXY
             b = torch.as_tensor(letterbox_target(tv_tensors.BoundingBoxes(boxes, format=fmt, canvas_size=hw), hw, self.imgsz))
             keep = ((b[:, 2] - b[:, 0]) > 1) & ((b[:, 3] - b[:, 1]) > 1)
-            geometry = _norm_cxcywh(b, self.imgsz)
+            geometry = _norm_cxcywh(b, (self.imgsz, self.imgsz))
         classes = [self.cat2contig[a["category_id"]] for a in anns]
         attrs = {s.name: _attr_tensor(s, [_attr_label(s, self._attr_id_maps, a.get("attributes") or {}, c)
                                           for a, c in zip(anns, classes)])[keep] for s in self.aux_specs}
@@ -1012,7 +1036,7 @@ class CocoValImages(_FromRecords, Dataset):
 
 def collate_train(batch):
     """Stack pixel values; keep masks/classes/attrs as per-image lists (variable N). Photos of several shapes (a dataset
-    with ``rect``) are padded to the largest height and width.
+    with ``rect``) are padded to the largest height and width, and their boxes with them.
 
     Returns ``(pixel_values, mask_labels, class_labels, aux_labels)`` where
     ``aux_labels`` is ``{attr_name: [per-image LongTensor]}`` (FloatTensor for a regression head; empty dict when the
@@ -1025,7 +1049,11 @@ def collate_train(batch):
         def pad(x):
             return None if x is None else F.pad(x, (0, w - x.shape[-1], 0, h - x.shape[-2]))
 
-        batch, crowds = [(pad(b[0]), pad(b[1]), *b[2:]) for b in batch], [pad(c) for c in crowds]
+        def pad_target(t, image):  # boxes are in shares of their input: of the padded one
+            hi, wi = image.shape[-2:]
+            return t * t.new_tensor([wi / w, hi / h] * 2) if t.dim() == 2 else pad(t)
+
+        batch, crowds = [(pad(b[0]), pad_target(b[1], b[0]), *b[2:]) for b in batch], [pad(c) for c in crowds]
     pixel_values = torch.stack([b[0] for b in batch])
     mask_labels = [b[1] for b in batch]
     class_labels = [b[2] for b in batch]

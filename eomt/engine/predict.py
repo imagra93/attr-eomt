@@ -228,9 +228,9 @@ def _inputs(model, images: list, prepared: list | None, sizes: list | None, imgs
 def _postprocess(model, out, b, size, meta, conf_thres, max_det, mask_thresh, score="quality") -> dict:
     """Photo ``b`` of a batched forward as a result dict (boxes for the detect family, else masks too)."""
     one = slice_batch(out, b)
-    if getattr(model, "family", "instance") == "detect":  # boxes have one score: the class probability
+    if getattr(model, "family", "instance") == "detect":
         return postprocess_detection(one, conf_thres, size, max_det=max_det, preprocess_meta=meta,
-                                     aux_scopes=_aux_scopes(model))
+                                     aux_scopes=_aux_scopes(model), score=score)
     return postprocess_instance(one, conf_thres, size, max_det=max_det, mask_thresh=mask_thresh, preprocess_meta=meta,
                                 aux_scopes=_aux_scopes(model), score=score, iou_aware=is_iou_aware(model))
 
@@ -246,7 +246,7 @@ def predict_batch(model, images: list, *, device, imgsz: int, conf_thres: float 
     :func:`eomt.preprocess.preprocess_torch`, e.g. already on the GPU) skips the preprocessing; ``sizes`` (one ``(w, h)`` per photo) returns the boxes and masks at that size instead of
     the photo's own (e.g. a fixed mask grid). ``photo_embed`` adds ``"photo_embed"`` ``(hidden,)``, the photo's mean
     final patch token (to compare photos by appearance, :func:`similar_groups`). ``score``: what ``conf_thres`` cuts and
-    the detections are ranked by (:data:`eomt.config.SCORES`; instance family)."""
+    the detections are ranked by (:data:`eomt.config.SCORES`)."""
     prepared, sizes = _inputs(model, images, prepared, sizes, imgsz, letterbox, device)
     results: list[dict] = [{}] * len(images)
     for idx, x, metas in rect_inputs(_stack(prepared, device), [meta for _, meta in prepared], model):

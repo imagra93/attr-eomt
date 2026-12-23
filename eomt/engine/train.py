@@ -86,7 +86,6 @@ from .validate import (
     MatchedAttributes,
     attr_metric_names,
     evaluate,
-    evaluate_detection,
     evaluate_sets,
     group_values,
     photo_subjects,
@@ -130,6 +129,10 @@ class ModelConfig:
     scores come out lower: a threshold tuned on a model without it does not carry over. ``near_points`` (0 to 1) is the
     share of the mask BCE's points drawn around each object instead of over the whole photo, where a small object gets
     a handful of the 12,544. ``l1_weight`` / ``giou_weight`` are the detect family's box terms.
+    ``box_refine`` (the detect family, on for a new model; a checkpoint keeps its own): each query marks its object on a map
+    of the photo, learned from the boxes with the weight ``map_weight``, its box is read from that map and moved by a
+    regression step, and the pixel detail is sampled inside it (:class:`~eomt.model.BoxRefiner`); its ``quality_weight``
+    is of the predicted box IoU. ``False``: the box comes out of a regression head alone, as up to 3.3.0.
     The attribute heads are MLPs of ``aux_head_layers`` layers (1 = linear) of width ``aux_head_hidden`` (``None`` = the
     encoder's) with ``aux_head_dropout``.
     """
@@ -147,6 +150,8 @@ class ModelConfig:
     near_points: float = 0.0
     l1_weight: float = 5.0
     giou_weight: float = 2.0
+    map_weight: float = 5.0
+    box_refine: bool = True
     aux_head_layers: int = 2
     aux_head_hidden: int | None = None
     aux_head_dropout: float = 0.0
@@ -181,7 +186,7 @@ class ModelConfig:
 
     def loss_weights(self, family: str) -> dict:
         keys = ("no_object_weight", "class_weight", "class_scale") + (
-            ("l1_weight", "giou_weight") if family == "detect"
+            ("l1_weight", "giou_weight", "map_weight", "quality_weight") if family == "detect"
             else ("mask_weight", "dice_weight", "iou_aware_cls", "quality_weight", "mal_gamma", "near_points"))
         return normalize_loss_weights({k: getattr(self, k) for k in keys}, family=family)
 
@@ -698,7 +703,7 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
         ds = parts["photos"]
         keys += [] if is_detect else [f"segm/{k}" for k in _SEGM_KEYS]
         keys += [f"bbox/{k}" for k in _SEGM_KEYS]
-        units = () if is_detect else ("photo", "subject") if photo_subjects(ds) else ("photo",)
+        units = ("photo", "subject") if photo_subjects(ds) else ("photo",)
         keys += [f"{unit}/{k}" for unit in units for k in _PHOTO_KEYS]
         if ds.targets:
             keys += [n for s in specs for n in attr_metric_names(s)]
@@ -755,17 +760,17 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
     metrics: dict = {}
     aux_pc = None
     if "photos" in parts:
-        fn = evaluate_detection if is_detect else evaluate
         photos = parts["photos"]
         matched = MatchedAttributes(model, photos.aux_specs, iou_gate=aux_iou_gate,
-                                    class_gate=aux_class_gate) if photos.targets else None
-        metrics.update(fn(model, photos, device=device, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
-                          max_det=max_det, amp=amp, verbose=verbose and main, group_by=group_by, matched=matched))
+                                    class_gate=aux_class_gate, imgsz=photos.imgsz) if photos.targets else None
+        metrics.update(evaluate(model, photos, device=device, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
+                                max_det=max_det, amp=amp, verbose=verbose and main, group_by=group_by, matched=matched))
         if main:
             t = "bbox" if is_detect else "segm"
             LOG.info(f"{tag} {t} mAP {metrics.get(f'{t}/mAP', 0):.4f} mAP50 {metrics.get(f'{t}/mAP50', 0):.4f}"
-                  + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}; what each photo has: F1 "
-                     f"{metrics.get('photo/f1', 0):.4f} at presence {_fmt(metrics.get('photo/conf'), 2)}")
+                  + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}")
+                  + f"; what each photo has: F1 {metrics.get('photo/f1', 0):.4f} at presence "
+                    f"{_fmt(metrics.get('photo/conf'), 2)}"
                   + (f"; each subject, photo by photo: F1 {metrics['subject/f1']:.4f} at {_fmt(metrics['subject/conf'], 2)}"
                      if "subject/f1" in metrics else ""))
         if matched is not None:  # held-out matched-query accuracy per head
@@ -968,10 +973,9 @@ def _check_group_by(group_by, photos) -> None:
 def _rect(rect: bool | None, family: str, train_transform, src: dict | None = None) -> bool:
     """``rect`` as the run uses it. Not given: as the checkpoint it starts from (``src``) was trained, or, a new model,
     on wherever a training can take each photo in its own shape."""
-    can = family != "detect" and train_transform is None
+    can = train_transform is None
     if rect and not can:
-        raise ValueError("rect: the instance family with the built-in augmentation only (the detect family and a "
-                         "train_transform of your own take square inputs)")
+        raise ValueError("rect: with the built-in augmentation only (a train_transform of your own takes square inputs)")
     if rect is None:
         rect = True if src is None else src.get("rect")
     return bool(rect) and can
@@ -1005,8 +1009,8 @@ def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgs
         if any(s <= 0 or not 0 < p < 1 for s, p in imgsz_mix.items()) or sum(imgsz_mix.values()) >= 1:
             raise ValueError(f"imgsz_mix={imgsz_mix}: {{input size: share of the batches}}, the shares summing to less "
                              "than 1 (the rest trains at imgsz)")
-        if family == "detect" or train_transform is not None:
-            raise ValueError("imgsz_mix: instance family and built-in augmentation only")
+        if train_transform is not None:
+            raise ValueError("imgsz_mix: with the built-in augmentation only")
     _rect(rect, family, train_transform)
     if aug_cfg.ignore_px and (family == "detect" or train_transform is not None or mv is not None):
         raise ValueError("aug.ignore_px: the instance family photo by photo, with the built-in augmentation, only")
@@ -1018,9 +1022,9 @@ def _settings(*, model, optim, aux, val, multiview, aug, attributes, imgsz, imgs
         check_score(inference["score"])
     conf = inference.get("conf_thres")
     if conf == AUTO:
-        if family == "detect" or inference.get("score") != "presence" or not val_json:
+        if inference.get("score") != "presence" or not val_json:
             raise ValueError("inference.conf_thres: auto is the `presence` that lists what the validation photos have best: "
-                             "it needs `score: presence` and validation data, in the instance family")
+                             "it needs `score: presence` and validation data")
     elif conf is not None and (isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1):
         raise ValueError(f"inference.conf_thres={conf!r}: a number from 0 to 1, or auto")
     if resume and init_weights:
@@ -1157,18 +1161,19 @@ def train(
     (weights only, a new run from epoch 0); ``resume`` continues a run from its ``last.pt`` exactly (epoch, optimizer,
     schedule, EMA, best, random numbers), from the middle of an epoch too: what it sees next are the photos and
     augmentations it would have seen. The two exclude each other, and both keep their checkpoint's size and family; its
-    input size too, but for a warm start with ``imgsz`` (its position embeddings are resized). ``seed`` fixes the initial
-    weights, the order of the photos and each one's augmentation, whatever the number of ``workers``; a resume keeps its
+    input size too, but for a warm start with ``imgsz`` (its position embeddings are resized), and a warm start with
+    ``family="detect"`` makes a detect model of an instance one (its mask head marks the boxes' maps). ``seed`` fixes the
+    initial weights, the order of the photos and each one's augmentation, whatever the number of ``workers``; a resume keeps its
     run's.
 
     ``imgsz_mix`` trains part of the batches at other input sizes, with the same augmentation settings: ``{966: 0.33}``
     makes a third of them 966 px, the rest ``imgsz`` (for a model also run larger, as ``augment=True`` does). Validation
-    and the checkpoints keep ``imgsz``. Instance family, with the built-in augmentation.
+    and the checkpoints keep ``imgsz``. With the built-in augmentation only.
     ``rect`` trains each photo in its own shape, ``imgsz`` along its long side and 9/16, 3/4 or 1 of it along the other
     (:func:`eomt.preprocess.rect_canvas`), not in a padded square: about 30 % fewer patches for 4:3 and 16:9 photos. The
     batches take photos of one shape, and the checkpoint keeps it: its model is validated and predicts so too. The sets of
     a multi-view post-training mix shapes: there each photo goes through the network on its own, and reads the others'
-    tokens in the cross-view attention only. Default: on for a new model of the instance family with the built-in
+    tokens in the cross-view attention only. Default: on for a new model with the built-in
     augmentation, and as its checkpoint for a warm start or a post-training (one trained on squares keeps them); a resume
     keeps its run's.
 
@@ -1176,8 +1181,8 @@ def train(
     instance recipe); ``stop_after_epochs`` ends the run earlier on the same schedule (truncated A/B runs). ``batch`` is
     the micro-batch per GPU and ``nominal_batch`` the global effective batch, the rest accumulated, so one GPU and
     several follow the same optimizer steps. ``workers`` are data-loader workers per GPU. ``amp`` trains in bf16 where
-    the GPU has it (else fp16 with a gradient scaler). ``keep_empty`` keeps the images without annotations as negatives
-    (instance family). ``balance`` shows the photos of rare classes more often (repeat factor sampling, as LVIS does): a
+    the GPU has it (else fp16 with a gradient scaler). ``keep_empty`` keeps the images without annotations as
+    negatives. ``balance`` shows the photos of rare classes more often (repeat factor sampling, as LVIS does): a
     class that fewer than this share of the photos hold brings its photos ``sqrt(balance / share)`` times as often as the
     others, in epochs of as many photos (``0``: off; ``0.2``: the classes in less than a fifth of the photos).
     ``train_transform`` replaces the built-in augmentation with your own ``(image, masks) -> (image,
@@ -1242,7 +1247,9 @@ def train(
     if src is not None:
         # a warm start trains at the imgsz given (its position embeddings resized); a resume or a multi-view
         # post-training, and a warm start without one, at its checkpoint's
-        size, family, given = src["size"], src["task"], imgsz
+        # (and as a detect model when asked to, from the masks of an instance one)
+        to_boxes = family == "detect" and src["task"] == "instance" and not resume and multiview is None
+        size, family, given = src["size"], "detect" if to_boxes else src["task"], imgsz
         imgsz = int(src["imgsz"]) if resume or multiview is not None or not imgsz else int(imgsz)
         LOG.info(f"[{'resume' if resume else 'init'}] {resume_path or init_path} (size={size}, family={family}, "
               f"imgsz={imgsz})" + ("" if resume else ": weights only, a new run from epoch 0"))
@@ -1268,6 +1275,7 @@ def train(
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
     detail_branch, own_branch = None, False
+    box_refine = is_detect and mcfg.box_refine
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
         fpn_scales = src.get("fpn_scales")
@@ -1278,6 +1286,8 @@ def train(
         # added) or with the branch set off (0): a resume and a multi-view post-training keep their checkpoint's
         if not warm or (src.get("detail_branch") and mcfg.detail_width):
             detail_branch, own_branch = src.get("detail_branch"), True
+        box_refine = is_detect and (mcfg.box_refine if src["task"] == "instance" else bool(src.get("box_refine")))
+        own_branch = own_branch or is_detect and not box_refine  # the boxes of before the refinement: no branch
         if resume or mv is not None:
             loss_weights = normalize_loss_weights(src.get("loss_weights"), family=family)
             if mv is not None and not resume and not is_detect:
@@ -1290,9 +1300,9 @@ def train(
                 if main and unread:
                     LOG.info(f"[multiview] a post-training keeps its checkpoint's loss weights: {unread}. The model "
                              "section is not read; multiview.loss_weights changes them")
-    if not own_branch and not is_detect:  # the branch is the instance family's
+    if not own_branch:
         detail_branch = mcfg.detail_branch(fpn_scales, num_upscale_blocks)
-    mask_anneal = ocfg.mask_anneal and not is_detect and mv is None
+    mask_anneal = ocfg.mask_anneal and (not is_detect or box_refine) and mv is None
     if mv is not None:
         if src is None or is_detect:
             raise ValueError("multiview post-trains an instance-segmentation checkpoint: pass init_weights (or resume)")
@@ -1320,8 +1330,6 @@ def train(
         LOG.info("[aug] a custom train_transform: the aug settings are ignored")
     else:
         LOG.info(f"[aug] active: {', '.join(aug_cfg.active())}; LSJ {aug_cfg.min_scale}-{aug_cfg.max_scale}")
-    if keep_empty and is_detect:
-        raise ValueError("keep_empty applies to the instance family only")
     if mv is not None:  # sets of photos of one subject, with the checkpoint's attribute heads
         ck_heads = [h["name"] for h in src.get("aux_heads") or []]
         train_ds = CocoSubjectSets(train_images, train_json, imgsz=imgsz, aug=aug_cfg, sets=mv.sets,
@@ -1452,7 +1460,7 @@ def train(
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
                       fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch,
-                      patch_size=patch_size).to(dev)
+                      patch_size=patch_size, box_refine=box_refine).to(dev)
     net.rect = rect
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
@@ -1639,6 +1647,7 @@ def train(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
             num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
+            box_refine=net.box_refine or None,
             norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=saved_inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, rect=net.rect or None, **link,

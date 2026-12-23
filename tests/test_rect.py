@@ -263,8 +263,8 @@ def test_the_photos_of_a_set_read_each_other_whatever_their_shapes():
 def test_what_takes_square_inputs_says_so(data):
     kw = dict(train_images=str(data[0]), train_json=str(data[1]))
     assert check_train(**kw)["rect"] is True and check_train(**kw, rect=False)["rect"] is False
-    for own in ({"family": "detect"}, {"train_transform": lambda *a: a}):
-        assert check_train(**kw, **own)["rect"] is False  # square by itself
-    for bad in ({"family": "detect"}, {"train_transform": lambda *a: a}):
-        with pytest.raises(ValueError, match="rect"):
-            check_train(**kw, **bad, rect=True)
+    assert check_train(**kw, family="detect")["rect"] is True
+    own = {"train_transform": lambda *a: a}
+    assert check_train(**kw, **own)["rect"] is False  # square by itself
+    with pytest.raises(ValueError, match="rect"):
+        check_train(**kw, **own, rect=True)

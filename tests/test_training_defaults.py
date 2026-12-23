@@ -268,8 +268,7 @@ def test_training_at_two_sizes(tmp_path, monkeypatch):
     for bad in ({100: 0.5}, {IMGSZ: 1.0}, {IMGSZ: 0.5, 2 * IMGSZ: 0.5}):
         with pytest.raises(ValueError, match="imgsz_mix"):
             T.check_train(**kw, imgsz_mix=bad)
-    with pytest.raises(ValueError, match="instance family"):
-        T.check_train(**kw, imgsz_mix={2 * IMGSZ: 0.5}, family="detect")
+    T.check_train(**kw, imgsz_mix={2 * IMGSZ: 0.5}, family="detect")
 
 
 def test_the_sets_at_another_size_share_the_training_progress(tmp_path):

@@ -53,7 +53,7 @@ MAX_MASK_GAP = 0.02
 #: Right engines measured 0.007-0.013 (models with four attribute heads, single-photo and multiview).
 MAX_OTHER_GAP = 0.05
 #: The outputs an engine must give finite values for.
-_CHECKED = ("class_queries_logits", "masks_queries_logits")
+_CHECKED = ("class_queries_logits", "masks_queries_logits", "pred_boxes")
 #: Keyword arguments a set engine understands; any other keyword sends the call to PyTorch.
 _SET_KWARGS = {"set_ids", "one_set"}
 #: The environment variable that compiles every checkpoint :class:`eomt.EoMT` loads (read by :func:`setting`).
@@ -366,9 +366,10 @@ def engine_gap(ref: dict, out: dict) -> float:
 
 
 def mask_gap(ref: dict, out: dict) -> float:
-    """How far an engine's mask logits are from the reference's: the mean absolute difference as a share of the
-    reference's mean magnitude; NaN when any of them is not finite."""
-    a, b = ref["masks_queries_logits"].float(), out["masks_queries_logits"].float()
+    """How far an engine's mask logits (the detect family's boxes) are from the reference's: the mean absolute difference as
+    a share of the reference's mean magnitude; NaN when any of them is not finite."""
+    key = "pred_boxes" if "pred_boxes" in ref else "masks_queries_logits"
+    a, b = ref[key].float(), out[key].float()
     if not torch.isfinite(b).all():
         return float("nan")
     return float((a - b).abs().mean() / a.abs().mean().clamp(min=1e-6))

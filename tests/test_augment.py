@@ -153,7 +153,11 @@ def test_boxes_follow_the_same_geometry(name):
     the crop window cuts are clipped as polygons (not as the clipped box of the whole rotated shape).
     """
     torch.manual_seed(1)
-    img, masks, boxes = _rects()
+    img, _, boxes = _rects()
+    yy, xx = torch.meshgrid(torch.arange(240) + 0.5, torch.arange(320) + 0.5, indexing="ij")
+    # objects that touch the four sides of their boxes with rounded corners, as the augmentation takes them to be
+    masks = torch.stack([(((xx - (x0 + x1) / 2) / ((x1 - x0) / 2)).abs() ** 3 + ((yy - (y0 + y1) / 2) / ((y1 - y0) / 2)).abs() ** 3
+                          <= 1).to(torch.uint8) for x0, y0, x1, y1 in boxes])
     errs = []
     for _ in range(40):
         tf = TrainAugment(256, _cfg(**GEOMETRY[name]))
@@ -610,9 +614,6 @@ def test_collate_and_train_handle_negatives(tmp_path):
                 aug=MULTI_OFF, project=str(tmp_path / "runs"), name="neg")
     args = yaml.safe_load((tmp_path / "runs" / "neg" / "args.yaml").read_text())
     assert args["keep_empty"] is True and res["last"].endswith("last.pt")
-    with pytest.raises(ValueError, match="keep_empty"):
-        train(train_images=str(img_dir), train_json=str(jf), size="s", family="detect", imgsz=112, epochs=1, batch=2, workers=0,
-              device="cpu", amp=False, pretrained=False, keep_empty=True, project=str(tmp_path / "runs"), name="det")
 
 
 def test_dataset_items_are_valid_with_the_default_pipeline(tmp_path):

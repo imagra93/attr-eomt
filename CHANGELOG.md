@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+**The `detect` family (boxes only) catches up.** The instance family is as it was: the same samples, initial weights,
+loss, gradients and predictions, bit for bit.
+
+- **New detectors find where things are** (`model.box_refine`, on for a new model; `false`: as in 3.3.0). A query marks its
+  object on a map of the photo, made as the masks are but learned from the box alone (`model.map_weight`: the map's rows
+  and columns on where the box spans them, off elsewhere, BoxInst's projection loss), the box is read from the map and
+  moved by a regression step, and the pixel-detail branch is sampled inside the box. Early in the training the map also
+  masks the query's attention, annealed away as the masks' is. Before, a box came out of a regression head alone, which
+  needs a very long training. S from `pretrained: coco`, 4,000 photos, 8 epochs, one seed: box mAP 0.06 -> 0.32 on one
+  dataset, where a model trained with the masks of the same photos has 0.35, and what each photo has (`photo/f1`) is a
+  tie, 0.83; 0.03 -> 0.32 on photos of COCO (this one before the masked attention, which was worth 0.02 on the other).
+  - A checkpoint keeps its own way, and its predictions are the same. One written with this needs this version.
+  - With `pretrained: coco` the maps start from that model's mask head.
+- **A box-quality head** (`model.quality_weight`, as the masks'): it predicts each box's IoU, and `score="quality"`, the
+  default, is the class probability times it. Fit a `conf_thres` again; `score="class"` is the score of before.
+- **A detector from a model trained with masks**: a warm start with `family="detect"` (`--task detect --weights masks.pt`)
+  from an `instance` checkpoint. It was ignored, and trained an instance model.
+- **Now for boxes too**: each photo in its own shape (`rect`, on for a new model), negatives (`keep_empty`), close-ups on
+  small objects (`aug.zoom_*`), several input sizes (`imgsz_mix`), `augment` / `tiles` (each edge of a merged box is the
+  score-weighted mean of the views' that see it), what each photo has (`photo/*`, `subject/*`) and `conf_thres: auto`.
+- **The box of a turned object is closer to it**: rotation, shear and perspective took the hull of the box's corners, which
+  an object seldom fills. Now, of a rounded shape that touches the four sides. Against the objects' own outlines, turned up
+  to 10 degrees: mean IoU 0.89 instead of 0.86, and 0.91 instead of 0.86 on COCO.
+- **One evaluation for both families**: `eomt.engine.validate.evaluate` (`evaluate_detection` is another name of it).
+
 ## 3.3.0 (unreleased)
 
 New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as

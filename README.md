@@ -169,7 +169,8 @@ stay two objects, each with its attributes.
 | `b` | DINOv2-base | 768 | 12 | 200 | 111 M | +0.6 M | +12.2 M |
 | `l` | DINOv2-large | 1024 | 24 | 200 | 346 M | +1.1 M | +19.7 M |
 
-The input is 644 px by default. Two families: `instance` (masks, the default) and `detect` (boxes only, photo by photo).
+The input is 644 px by default. Two families: `instance` (masks, the default) and `detect` (boxes only, photo by photo:
+[below](#boxes-only)).
 
 <details>
 <summary><b>What differs from the reference EoMT</b></summary>
@@ -202,7 +203,7 @@ All on by default, and measured on real data:
 
 # Reference
 
-[Data](#data) · [The run config](#the-run-config) · [Attribute options](#attribute-options) · [Training on several photos](#training-on-several-photos) · [Training recipe](#training-recipe) · [Inference](#inference) · [Faster inference](#faster-inference) · [Checkpoints](#checkpoints) · [Command line](#command-line)
+[Data](#data) · [The run config](#the-run-config) · [Attribute options](#attribute-options) · [Training on several photos](#training-on-several-photos) · [Training recipe](#training-recipe) · [Boxes only](#boxes-only) · [Inference](#inference) · [Faster inference](#faster-inference) · [Checkpoints](#checkpoints) · [Command line](#command-line)
 
 ## Data
 
@@ -273,7 +274,7 @@ inference: {conf_thres: 0.3}             # saved with the model: defaults of pre
 | section | what it holds (`eomt.engine.train`) |
 |---------|--------------------------------------|
 | `train` | the keywords of `train()`: `epochs`, `batch` (per GPU), `nominal_batch` (16: the rest is accumulated), `imgsz`, `imgsz_mix` (`{966: 0.33}`: a third of the batches at that size), `rect` (the photo's own shape or a padded square, [below](#training-recipe)), `workers`, `seed`, `pretrained` (what a new model starts from: DINOv2, or `coco` for EoMT trained on COCO), `init_weights`, `balance` (`0.2`: more often the photos with a class that fewer than 20 % of them show), `compile` (`torch.compile` on a GPU, on), `recompute_masks` (less memory, about 10 % slower), `project` / `name`, `stop_after_epochs`, `save_epochs` (also keep these epochs' weights, `weights/epoch<N>.pt`), `save_minutes` (30: `last.pt` is written within an epoch too) |
-| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `patch_size` (the pixels of a ViT token, 14: with 21 at `imgsz` 966 that branch sees a finer photo at the cost of 644 px), `iou_aware_cls` (`true`: the class target is `(1 + mask IoU) / 2` and not 1; off), `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), `mal_gamma` (DEIM's MAL as the class loss, with `iou_aware_cls: true`), `near_points` (the share of the mask loss's points drawn around the objects, for small ones), the attribute heads' shape |
+| `model` | the architecture and loss weights of a new model (`ModelConfig`): `fpn_scales`, `num_upscale_blocks`, the pixel-detail branch (`detail_width`, 128; `0` = off; `detail_fine`, `detail_upscale`, `detail_deform`), `patch_size` (the pixels of a ViT token, 14: with 21 at `imgsz` 966 that branch sees a finer photo at the cost of 644 px), `iou_aware_cls` (`true`: the class target is `(1 + mask IoU) / 2` and not 1; off), `quality_weight`, `class_scale` (a heavier class loss: 4 helped with 1-2 instances per photo), `mal_gamma` (DEIM's MAL as the class loss, with `iou_aware_cls: true`), `near_points` (the share of the mask loss's points drawn around the objects, for small ones), the attribute heads' shape; of the `detect` family, `box_refine`, `l1_weight`, `giou_weight`, `map_weight` |
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default); `ignore_px` leaves out of the loss the instances that come out of a crop under that many px; `multi_until` (0.5) is the share of the epochs with mosaic, copy-paste and mixup, when they are on |
@@ -531,6 +532,26 @@ batch, so the optimizer steps are those of one GPU. Write the training call unde
 processes are spawned).
 
 </details>
+
+## Boxes only
+
+For data with boxes and no masks (`segmentation` is not read), the `detect` family:
+
+```bash
+python scripts/train.py --data run.yaml --size s --task detect                        # a new model
+python scripts/train.py --data run.yaml --task detect --weights runs/train/masks      # from a model trained with masks
+```
+
+Each query marks its object on a map of the photo, as the masks are made but learned from the boxes alone: the map's
+rows and columns must be on where the box spans them and off elsewhere. The box is read from the map, a small regression
+step corrects it, and the query then samples the pixel detail inside its box. So a detector starts from the mask head of
+`pretrained: coco`, or of a model of yours with masks, and learns where things are much sooner than one that regresses
+boxes out of nothing.
+
+It has what the `instance` family has photo by photo: the attribute heads, rectangular inputs, `keep_empty`, close-ups
+(`aug.zoom_*`), `imgsz_mix`, `augment` / `tiles`, the scores by name, `photo/f1` and `conf_thres: auto`. Not yet for
+boxes: mosaic, copy-paste and mixup, `aug.ignore_px`, and sets of photos. With masks at hand, train with them: in our
+runs the `instance` family gave somewhat better boxes from the same photos.
 
 ## Inference
 

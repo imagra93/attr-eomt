@@ -251,19 +251,22 @@ def _greedy_pairs(iou: np.ndarray, gate: float) -> list[tuple[int, int]]:
     return pairs
 
 
-def _count_attrs(res, rles, val_ds, img_id, specs, iou_gate, hits, tot, reg) -> None:
+def _count_attrs(res, shapes, val_ds, img_id, specs, iou_gate, hits, tot, reg) -> None:
     """Add one image's attributes to ``hits`` / ``tot`` (categorical heads) and ``reg`` (``{head: (predictions, GT
     values)}``, regression heads): each GT instance is matched to the kept detection of its class with the highest mask
-    IoU (one to one, IoU >= ``iou_gate``) and every head is scored on it. Labels follow the trainer's (``_attr_label``:
+    IoU (one to one, IoU >= ``iou_gate``; ``shapes``: the detections' RLEs, or their ``xywh`` boxes, then the box IoU) and
+    every head is scored on it. Labels follow the trainer's (``_attr_label``:
     missing, out-of-vocabulary and out-of-scope values are ignored)."""
     from pycocotools import mask as mask_utils
 
     from ..data.coco import _attr_label
 
     gts = [a for a in val_ds.coco.imgToAnns.get(img_id, []) if not a.get("iscrowd")]
-    if not gts or not rles:
+    if not gts or not len(shapes):
         return
-    iou = np.asarray(mask_utils.iou(rles, [val_ds.coco.annToRLE(a) for a in gts], [0] * len(gts)))
+    there = np.array([a["bbox"] for a in gts], dtype=float) if isinstance(shapes, np.ndarray) else [
+        val_ds.coco.annToRLE(a) for a in gts]
+    iou = np.asarray(mask_utils.iou(shapes, there, [0] * len(gts)))
     gt_cls = np.array([val_ds.cat2contig[a["category_id"]] for a in gts])
     iou[res["classes"].cpu().numpy()[:, None] != gt_cls[None, :]] = 0.0
     for d, g in _greedy_pairs(iou, iou_gate):
@@ -479,7 +482,8 @@ def evaluate(
     score: str = "quality",
     matched: MatchedAttributes | None = None,
 ) -> dict[str, float]:
-    """Evaluate ``model`` on ``val_ds`` and return a COCO metrics dict.
+    """Evaluate ``model`` on ``val_ds`` and return a COCO metrics dict: ``segm/*`` and ``bbox/*``, or, for the detect
+    family, ``bbox/*`` (and where the rest of this text says mask, box).
 
     ``augment`` / ``tiles`` (see :mod:`eomt.tta`) evaluate with test-time augmentation / tiled inference: each image is
     predicted alone from its views, at ``val_ds.imgsz`` with its letterbox and normalisation. ``score``: what the
@@ -493,7 +497,7 @@ def evaluate(
     ``val/aux_*`` columns of ``metrics.csv`` but not equal. ``val_ds`` needs the attribute definitions (it builds them
     from its JSON) and the model the same heads and categories. ``group_by`` adds ``<field>=<value>/segm/mAP`` and
     ``.../bbox/mAP`` per value of an image field. ``matched`` collects the trainer's attribute metrics on the way, from
-    the same forwards (``val_ds`` with ``targets="masks"``).
+    the same forwards (``val_ds`` with ``targets="masks"``, or ``"boxes"`` for the detect family).
 
     ``photo/{f1,precision,recall}``: what each photo has, whatever the masks, as an application that lists it counts it:
     the different labels of its instances, a label being the class and every categorical attribute ``val_ds`` reads and
@@ -509,9 +513,12 @@ def evaluate(
     _check_class_vocab(model, val_ds)
     contig2cat = val_ds.contig2cat
     aware = is_iou_aware(model)
+    boxed = getattr(model, "family", "instance") == "detect"
+    also_bbox = also_bbox or boxed
     cfg = TTAConfig.resolve(augment, tiles)
-    if matched is not None and (cfg is not None or getattr(val_ds, "targets", None) != "masks"):
-        raise ValueError("matched needs val_ds with targets='masks', and no augment / tiles")
+    targets = "boxes" if boxed else "masks"
+    if matched is not None and (cfg is not None or getattr(val_ds, "targets", None) != targets):
+        raise ValueError(f"matched needs val_ds with targets={targets!r}, and no augment / tiles")
     if cfg is not None and not getattr(val_ds, "raw", False):  # the views are cut from the original image
         val_ds = copy.copy(val_ds)
         val_ds.raw = True
@@ -541,14 +548,18 @@ def evaluate(
             for image in images
         ]) for images, image_ids, _, _ in bar)
     else:
-        kept = ("masks_queries_logits", "class_queries_logits", "quality_logits",
+        kept = ("pred_boxes" if boxed else "masks_queries_logits", "class_queries_logits", "quality_logits",
                 *(("aux_queries_logits", "aux_queries_values") if attr_specs or label_specs else ()))
 
         def one(out, b, size, meta):  # noqa: E306
-            res = postprocess_instance(
-                slice_batch({k: out[k] for k in kept if k in out}, b), conf_thres, size, max_det=max_det,
-                mask_thresh=mask_thresh, min_mask_area=min_mask_area, preprocess_meta=meta, score=score, iou_aware=aware,
-            )
+            photo = slice_batch({k: out[k] for k in kept if k in out}, b)
+            if boxed:
+                res = postprocess_detection(photo, conf_thres, size, max_det=max_det, preprocess_meta=meta, score=score)
+            else:
+                res = postprocess_instance(
+                    photo, conf_thres, size, max_det=max_det, mask_thresh=mask_thresh, min_mask_area=min_mask_area,
+                    preprocess_meta=meta, score=score, iou_aware=aware,
+                )
             return {**res, "presence": _presence(out, b, res["query_idx"], aware)}
 
         predicted = ((image_ids, [one(out, b, size, meta) for b, (size, meta) in enumerate(zip(sizes, metas))])
@@ -556,11 +567,12 @@ def evaluate(
 
     for image_ids, results in predicted:
         for img_id, res in zip(image_ids, results):
-            seg, box, rles = _records(img_id, res, contig2cat, bbox=also_bbox)
+            seg, box, rles = _records(img_id, res, contig2cat, segm=not boxed, bbox=also_bbox)
             segm_results += seg
             bbox_results += box
             if attr_specs:
-                _count_attrs(res, rles, val_ds, int(img_id), attr_specs, attr_iou, attr_hits, attr_tot, attr_reg)
+                shapes = np.array([r["bbox"] for r in box]) if boxed else rles
+                _count_attrs(res, shapes, val_ds, int(img_id), attr_specs, attr_iou, attr_hits, attr_tot, attr_reg)
             found = _found_labels(
                 _instance_labels(res["classes"].tolist(), {s.name: res["aux"][s.name]["ids"].tolist() for s in label_specs},
                                  label_specs), res["presence"] if "presence" in res else res["scores"].tolist())
@@ -575,7 +587,7 @@ def evaluate(
     segm_results = [r for p in parts for r in p[0]]
     bbox_results = [r for p in parts for r in p[1]]
     # copies: ``loadRes`` writes ``bbox`` / ``area`` into the result dicts, which breaks a second evaluation of them
-    metrics = _cocoeval(val_ds.coco, [dict(r) for r in segm_results], val_ds.ids, "segm", verbose)
+    metrics = {} if boxed else _cocoeval(val_ds.coco, [dict(r) for r in segm_results], val_ds.ids, "segm", verbose)
     if also_bbox:
         metrics.update(_cocoeval(val_ds.coco, [dict(r) for r in bbox_results], val_ds.ids, "bbox", verbose))
     for s in attr_specs:
@@ -590,67 +602,13 @@ def evaluate(
         counts = _subject_counts([x for p in parts for x in p[6]])
         metrics.update({f"subject/{k}": v for k, v in _photo_metrics(counts).items()})
     metrics.update(_group_metrics(val_ds.coco, val_ds.ids, group_by,
-                                  {"segm": segm_results, **({"bbox": bbox_results} if also_bbox else {})}))
+                                  {**({} if boxed else {"segm": segm_results}),
+                                   **({"bbox": bbox_results} if also_bbox else {})}))
     return metrics
 
 
-@torch.no_grad()
-def evaluate_detection(
-    model,
-    val_ds,
-    *,
-    device,
-    batch_size: int = 4,
-    num_workers: int = 4,
-    conf_thres: float = 0.0,
-    max_det: int = 100,
-    amp: bool = False,
-    verbose: bool = True,
-    augment: bool | dict = False,
-    tiles: bool | int | dict = False,
-    group_by: str | list[str] | None = None,
-    matched: MatchedAttributes | None = None,
-) -> dict[str, float]:
-    """Evaluate a ``family="detect"`` model on ``val_ds`` -> COCO **bbox** metrics.
-
-    Mirrors :func:`evaluate` but reads the box head (``pred_boxes``) via
-    :func:`~eomt.postprocess.postprocess_detection` and scores only ``bbox`` mAP
-    (there are no masks). Returns a metrics dict keyed ``bbox/<metric>`` (and ``<field>=<value>/bbox/mAP`` per value of
-    a ``group_by`` image field). ``matched`` as in :func:`evaluate` (``val_ds`` with ``targets="boxes"``).
-    """
-    if TTAConfig.resolve(augment, tiles) is not None:
-        raise NotImplementedError("augment / tiles support the instance family only.")
-    if matched is not None and getattr(val_ds, "targets", None) != "boxes":
-        raise ValueError("matched needs val_ds with targets='boxes'")
-    device = torch.device(device) if not isinstance(device, torch.device) else device
-    model.eval()
-    _check_class_vocab(model, val_ds)
-    contig2cat = val_ds.contig2cat
-    loader = _loader(shard(val_ds), batch_size, num_workers, collate_val)
-
-    bbox_results: list[dict] = []
-    bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
-    for out, image_ids, sizes, metas in _forwards(model, bar, device, amp, matched):
-        pb = out["pred_boxes"]
-        cql = out["class_queries_logits"]
-
-        for b, (img_id, (orig_w, orig_h), meta) in enumerate(zip(image_ids, sizes, metas)):
-            res = postprocess_detection(
-                {"pred_boxes": pb[b : b + 1], "class_queries_logits": cql[b : b + 1]},
-                conf_thres,
-                (orig_w, orig_h),
-                max_det=max_det,
-                preprocess_meta=meta,
-            )
-            bbox_results += _records(img_id, res, contig2cat, segm=False)[1]
-
-    parts = gather(bbox_results)
-    if parts is None:  # several GPUs: the main process scores the results of all
-        return {}
-    results = [r for part in parts for r in part]
-    metrics = _cocoeval(val_ds.coco, [dict(r) for r in results], val_ds.ids, "bbox", verbose)
-    metrics.update(_group_metrics(val_ds.coco, val_ds.ids, group_by, {"bbox": results}))
-    return metrics
+#: :func:`evaluate`, which reads the family from the model: the name of when each family had its own.
+evaluate_detection = evaluate
 
 
 @torch.no_grad()
@@ -730,7 +688,8 @@ class MatchedAttributes:
     *misclassifies* still show up. Ignored labels (``-100``, NaN) do not count.
     """
 
-    def __init__(self, model, specs, *, iou_gate: float = 0.5, class_gate: bool = True):
+    def __init__(self, model, specs, *, iou_gate: float = 0.5, class_gate: bool = True, imgsz: int | None = None):
+        self.imgsz = imgsz  # the side of the square the boxes are normalised by (None: the input's)
         self.model, self.specs, self.iou_gate, self.class_gate = model, specs, iou_gate, class_gate
         self.hits = {s.name: 0 for s in specs}
         self.tot = {s.name: 0 for s in specs}
@@ -739,12 +698,15 @@ class MatchedAttributes:
 
     @torch.no_grad()
     def add(self, out: dict, targets: list[tuple], hw: tuple[int, int]) -> None:
-        """One forward's output and its photos' ``targets`` (of the square input: the masks are cut to ``hw``)."""
+        """One forward's output and its photos' ``targets`` (of the square input: the masks are cut to ``hw``, the boxes
+        normalised by it)."""
         from ..aux_cls import aux_accuracy, aux_accuracy_by_primary, aux_regression_pairs, gate_indices, match_queries
 
         dev = out["class_queries_logits"].device
         on_gpu = [g.to(dev, non_blocking=True) for g, _, _ in targets]
-        geometry = [g if g.dim() == 2 else g[:, :hw[0], :hw[1]].float() for g in on_gpu]
+        s = self.imgsz or max(hw)
+        geometry = [g * g.new_tensor([s / hw[1], s / hw[0]] * 2) if g.dim() == 2 else g[:, :hw[0], :hw[1]].float()
+                    for g in on_gpu]
         classes = [c.to(dev, non_blocking=True) for _, c, _ in targets]
         labels = {s.name: [t[s.name].to(dev, non_blocking=True) for _, _, t in targets] for s in self.specs}
         indices = match_queries(self.model, out, geometry, classes)

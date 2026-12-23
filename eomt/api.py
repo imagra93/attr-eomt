@@ -319,9 +319,9 @@ class EoMT:
 
         ``data``: a run config YAML (or ``"coco"``); by default the validation data of the run that trained this model
         (or of ``run``). ``imgsz`` overrides the input size (any multiple of 14). ``augment`` / ``tiles`` evaluate
-        with test-time augmentation / tiled inference (instance family, see :mod:`eomt.tta`). ``group_by`` (an image
+        with test-time augmentation / tiled inference (see :mod:`eomt.tta`). ``group_by`` (an image
         field) adds the mAP per value of the field. ``score``: what the detections are ranked by
-        (:data:`~eomt.config.SCORES`, instance family); ``"quality"`` whatever the checkpoint's ``inference`` says, as a
+        (:data:`~eomt.config.SCORES`); ``"quality"`` whatever the checkpoint's ``inference`` says, as a
         training run validates, so that the numbers compare with its ``metrics.csv``.
 
         ``multiview=True`` runs the validation of a multi-view post-training as the trainer runs it, with the same keys
@@ -330,7 +330,7 @@ class EoMT:
         its checkpoints) scores this model as that run validated its own; ``sets_file`` (a run's ``val_sets.json``)
         fixes the sets, so that two models, or two versions of a dataset, are scored on the same sets.
         """
-        from .engine.validate import evaluate, evaluate_detection
+        from .engine.validate import evaluate
 
         model = self.model
         rc = self._run_config(run)
@@ -341,8 +341,8 @@ class EoMT:
             val_images, val_json = rc.get("val_images"), rc.get("val_json")
         if not (val_images and val_json):
             raise ValueError("no validation data: pass data=<run config YAML> (the checkpoint records none)")
-        if check_score(score) != "quality" and (multiview or model.family == "detect"):
-            raise ValueError("val(score=...): the photos one by one, instance family (the sets of a multi-view "
+        if check_score(score) != "quality" and multiview:
+            raise ValueError("val(score=...): the photos one by one (the sets of a multi-view "
                              "validation are scored as the trainer scores them)")
         if multiview:
             return self._val_sets(rc, multiview, val_images, val_json, batch=batch, workers=workers,
@@ -352,10 +352,6 @@ class EoMT:
         val_ds = CocoValImages(val_images, val_json, imgsz=_resolve_imgsz(imgsz, model), letterbox=lb,
                                mean=model.pixel_mean, std=model.pixel_std, attributes=attributes)
         dev = next(model.parameters()).device
-        if model.family == "detect":
-            return evaluate_detection(model, val_ds, device=dev, batch_size=batch, num_workers=workers,
-                                      conf_thres=conf_thres, max_det=max_det, amp=True, augment=augment, tiles=tiles,
-                                      group_by=group_by)
         return evaluate(model, val_ds, device=dev, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
                         max_det=max_det, amp=True, augment=augment, tiles=tiles, group_by=group_by,
                         attributes=attributes, score=score)
@@ -485,6 +481,7 @@ class EoMT:
             loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
             norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, rect=m.rect or None, xview=m.xview_cfg,
             matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
+            box_refine=getattr(m, "box_refine", False) or None,
             link_group_by=list(m.link_group_by) if m.link_group_by else None,
             inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
         )

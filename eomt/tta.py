@@ -1,4 +1,4 @@
-"""Test-time augmentation and tiled inference for EoMT instance segmentation (``augment=`` / ``tiles=``).
+"""Test-time augmentation and tiled inference (``augment=`` / ``tiles=``).
 
 Both run the model on several *views* of one image and merge the instances the views find:
 
@@ -31,7 +31,11 @@ decoded as a single prediction is (thresholded at ``logit(mask_thresh)``): avera
 boundary of a sharp mask by a fraction of a cell, which reshapes thin ones. Its score is ``"mean"``: the members'
 summed scores over the number of views that fully contain the object, so a view that saw it and missed it votes 0 (as
 in weighted boxes fusion); or ``"max"``, the best member's, which keeps every single-view detection at its own score,
-false positives included. Attribute probabilities and embeddings are score-weighted means. Instance family only.
+false positives included. Attribute probabilities and embeddings are score-weighted means.
+
+The detect family merges its boxes the same way: the IoU of two boxes is that of their parts inside the common footprint,
+and each edge of a cluster's box is the score-weighted mean of its members', without those whose view ends there (the
+box of an object cut by a tile border stops at it).
 """
 
 from __future__ import annotations
@@ -45,7 +49,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from .postprocess import _masks_to_original, aux_result, aux_value_result, boxes_from_masks, is_iou_aware, query_scores
+from .postprocess import (
+    _masks_to_original,
+    aux_result,
+    aux_value_result,
+    boxes_from_masks,
+    boxes_to_original,
+    is_iou_aware,
+    query_scores,
+)
 from .preprocess import preprocess_numpy, preprocess_torch, rect_inputs
 
 _AUGMENT_KEYS = {"flip", "scales"}
@@ -176,8 +188,9 @@ def _crop(image: np.ndarray, view: View) -> np.ndarray:
 
 def _view_instances(out, b, view, meta, cells, conf_thres, max_det, mask_thresh, embed, flip_perms=None,
                     score="quality", iou_aware=False) -> dict | None:
-    """One view's kept queries, their mask logits resampled onto the view's grid ``cells`` (None when it kept none)."""
-    mask_logits = out["masks_queries_logits"][b].float()
+    """One view's kept queries, their mask logits resampled onto the view's grid ``cells`` (None when it kept none). For
+    the detect family the cells are the image's pixels and only ``gbox``, the boxes, is given."""
+    mask_logits = out["masks_queries_logits"][b].float() if "masks_queries_logits" in out else None
     quality = out.get("quality_logits")
     scores, classes = query_scores(
         out["class_queries_logits"][b], mask_logits, None if quality is None else quality[b], mask_thresh,
@@ -189,17 +202,23 @@ def _view_instances(out, b, view, meta, cells, conf_thres, max_det, mask_thresh,
     if sel.numel() > max_det:
         sel = sel[scores[sel].topk(max_det).indices]
     y0, x0, y1, x1 = cells
-    logits = _masks_to_original(mask_logits[sel], y1 - y0, x1 - x0, meta)
-    if view.flip:
-        logits = logits.flip(-1)
-    gbox = boxes_from_masks(logits > _logit(mask_thresh)) + torch.tensor([x0, y0, x0, y0], device=logits.device)
+    if mask_logits is None:
+        logits, gbox = None, boxes_to_original(out["pred_boxes"][b].float()[sel], y1 - y0, x1 - x0, meta)
+        if view.flip:
+            gbox = torch.stack([x1 - x0 - gbox[:, 2], gbox[:, 1], x1 - x0 - gbox[:, 0], gbox[:, 3]], 1)
+    else:
+        logits = _masks_to_original(mask_logits[sel], y1 - y0, x1 - x0, meta)
+        if view.flip:
+            logits = logits.flip(-1)
+        gbox = boxes_from_masks(logits > _logit(mask_thresh))
+    gbox = gbox + torch.tensor([x0, y0, x0, y0], device=gbox.device)
     aux = {n: lg[b].float().softmax(-1)[sel] for n, lg in (out.get("aux_queries_logits") or {}).items()}
     for n, perm in (flip_perms or {}).items() if view.flip else ():  # a mirrored view's left is the image's right
         if n in aux:
             aux[n] = aux[n][:, perm.to(aux[n].device)]
     return {
         "cells": cells,
-        "logits": logits.half() if logits.is_cuda else logits,  # (n, H, W) per view: halved on the GPU
+        "logits": logits.half() if logits is not None and logits.is_cuda else logits,  # (n, H, W): halved on the GPU
         "gbox": gbox.cpu().numpy(),  # mask extent in grid cells (x0, y0, x1, y1); x0 == x1 for an empty mask
         "scores": scores[sel],
         "classes": classes[sel],
@@ -240,6 +259,65 @@ def _match_iou(found: list[dict], mask_thresh: float, pool: int) -> np.ndarray:
         iou[offs[u] : offs[u + 1], offs[v] : offs[v + 1]] = m
         iou[offs[v] : offs[v + 1], offs[u] : offs[u + 1]] = m.T
     return iou.cpu().numpy()
+
+
+def _match_box_iou(found: list[dict]) -> np.ndarray:
+    """:func:`_match_iou` of boxes: the parts of two boxes inside the views' common footprint."""
+    boxes = np.concatenate([f["gbox"] for f in found])
+    classes = torch.cat([f["classes"] for f in found]).cpu().numpy()
+    offs = np.cumsum([0] + [len(f["scores"]) for f in found])
+    iou = np.zeros((len(boxes), len(boxes)), dtype=np.float32)
+    for u, v in itertools.combinations(range(len(found)), 2):
+        (ay0, ax0, ay1, ax1), (by0, bx0, by1, bx1) = found[u]["cells"], found[v]["cells"]
+        lo, hi = np.array([max(ax0, bx0), max(ay0, by0)]), np.array([min(ax1, bx1), min(ay1, by1)])
+        if (lo >= hi).any():
+            continue
+        su, sv = slice(offs[u], offs[u + 1]), slice(offs[v], offs[v + 1])
+        a, b = (np.concatenate([x[:, :2].clip(lo, hi), x[:, 2:].clip(lo, hi)], 1) for x in (boxes[su], boxes[sv]))
+        area_a, area_b = ((x[:, 2:] - x[:, :2]).prod(1) for x in (a, b))
+        side = np.minimum(a[:, None, 2:], b[None, :, 2:]) - np.maximum(a[:, None, :2], b[None, :, :2])
+        inter = side.clip(min=0).prod(2)
+        m = inter / np.maximum(area_a[:, None] + area_b[None] - inter, 1e-6) * (classes[su][:, None] == classes[sv][None])
+        iou[su, sv], iou[sv, su] = m, m.T
+    return iou
+
+
+def _merge_masks(found: list[dict], member: torch.Tensor, offs, grid: tuple[int, int], hw: tuple[int, int],
+                 mask_thresh: float) -> torch.Tensor:
+    """The masks ``(K, *hw)`` of the clusters ``member`` ``(K, instances)`` holds the instances of: the mean mask logit
+    (each pixel over the members whose view covers it; one none of them covers is background), thresholded like a single
+    prediction; 16 clusters at a time (``(16, *grid)`` floats)."""
+    masks = torch.zeros((len(member), *hw), dtype=torch.bool, device=member.device)
+    for start in range(0, len(member), 16):
+        mt = member[start : start + 16]
+        acc = torch.zeros(len(mt), *grid, device=member.device)
+        cnt = torch.zeros_like(acc)
+        for u, f in enumerate(found):
+            y0, x0, y1, x1 = f["cells"]
+            mu = mt[:, offs[u] : offs[u + 1]]
+            summed = mu.to(f["logits"].dtype) @ f["logits"].flatten(1)
+            acc[:, y0:y1, x0:x1] += summed.float().view(len(mt), y1 - y0, x1 - x0)
+            cnt[:, y0:y1, x0:x1] += mu.sum(1)[:, None, None]
+        logit = torch.where(cnt > 0, acc / cnt.clamp(min=1), _BACKGROUND)
+        if grid != hw:
+            logit = F.interpolate(logit[:, None], size=hw, mode="bilinear", align_corners=False)[:, 0]
+        masks[start : start + 16] = logit > _logit(mask_thresh)
+    return masks
+
+
+def _merge_boxes(boxes: np.ndarray, weights: np.ndarray, cells: np.ndarray, h: int, w: int) -> np.ndarray:
+    """One box of the ``boxes`` ``(n, 4)`` of a cluster, seen by views with the footprints ``cells`` ``(n, 4)`` (``y0, x0,
+    y1, x1``): each edge the ``weights``-ed mean of the members', but for those within 1 % of an end of their view that
+    is not the image's; with no other, the outermost."""
+    out = np.empty(4, dtype=np.float32)
+    for e, (at, other, limit) in enumerate(((1, 3, 0), (0, 2, 0), (3, 1, w), (2, 0, h))):
+        end = cells[:, at]
+        cut = (end != limit) & (np.abs(boxes[:, e] - end) < 0.01 * np.abs(end - cells[:, other]))
+        if cut.all():
+            out[e] = boxes[:, e].min() if e < 2 else boxes[:, e].max()
+        else:
+            out[e] = np.average(boxes[~cut, e], weights=np.maximum(weights[~cut], 1e-12))
+    return out.clip(0, [w, h, w, h])  # a mean of what lies on the border may round past it
 
 
 def _clusters(iou: np.ndarray, scores: np.ndarray, views: np.ndarray, thr: float) -> list[list[int]]:
@@ -294,8 +372,8 @@ def predict_views(
 ) -> dict:
     """Instances of the RGB ``image`` ``(H, W, 3)`` uint8, merged over the views of ``cfg``.
 
-    Returns the :func:`~eomt.postprocess.postprocess_instance` dict (``boxes`` / ``scores`` / ``classes`` / ``masks``
-    and, with attribute heads, ``aux``), plus ``embed`` ``(N, hidden)`` with ``embed=True``. There is no ``query_idx``:
+    Returns the :func:`~eomt.postprocess.postprocess_instance` dict (``boxes`` / ``scores`` / ``classes`` / ``masks``,
+    these not in the detect family, and, with attribute heads, ``aux``), plus ``embed`` ``(N, hidden)`` with ``embed=True``. There is no ``query_idx``:
     a merged instance comes from several queries. ``score``: what each view's queries are kept and merged by
     (:data:`eomt.config.SCORES`).
 
@@ -303,8 +381,7 @@ def predict_views(
     (:func:`~eomt.preprocess.preprocess_torch`, the same input as PIL's bit for bit); on a CPU model PIL resizes the
     views, or torch with ``device_preprocess=True``.
     """
-    if getattr(model, "family", "instance") != "instance":
-        raise NotImplementedError("TTA / tiled inference supports the instance family only.")
+    boxed = getattr(model, "family", "instance") == "detect"
     h, w = image.shape[:2]
     dev = next(model.parameters()).device
     views = make_views(h, w, imgsz, cfg, model.patch_size)
@@ -313,7 +390,7 @@ def predict_views(
     cells_per_px = 2 ** getattr(model, "mask_steps", model.num_upscale_blocks) / model.patch_size
     fit = max if letterbox else min
     density = max(cells_per_px * v.size / fit(v.rect[2] - v.rect[0], v.rect[3] - v.rect[1]) for v in views)
-    g = min(1.0, _MAX_SIDE / max(h, w))
+    g = 1.0 if boxed else min(1.0, _MAX_SIDE / max(h, w))
     hg, wg = max(1, round(h * g)), max(1, round(w * g))
     pool = max(1, round(g / density))
     view_cells = [_grid_cells(v.rect, g, hg, wg) for v in views]
@@ -355,7 +432,8 @@ def predict_views(
 
     if not found:
         specs = getattr(model, "aux_specs", [])
-        return _result(torch.zeros((0, h, w), dtype=torch.bool), torch.zeros(0), torch.zeros(0, dtype=torch.long),
+        return _result(torch.zeros((0, 4) if boxed else (0, h, w), dtype=torch.float32 if boxed else torch.bool),
+                       torch.zeros(0), torch.zeros(0, dtype=torch.long),
                        {s.name: torch.zeros(0, s.num_classes) for s in specs if not s.regression},
                        torch.zeros(0, model.config.hidden_size) if embed else None, aux_scopes,
                        {s.name: torch.zeros(0) for s in specs if s.regression})
@@ -366,7 +444,7 @@ def predict_views(
     offs = np.cumsum([0] + [len(f["scores"]) for f in found])
     gboxes = np.concatenate([f["gbox"] for f in found])
     s_np = scores.cpu().numpy()
-    clusters = _clusters(_match_iou(found, mask_thresh, pool), s_np, views_of, cfg.iou)
+    clusters = _clusters(_match_box_iou(found) if boxed else _match_iou(found, mask_thresh, pool), s_np, views_of, cfg.iou)
 
     fused = np.empty(len(clusters), dtype=np.float32)
     for k, m in enumerate(clusters):
@@ -392,23 +470,12 @@ def predict_views(
     member_t = torch.from_numpy(member).to(scores.device)
     weight_t = torch.from_numpy(weight).to(scores.device)
 
-    # Each kept cluster's mean mask logit (each pixel over the members whose view covers it; one none of them covers is
-    # background), thresholded like a single prediction; 16 clusters at a time ((16, H, W) floats).
-    masks = torch.zeros((len(keep), h, w), dtype=torch.bool, device=scores.device)
-    for start in range(0, len(keep), 16):
-        mt = member_t[start : start + 16]
-        acc = torch.zeros(len(mt), hg, wg, device=scores.device)
-        cnt = torch.zeros_like(acc)
-        for u, f in enumerate(found):
-            y0, x0, y1, x1 = f["cells"]
-            mu = mt[:, offs[u] : offs[u + 1]]
-            summed = mu.to(f["logits"].dtype) @ f["logits"].flatten(1)
-            acc[:, y0:y1, x0:x1] += summed.float().view(len(mt), y1 - y0, x1 - x0)
-            cnt[:, y0:y1, x0:x1] += mu.sum(1)[:, None, None]
-        logit = torch.where(cnt > 0, acc / cnt.clamp(min=1), _BACKGROUND)
-        if (hg, wg) != (h, w):
-            logit = F.interpolate(logit[:, None], size=(h, w), mode="bilinear", align_corners=False)[:, 0]
-        masks[start : start + 16] = logit > _logit(mask_thresh)
+    if boxed:
+        cells = np.array(view_cells)[views_of]
+        merged = [_merge_boxes(gboxes[m], s_np[m], cells[m], h, w) for m in (clusters[k] for k in keep)]
+        shapes = torch.from_numpy(np.array(merged, dtype=np.float32).reshape(-1, 4)).to(scores.device)
+    else:
+        shapes = _merge_masks(found, member_t, offs, (hg, wg), (h, w), mask_thresh)
 
     # Score-weighted means of the members' attribute probabilities, regression values and embeddings.
     aux_probs = {n: weight_t @ torch.cat([f["aux"][n] for f in found]) for n in found[0]["aux"]}
@@ -416,22 +483,24 @@ def predict_views(
     embeds = weight_t @ torch.cat([f["embed"] for f in found]) if embed else None
     out_scores = torch.as_tensor(fused[keep], device=scores.device)
     out_classes = classes[[clusters[k][0] for k in keep]] if keep else classes[:0]
-    if min_mask_area > 0:
-        ok = masks.flatten(1).sum(1) >= min_mask_area
-        masks, out_scores, out_classes = masks[ok], out_scores[ok], out_classes[ok]
+    if min_mask_area > 0 and not boxed:
+        ok = shapes.flatten(1).sum(1) >= min_mask_area
+        shapes, out_scores, out_classes = shapes[ok], out_scores[ok], out_classes[ok]
         aux_probs = {n: p[ok] for n, p in aux_probs.items()}
         aux_values = {n: v[ok] for n, v in aux_values.items()}
         embeds = embeds[ok] if embeds is not None else None
-    return _result(masks, out_scores, out_classes, aux_probs, embeds, aux_scopes, aux_values)
+    return _result(shapes, out_scores, out_classes, aux_probs, embeds, aux_scopes, aux_values)
 
 
-def _result(masks, scores, classes, aux_probs: dict, embeds, aux_scopes, aux_values: dict) -> dict:
+def _result(shapes, scores, classes, aux_probs: dict, embeds, aux_scopes, aux_values: dict) -> dict:
+    """The result dict of the merged ``shapes``: masks ``(N, H, W)``, or boxes ``(N, 4)``."""
+    boxed = shapes.dim() == 2
     res = {
         "num_detections": int(scores.numel()),
-        "boxes": boxes_from_masks(masks),
+        "boxes": shapes if boxed else boxes_from_masks(shapes),
         "scores": scores,
         "classes": classes.long(),
-        "masks": masks,
+        **({} if boxed else {"masks": shapes}),
     }
     if aux_probs:
         res["aux"] = aux_result(aux_probs, classes, aux_scopes)

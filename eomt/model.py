@@ -335,9 +335,12 @@ class DeformableQueryAttention(nn.Module):
             nn.init.zeros_(self.out.weight)
             nn.init.zeros_(self.out.bias)
 
-    def forward(self, queries: torch.Tensor, ref: torch.Tensor, values: list[torch.Tensor]) -> torch.Tensor:
+    def forward(self, queries: torch.Tensor, ref: torch.Tensor, values: list[torch.Tensor],
+                size: torch.Tensor | None = None) -> torch.Tensor:
         """``queries`` ``(B, Q, hidden)``; ``ref`` ``(B, Q, 2)``, (x, y) in [0, 1]; ``values`` one map per level,
-        ``(B * heads, dim / heads, H, W)``. Returns the queries plus what they sampled."""
+        ``(B * heads, dim / heads, H, W)``. ``size`` ``(B, Q, 2)``, the (width, height) in [0, 1] of the box around each
+        reference point: the offsets are then in ``points``-ths of half of it, so the points start inside the box, the
+        last ones on its edges. Returns the queries plus what they sampled."""
         b, nq, _ = queries.shape
         h, lv, pt = self.heads, self.levels, self.points
         x = self.norm(queries)
@@ -346,7 +349,9 @@ class DeformableQueryAttention(nn.Module):
         out = None
         for i, v in enumerate(values):
             hh, ww = v.shape[-2:]
-            loc = ref[:, :, None, None, :] + off[:, :, :, i] / off.new_tensor([ww, hh])  # (B, Q, heads, P, 2)
+            move = off[:, :, :, i] / off.new_tensor([ww, hh]) if size is None else (
+                off[:, :, :, i] * (size * (0.5 / pt))[:, :, None, None, :])
+            loc = ref[:, :, None, None, :] + move  # (B, Q, heads, P, 2)
             grid = (2.0 * loc - 1.0).permute(0, 2, 1, 3, 4).reshape(b * h, nq, pt, 2)
             s = F.grid_sample(v, grid.to(v.dtype), mode="bilinear", padding_mode="zeros", align_corners=False)
             s = (s * w[:, :, :, i].permute(0, 2, 1, 3).reshape(b * h, 1, nq, pt).to(s.dtype)).sum(-1)
@@ -486,6 +491,71 @@ class BoxHead(nn.Module):
         hidden_states = self.activation(self.fc1(hidden_states))
         hidden_states = self.activation(self.fc2(hidden_states))
         return self.fc3(hidden_states).sigmoid()
+
+
+#: The least side of a predicted box, in shares of the input: a third of a pixel at 644 px.
+MIN_BOX = 5e-4
+
+
+def _span(line: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Where the logits ``line`` ``(..., n)`` are above 0, from the first cell to the last: ``(start, end)`` in [0, 1], each
+    where the logits cross 0 between two cells. With none above, around the highest."""
+    n = line.shape[-1]
+    line = line - line.amax(-1, keepdim=True).clamp(max=0.0)  # the highest of a line below 0 is on it
+    on = (line >= 0).to(line.dtype)
+    first, last = on.argmax(-1, keepdim=True), n - 1 - on.flip(-1).argmax(-1, keepdim=True)
+
+    def edge(at: torch.Tensor, out: int) -> torch.Tensor:
+        """The share of a cell between the centre of ``at`` and the crossing towards its neighbour ``out``."""
+        inner, outer = line.gather(-1, at), line.gather(-1, (at + out).clamp(0, n - 1))
+        cross = inner / (inner - outer).clamp(min=1e-6)
+        return torch.where((at + out < 0) | (at + out >= n), 0.5, cross.clamp(0.0, 1.0))  # the last cell: to its border
+
+    start, end = first + 0.5 - edge(first, -1), last + 0.5 + edge(last, 1)
+    return (start / n)[..., 0], (end / n)[..., 0]
+
+
+def map_boxes(maps: torch.Tensor) -> torch.Tensor:
+    """The box ``(..., 4)``, normalised ``cxcywh``, around what each of the logit ``maps`` ``(..., h, w)`` marks."""
+    maps = maps.float()
+    (x0, x1), (y0, y1) = _span(maps.amax(-2)), _span(maps.amax(-1))
+    return torch.stack([(x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0).clamp(min=MIN_BOX), (y1 - y0).clamp(min=MIN_BOX)], -1)
+
+
+class BoxRefiner(nn.Module):
+    """The detect family's boxes: each query marks its object on a map of the photo, as the instance family's masks do
+    but learned from the boxes alone (:meth:`eomt.box_loss.DetectionLoss.loss_maps`), and the box around what it marks is
+    moved by a regression step in logit space. A map is learned far sooner than a box out of nothing, starts from the
+    mask head of a pretrained EoMT, and masks the next block's attention while the annealing says so; the step gives the box what the map cannot (its grid, stray cells, hidden
+    parts). The query knows the box it has: its sine-cosine embedding, projected and added. ``steps``: the predictions,
+    one per query block and the final one, each with a head of its own."""
+
+    #: The frequencies of a coordinate's embedding: from the whole input to 1/128 of it.
+    BANDS = 8
+
+    def __init__(self, config, steps: int):
+        super().__init__()
+        h = config.hidden_size
+        self.place = nn.Sequential(nn.Linear(8 * self.BANDS, h), _act(config.hidden_act), nn.Linear(h, h))
+        self.steps = nn.ModuleList([nn.Sequential(nn.Linear(h, h), _act(config.hidden_act), nn.Linear(h, h),
+                                                  _act(config.hidden_act), nn.Linear(h, 4)) for _ in range(steps)])
+        with torch.no_grad():  # the first boxes are the maps', and the queries as they are
+            for last in (self.place[-1], *(step[-1] for step in self.steps)):
+                nn.init.zeros_(last.weight)
+                nn.init.zeros_(last.bias)
+
+    def embed(self, box: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """What a query is told of its ``box`` (normalised ``cxcywh``)."""
+        freq = math.pi * 2.0 ** torch.arange(self.BANDS, device=box.device, dtype=torch.float32)
+        a = box[..., None] * freq
+        return self.place(torch.cat([a.sin(), a.cos()], -1).flatten(-2).to(dtype))
+
+    def forward(self, i: int, queries: torch.Tensor, maps: torch.Tensor) -> torch.Tensor:
+        """The boxes ``(B, Q, 4)`` of prediction ``i``, from the normalised ``queries`` and their ``maps``. In fp32: bf16
+        moves a box by pixels."""
+        box = map_boxes(maps.detach())
+        step = self.steps[i](queries + self.embed(box, queries.dtype)).float()
+        return (torch.logit(box, eps=1e-4) + step).sigmoid().clamp(min=MIN_BOX)
 
 
 #: Upscale steps of the intermediate (query-block) predictions: at most 4x the patch grid (184 x 184 at 644 px). They
@@ -641,6 +711,7 @@ class _Photos:
         self.grid = (x.shape[-2] // patch, x.shape[-1] // patch)
         self.hidden = self.detail = self.bank = self.deform_values = None
         self.geometry, self.classes = [], []  # its predictions, one per supervised block and the final one
+        self.maps, self.marked = [], None  # and, with refined boxes, the maps they come from, and the last of them
 
     @classmethod
     def of(cls, pixel_values: torch.Tensor, canvas, patch: int) -> list["_Photos"]:
@@ -833,12 +904,19 @@ class EoMTEncoder(nn.Module):
         if family == "detect":
             # Box head only; no mask head / upscale block. ``l1_weight``/``giou_weight`` are stashed on the config by
             # ``EoMTModel`` (EomtConfig has no box-weight fields).
-            self.box_head = BoxHead(config)
+            self.box_head = self.box_refiner = None
+            if getattr(config, "box_refine", False):  # the maps are made as the masks are
+                self.upscale_block, self.mask_head = ScaleBlock(config), MaskHead(config)
+                self.box_refiner = BoxRefiner(config, config.num_blocks + 2)
+            else:
+                self.box_head = BoxHead(config)
             self.weight_dict = {
                 "loss_cross_entropy": class_loss_weight,
                 "loss_bbox": float(getattr(config, "l1_weight", 5.0)),
                 "loss_giou": float(getattr(config, "giou_weight", 2.0)),
             }
+            if self.box_refiner is not None:
+                self.weight_dict["loss_map"] = float(getattr(config, "map_weight", 5.0))
             self.criterion = DetectionLoss(config=config, weight_dict=self.weight_dict)
         else:
             self.upscale_block = ScaleBlock(config)
@@ -859,7 +937,7 @@ class EoMTEncoder(nn.Module):
         # R-CNN), trained on the final prediction; postprocess then scores class prob x predicted IoU. Off unless
         # ``config.quality_weight``.
         self.quality_head = None
-        if family != "detect" and float(getattr(config, "quality_weight", 0.0)) > 0:
+        if float(getattr(config, "quality_weight", 0.0)) > 0:
             h = config.hidden_size
             self.quality_head = nn.Sequential(nn.Linear(h, h), _act(config.hidden_act), nn.Linear(h, 1))
             self.weight_dict["loss_quality"] = float(config.quality_weight)
@@ -905,7 +983,7 @@ class EoMTEncoder(nn.Module):
         # state dict. Named ``detail_branch``: ``eomt.detail.*`` was an older pathway that no longer loads.
         db = getattr(config, "detail_branch", None)
         self.detail_branch = None
-        if db and family != "detect":
+        if db:
             if db.get("fine") and 2.0 not in (self.fpn_scales or ()):
                 raise ValueError("detail_branch fine=True adds to the FPN's 2x level: fpn_scales must include 2.0")
             has_fine = 2.0 in (self.fpn_scales or ())
@@ -917,9 +995,9 @@ class EoMTEncoder(nn.Module):
     # --- loss plumbing (mirrors HF get_loss_dict / get_loss) ----------------
 
     def get_loss_dict(self, masks_queries_logits, class_queries_logits, mask_labels, class_labels,
-                      pred_quality=None, ignore_masks=None, neg_weight=None, indices=None):
+                      pred_quality=None, ignore_masks=None, neg_weight=None, indices=None, maps=None):
         """Weighted loss terms of one prediction layer, and its query->target matching (``indices``: already made)."""
-        extra = {"indices": indices}
+        extra = {"indices": indices} if maps is None else {"indices": indices, "maps": maps}
         if pred_quality is not None:
             extra["pred_quality"] = pred_quality
         if self.family != "detect" and (ignore_masks is not None or neg_weight is not None):
@@ -956,7 +1034,7 @@ class EoMTEncoder(nn.Module):
         query_tokens = logits[:, :num_queries, :]
         class_logits = self.class_predictor(query_tokens)
 
-        if self.family == "detect":
+        if self.family == "detect" and self.box_head is not None:
             return self.box_head(query_tokens), class_logits
 
         num_prefix = self.embeddings.num_prefix_tokens
@@ -1082,10 +1160,13 @@ class EoMTEncoder(nn.Module):
             if sets:
                 together(self.xview[block], nq, xview_cache)
 
-        quality = []
+        quality, refined = [], is_detect and self.box_refiner is not None
         for p in shapes:
             p.hidden = self.layernorm(p.hidden)
             geom, cls = self._predict(p.hidden, p.grid, None, p.detail)
+            if refined:
+                p.maps.append(geom)
+                geom = self.box_refiner(self.config.num_blocks + 1, p.hidden[:, :nq], geom)
             p.geometry.append(geom)
             p.classes.append(cls)
             if self.quality_head is not None:
@@ -1102,9 +1183,10 @@ class EoMTEncoder(nn.Module):
             targets = geom_labels if is_detect else MaskTargets(geom_labels)
             predictions = list(zip(geom_per_layer, class_per_layer))
             matchings = match_predictions(self.criterion.matcher, predictions, targets, class_labels)
+            maps = shapes[0].maps if refined else [None] * len(predictions)
             for i, ((g, c), indices) in enumerate(zip(predictions, matchings)):
                 loss_dict, _ = self.get_loss_dict(g, c, targets, class_labels, quality_logits if i == last else None,
-                                                  ignore_masks, neg_weight, indices)
+                                                  ignore_masks, neg_weight, indices, maps[i])
                 loss = loss + self.get_loss(loss_dict)
 
         return EoMTOutput(
@@ -1139,6 +1221,8 @@ class EoMTEncoder(nn.Module):
         """Query block ``block`` on the photos ``p``: in training the prediction before it (deep supervision), the ViT
         block, with the attention masked while the annealing says so, and the queries' own sublayers."""
         is_detect, nq = self.family == "detect", self.config.num_queries
+        if is_detect and self.box_refiner is not None:
+            return self._box_block(p, block, layer, training)
         attention_mask = None
         prob = 0.0 if is_detect else self.mask_probs[block]
         if training or prob > 0:
@@ -1167,6 +1251,36 @@ class EoMTEncoder(nn.Module):
             ref = attention_centroid(looks, p.grid)
             refined = self.detail_branch.deform[block](p.hidden[:, :nq], ref, p.deform_values)
             p.hidden = torch.cat((refined, p.hidden[:, nq:]), dim=1)
+
+    def _box_block(self, p: _Photos, block: int, layer: Layer, training: bool) -> None:
+        """Query block ``block`` of the detect family with refined boxes: the ViT block and the pyramid, a prediction
+        (supervised in training), and the pixel detail sampled inside each box."""
+        nq, prob = self.config.num_queries, self.mask_probs[block]
+        if block == 0 and (training or prob > 0):  # what the queries mark before any block
+            self._box_step(p, 0, training)
+        mask = self._build_attention_mask(p.hidden, p.marked, prob, p.grid) if prob > 0 else None
+        p.hidden = layer(p.hidden, mask)
+        if self.fpn_scales:
+            p.hidden = torch.cat((self.cross_blocks[block](p.hidden[:, :nq], *p.bank), p.hidden[:, nq:]), dim=1)
+        if not training and p.deform_values is None and not any(self.mask_probs[block + 1:]):
+            return  # nothing reads this block's boxes
+        box = self._box_step(p, block + 1, training)
+        if p.deform_values is not None:
+            queries = p.hidden[:, :nq] + self.box_refiner.embed(box, p.hidden.dtype)
+            queries = self.detail_branch.deform[block](queries, box[..., :2], p.deform_values, box[..., 2:])
+            p.hidden = torch.cat((queries, p.hidden[:, nq:]), dim=1)
+
+    def _box_step(self, p: _Photos, step: int, training: bool) -> torch.Tensor:
+        """Prediction ``step`` of the boxes ``(B, Q, 4)``, its map left in ``p.marked`` for the next block's attention."""
+        tokens = self.layernorm(p.hidden)
+        maps, cls = self._predict(tokens, p.grid, INTERMEDIATE_UPSCALE_STEPS, p.detail)
+        box = self.box_refiner(step, tokens[:, :self.config.num_queries], maps)
+        if training:  # deep supervision: every query block's prediction
+            p.geometry.append(box)
+            p.classes.append(cls)
+            p.maps.append(maps)
+        p.marked = maps.detach()
+        return box.detach()
 
     def _as_batch(self, shapes: list[_Photos], hw: tuple[int, int], quality: list[torch.Tensor]):
         """The predictions of every supervised block, the quality logits and the final tokens of the whole batch, in its
@@ -1280,6 +1394,7 @@ def build_model(
     matcher: dict | None = None,
     detail_branch: dict | None = None,
     patch_size: int = PATCH_SIZE,
+    box_refine: bool = False,
 ) -> "EoMTModel":
     """Build an :class:`EoMTModel`.
 
@@ -1291,7 +1406,8 @@ def build_model(
     ``xview`` (see :data:`DEFAULT_XVIEW`) adds the cross-view sublayers that let several photos of one subject be
     predicted together, and ``matcher`` (see :data:`~eomt.matcher.DEFAULT_MATCHER`) the set matcher that links the
     instances of several photos (:class:`~eomt.matcher.SetMatcher`). ``detail_branch`` (see
-    :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`; instance only). ``patch_size``:
+    :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`). ``box_refine``: the detect
+    family's boxes refined from block to block (:class:`BoxRefiner`) instead of read once per block. ``patch_size``:
     the input pixels a token covers, which divides ``imgsz`` (21 at 966 px makes the tokens of 14 at 644 px, from a finer
     photo; pretrained weights are resized to it).
     """
@@ -1314,6 +1430,7 @@ def build_model(
         xview=xview,
         matcher=matcher,
         detail_branch=detail_branch,
+        box_refine=box_refine,
     )
 
 
@@ -1342,6 +1459,7 @@ class EoMTModel(nn.Module):
         xview: dict | None = None,
         matcher: dict | None = None,
         detail_branch: dict | None = None,
+        box_refine: bool = False,
     ):
         super().__init__()
         self.size = size
@@ -1374,12 +1492,14 @@ class EoMTModel(nn.Module):
         )
         # Settings EomtConfig has no field for, stashed on it for the encoder (which only receives the config).
         config.class_scale = float(self.loss_weights["class_scale"])
+        config.quality_weight = float(self.loss_weights["quality_weight"])
+        self.box_refine = config.box_refine = bool(box_refine) and family == "detect"
         if family == "detect":
             config.l1_weight = float(self.loss_weights["l1_weight"])
             config.giou_weight = float(self.loss_weights["giou_weight"])
+            config.map_weight = float(self.loss_weights["map_weight"])
         else:
             config.iou_aware_cls = bool(self.loss_weights["iou_aware_cls"])
-            config.quality_weight = float(self.loss_weights["quality_weight"])
             config.mal_gamma = float(self.loss_weights["mal_gamma"])
             config.near_points = float(self.loss_weights["near_points"])
         self.fpn_scales = tuple(float(s) for s in fpn_scales) if fpn_scales else None
@@ -1388,7 +1508,12 @@ class EoMTModel(nn.Module):
         self.xview_cfg = {**DEFAULT_XVIEW, **xview} if xview is not None else None  # {}: the defaults
         if self.xview_cfg:
             config.xview = self.xview_cfg
-        self.detail_cfg = {**DEFAULT_DETAIL_BRANCH, **detail_branch} if detail_branch and family != "detect" else None
+        self.detail_cfg = {**DEFAULT_DETAIL_BRANCH, **detail_branch} if detail_branch else None
+        if self.detail_cfg and family == "detect":
+            # no final mask to upscale, and the points are sampled in the boxes of the refinement
+            self.detail_cfg.update(upscale=False, deform=bool(self.detail_cfg.get("deform")) and self.box_refine)
+            if not (self.detail_cfg["deform"] or self.detail_cfg.get("fine")):
+                self.detail_cfg = None  # nothing would read it
         if self.detail_cfg:
             config.detail_branch = self.detail_cfg
         self.config = config
@@ -1489,6 +1614,8 @@ class EoMTModel(nn.Module):
         training = out.loss is not None
         if self.family == "detect":
             result = {"pred_boxes": out.pred_boxes, "class_queries_logits": out.class_queries_logits}
+            if out.quality_logits is not None:
+                result["quality_logits"] = out.quality_logits
         else:
             result = {"masks_queries_logits": out.masks_queries_logits, "class_queries_logits": out.class_queries_logits}
             if out.quality_logits is not None:

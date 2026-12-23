@@ -138,10 +138,10 @@ def masks_to_original(mask_logits: torch.Tensor, orig_h: int, orig_w: int, prepr
 def boxes_to_original(
     boxes_cxcywh: torch.Tensor, orig_h: int, orig_w: int, preprocess_meta: dict | None
 ) -> torch.Tensor:
-    """Map normalized ``cxcywh`` box preds (square input space) to ``xyxy`` original pixels.
+    """Map normalized ``cxcywh`` box preds (of the model's input) to ``xyxy`` original pixels.
 
     Inverts :func:`eomt.preprocess.preprocess_numpy` exactly as :func:`_masks_to_original`
-    does for masks: for **letterbox** the boxes are scaled to the square canvas, then the
+    does for masks: for **letterbox** the boxes are scaled to the input's pixels, then the
     top-left content region is rescaled to the original size (padding is bottom/right, so
     box origins need no shift); for **stretch** the normalized coords map straight onto the
     original dimensions.
@@ -152,7 +152,8 @@ def boxes_to_original(
     if preprocess_meta and preprocess_meta.get("letterbox"):
         size = int(preprocess_meta["input_size"])
         ch, cw = (int(v) for v in preprocess_meta["content_hw"])
-        xyxy *= size  # -> square-canvas pixels
+        ih, iw = preprocess_meta.get("canvas_hw") or (size, size)  # the model's input: the square, or a photo's own
+        xyxy *= xyxy.new_tensor([iw, ih, iw, ih])  # -> its pixels
         xyxy[:, [0, 2]] *= orig_w / cw
         xyxy[:, [1, 3]] *= orig_h / ch
     else:
@@ -171,17 +172,20 @@ def postprocess_detection(
     max_det: int = 100,
     preprocess_meta: dict | None = None,
     aux_scopes: dict | None = None,
+    score: str = "quality",
 ) -> dict:
     """Convert raw EoMT **detection** output to the canonical instance dict (no masks).
 
     Args:
         output: ``{"pred_boxes": (1, Q, 4) normalized cxcywh,
-                   "class_queries_logits": (1, Q, C+1)}``.
-        conf_thres: minimum class confidence to keep a query.
+                   "class_queries_logits": (1, Q, C+1)}``, and ``"quality_logits": (1, Q)`` with a box-quality head.
+        conf_thres: minimum score to keep a query.
         original_size: ``(width, height)`` of the source image.
         max_det: cap on returned detections; they are returned highest score first.
         preprocess_meta: letterbox/stretch metadata from
             :func:`eomt.preprocess.preprocess_numpy` (used to map boxes back).
+        score: ``"quality"``, the class probability times the predicted box IoU (the class probability for a model
+            without the box-quality head); ``"class"`` and ``"presence"``, the class probability.
 
     Returns:
         ``{"num_detections", "boxes": (N,4) xyxy original px, "scores": (N,),
@@ -196,8 +200,8 @@ def postprocess_detection(
     aux_logits = output.get("aux_queries_logits")
     aux_values = output.get("aux_queries_values")
 
-    scores_all = class_logits.softmax(dim=-1)[:, :-1]  # drop null class -> (Q, C)
-    scores, classes = scores_all.max(dim=-1)  # (Q,)
+    quality = output.get("quality_logits")
+    scores, classes = query_scores(class_logits, None, None if quality is None else quality[0], score=score)
 
     orig_w, orig_h = original_size
     sel = (scores >= conf_thres).nonzero(as_tuple=True)[0]
@@ -240,7 +244,7 @@ def is_iou_aware(model) -> bool:
 def query_scores(class_logits, mask_logits, quality_logits, mask_thresh: float = 0.5, score: str = "quality",
                  iou_aware: bool = False):
     """Per-query ``(scores, classes)`` ``(Q,)`` of one image, from ``class_logits`` ``(Q, C+1)``, ``mask_logits``
-    ``(Q, h, w)`` and ``quality_logits`` ``(Q,)`` or None. ``score`` (:data:`eomt.config.SCORES`): ``"quality"``, the
+    ``(Q, h, w)`` (None: boxes, whose quality without a head for it is 1) and ``quality_logits`` ``(Q,)`` or None. ``score`` (:data:`eomt.config.SCORES`): ``"quality"``, the
     best non-background class probability times the mask score; ``"class"``, that probability alone; ``"presence"``,
     how likely the object is there whatever its mask: ``2p / (1 + q)`` (at most 1) for a model trained with the class
     target ``(1 + mask IoU) / 2`` (``iou_aware``, :func:`is_iou_aware`) that predicts that IoU (``q``), the class
@@ -260,6 +264,8 @@ def query_scores(class_logits, mask_logits, quality_logits, mask_thresh: float =
     # mask-quality head weights it by the predicted mask IoU instead (Mask Scoring R-CNN).
     if quality_logits is not None:
         mask_scores = quality_logits.float().sigmoid()
+    elif mask_logits is None:
+        return cls_scores, classes
     else:
         mask_prob = mask_logits.float().sigmoid()  # (Q, h, w)
         binar = mask_prob > mask_thresh
