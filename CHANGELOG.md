@@ -30,7 +30,12 @@ less. Everything else computes what it did.
   - `tracker(live=8)`: no frame waits for the model, which looks 8 times a second in a thread of its own; what it says of a
     frame is brought to the one on the screen. A 720p frame comes back in 5 ms with one or two marks on it, and in 12 ms with 12
     to 15 large objects, also while the GPU is busy. It turns `steady` on.
-  - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
+  - `one_place`: finds in the same place are one object, also when they say different classes, and its class is what all its
+    frames say, so that a model that doubts between two classes does not have a thing twice. On with masks: of 100 objects
+    found, those listed again went 107 -> 59 with a model of small marks and 23 -> 11 with one of large objects, and the F1 of
+    the list 45.2 -> 53.0 and 83.5 -> 87.4 %. Off with boxes, which neighbours share.
+  - Of two finds that overlap by `same_iou` (0.5; without `one_place`, 0.7 and of the same class), one stays, and the query of
+    the other forgets.
   - A model with TensorRT engines (`compile()`) runs a video by them: 63 -> 34 ms a frame with an L on an RTX 3090 (720p, 14
     objects a frame), unless it uses a memory of the frame before.
   - `memory`: a model trained on video remembers the frame before only with `window=1` (`True` / `False`: always / never).

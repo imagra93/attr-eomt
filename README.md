@@ -602,10 +602,26 @@ result = tracker(frame)                                 # tracker.reset() before
 ```
 
 **Who is who** comes from the model itself. What an object's query ends a frame as, the embedding that the class and
-attribute heads read, is the object's mark: each find goes to the object of its class that is most like it, in its embedding
-and its attributes, and that lies where it was a moment ago. So an object that something hid, or that left the frame, is the
-same one when it comes back (`max_gap`: for how many frames; by default, the whole video). Of two finds of a class on the same
-thing only one stays (`same_iou`).
+attribute heads read, is the object's mark: each find goes to the object that is most like it, in its embedding, its class and
+its attributes, and that lies where it was a moment ago. So an object that something hid, or that left the frame, is the
+same one when it comes back (`max_gap`: for how many frames; by default, the whole video).
+
+**One object in a place** (`one_place`). A model that doubts between two classes gives two masks of one thing, or one class now
+and another later, and the video would have it twice. So the masks that overlap by half (`same_iou`) are one object whatever
+their classes, one inside another of its class and attributes is a part of it, a find goes on with the object that lay there,
+and the class of an object is what all its frames say.
+In 27 s of a camera that goes up to one thing, stays, goes to another and comes back to the first (clips made of held-out photos,
+8 looks a second, `conf_thres: 0.5`, with the `steady` below):
+
+| | repeated in the list, for each 100 found | F1 of the list | F1 by frame |
+|---|---|---|---|
+| Small marks, 93 clips | 107 -> 59 | 45.2 -> 53.0 | 67.7 -> 71.5 |
+| Large objects, 27 clips | 23 -> 11 | 83.5 -> 87.4 | 89.1 -> 90.8 |
+
+In ten videos taken with a phone, the looks that show two marks in one place went from 7.6 to 0.2 %. It is on with masks
+(`one_place=False`: two classes in a place are two objects). With boxes it is off, because two things side by side can share most
+of their boxes: with the boxes of those large objects it lost 5 points of recall by frame. `one_place=True` turns it on, and
+for small marks it gave as much as with masks.
 
 **What is shown** is what the frames say together. The score of an object is the mean of its last 8 (`window`), a frame that
 missed it counts as 0 (unless it had left, for half a window or more), and it is shown while that reaches `conf_thres`. A dip

@@ -304,6 +304,65 @@ def test_of_two_queries_on_the_same_object_the_newer_lets_go():
     assert both.take([2, 4], [0, 0], torch.stack([one, one]), torch.stack([a, b]), memory) == ([0, 1], [0, 1])
 
 
+@pytest.mark.parametrize("boxes", [False, True])
+def test_one_object_in_a_place(boxes):
+    """The finds that lie on each other are one object, whatever class each says; its class is what they say together."""
+    def shapes(*xyxy):
+        return torch.tensor(xyxy, dtype=torch.float32) if boxes else torch.stack([_mask(*b) for b in xyxy])
+
+    one, near, inside, far = (1, 1, 11, 11), (2, 1, 12, 11), (3, 3, 8, 11), (13, 13, 19, 19)
+    like, other = torch.tensor([1.0, 0, 0]), torch.tensor([0, 1.0, 0])
+
+    def take(o, finds, attrs=None):
+        """``finds``: a place, a class and a score each, the best first."""
+        return o.take(list(range(len(finds))), [c for _, c, _ in finds], shapes(*(b for b, *_ in finds)), torch.stack([like] * len(finds)),
+                      attrs=attrs, scores=[s for *_, s in finds], sure=0.5)
+
+    o = _Objects(window=8, same_iou=0.5, one_place=True)
+    assert take(o, [(one, 0, 0.9), (near, 1, 0.8)]) == ([0], [0]) and o.objects[0].votes == {0: 0.9, 1: 0.8}
+    assert take(o, [(near, 1, 0.6)])[1] == [0] and o.objects[0].cls == 1  # 1.4 to 0.9
+    assert take(o, [(one, 2, 0.6)])[1] == [0] and o.objects[0].cls == 1  # one it had never said, in its place
+    assert take(o, [(far, 3, 0.6)])[1] == [1]  # as much like it, but it is elsewhere and says what it never did
+    # a part of another one: of its class and attributes only
+    side = {"side": torch.tensor([[0.9, 0.1], [0.8, 0.2]])}
+    assert take(_Objects(same_iou=0.5, one_place=True), [(one, 0, 0.9), (inside, 0, 0.8)], side) == ([0], [0])
+    assert take(_Objects(same_iou=0.5, one_place=True), [(one, 0, 0.9), (inside, 1, 0.8)], side)[1] == [0, 1]
+    side["side"] = torch.tensor([[0.9, 0.1], [0.2, 0.8]])
+    assert take(_Objects(same_iou=0.5, one_place=True), [(one, 0, 0.9), (inside, 0, 0.8)], side)[1] == [0, 1]
+    # without it, two classes are two objects, now and in the next frame
+    o = _Objects(window=8, same_iou=0.5)
+    assert take(o, [(one, 0, 0.9), (near, 1, 0.8)])[1] == [0, 1] and take(o, [(one, 2, 0.6)])[1] == [2]
+    assert take(_Objects(same_iou=1.0, one_place=True), [(one, 0, 0.9), (one, 0, 0.8)])[1] == [0, 1]
+    # with a memory, the query that has held it stays, and the other one forgets
+    o, memory = _Objects(same_iou=0.5, one_place=True), torch.ones(1, 3, 4)
+    o.take([2], [0], shapes(one), like[None], memory)
+    assert o.take([1, 2], [1, 0], shapes(one, near), torch.stack([other, like]), memory) == ([1], [0])
+    assert o.memory[0].any(-1).tolist() == [True, False, True]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_the_class_and_the_attributes_of_a_result_are_the_objects(family, monkeypatch):
+    spec = AuxHeadSpec("side", 2, {0: "l", 1: "r"}, applies_to=frozenset({0}))  # an attribute of class 0 alone
+    m = _model(family, propagate=False, names={0: "a", 1: "b"}, aux_heads=[spec])
+    said = iter([(0, 0.9), (1, 0.6), (1, 0.8)])
+
+    def look(self, frame):
+        c, score = next(said)
+        side = torch.tensor([[0.9, 0.1]]) if c == 0 else torch.zeros(1, 2)
+        r = {**_marks((40, 30, 80, 60), family == "detect", True), "classes": torch.tensor([c]), "scores": torch.tensor([score]),
+             "aux": {"side": {"ids": torch.tensor([0 if c == 0 else -1]), "probs": side}}}
+        return r, *self._objects.take([0], [c], r["boxes" if family == "detect" else "masks"], torch.eye(4)[:1], None, {"side": side}, [score], 0.5)
+
+    monkeypatch.setattr(Tracker, "_look", look)
+    t = Tracker(m, conf_thres=0.5, one_place=True)
+    out = [t(np.zeros((90, 160, 3), np.uint8)) for _ in range(3)]
+    assert [r["track_ids"].tolist() for r in out] == [[0]] * 3
+    assert [r["classes"].tolist() for r in out] == [[0], [0], [1]]  # 0.9 to 0.6, and then 0.9 to 1.4
+    assert [r["aux"]["side"]["ids"].tolist() for r in out] == [[0], [0], [-1]] and not out[2]["aux"]["side"]["probs"].any()
+    row, = t.inventory()
+    assert (row["name"], row["aux"]) == ("b", {})
+
+
 def test_an_object_is_shown_by_what_its_frames_say_together():
     here, mark = _mask(1, 1, 8, 8)[None], torch.ones(1, 3)
     objects = _Objects(window=4)

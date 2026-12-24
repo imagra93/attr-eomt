@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
 from torch.utils.data import DataLoader
+from torchvision.ops import box_area
 
 from .._log import LOG
 from ..box_loss import box_cxcywh_to_xyxy
@@ -46,6 +47,10 @@ from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _sha
 #: goes first, by up to ``_KNOWN``: a find that was double for a moment stays who it was. The choice is flat around these: 0.4
 #: to 0.6 of ``_ALIKE``, 0 to 1 of ``_THERE`` and 0.1 to 0.4 of ``_KNOWN`` give the same.
 _ALIKE, _AGREE, _THERE, _RECENT, _KNOWN = 0.5, 0.5, 0.3, 30, 0.2
+#: ``one_place``: a find that lies on an object by this IoU may be it whatever its class, and counts ``_ON`` more like it; one
+#: elsewhere, if the object has this share of its votes for that class. And of two finds of a frame of the same class and
+#: attributes, one that lies by ``_INSIDE`` of it in the other is a part of it.
+_PLACE, _ON, _CLAIM, _INSIDE = 0.3, 0.3, 0.2, 0.6
 #: What each frame leaves of an object's embedding of before.
 _FADE = 0.9
 #: With a ``window``, the finds over this share of ``conf_thres`` count for the score of an object, though they show nothing.
@@ -66,12 +71,13 @@ _LIES, _SMALL = 0.3, 0.1
 
 @dataclass
 class _Object:
-    """An object of a video: its class, the running sum of its embeddings, per attribute the sum of the logarithms of its
-    probabilities and their number, the frames it was seen in, the last of them and where it was there; its scores of late (0
-    where a frame missed it) and the sum and number of all of them; and, once it was shown, its number, the first frame that
-    did, how many did and the frame of its best score."""
+    """An object of a video: its class, that of most of its ``votes`` (its scores by the class they said); the running sum of its
+    embeddings, per attribute the sum of the logarithms of its probabilities and their number, the frames it was seen in, the
+    last of them and where it was there; its scores of late (0 where a frame missed it) and the sum and number of all of them;
+    and, once it was shown, its number, the first frame that did, how many did and the frame of its best score."""
 
     cls: int
+    votes: dict[int, float] = field(default_factory=dict)
     embed: np.ndarray | float = 0.0
     attrs: dict = field(default_factory=dict)
     seen: int = 0
@@ -84,7 +90,8 @@ class _Object:
     shown: int = 0
     best: tuple[float, int] = (-1.0, -1)
 
-    def add(self, frame: int, shape: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray], score: float, window: int) -> None:
+    def add(self, frame: int, shape: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray], score: float, window: int,
+            votes: list[tuple[int, float]]) -> None:
         """Seen again. The frames that missed it count as a score of 0: it blinks, or it is not there at all. From half a
         window of them on, it had left, and they say nothing of it."""
         missed = frame - self.last - 1 if self.seen else 0
@@ -92,6 +99,9 @@ class _Object:
         self.scores = [*self.scores, *[0.0] * missed, score][-window:]
         self.total = self.total[0] + score, self.total[1] + missed + 1
         self.best = max(self.best, (score, frame), key=lambda b: b[0])
+        for c, s in votes:
+            self.votes[c] = self.votes.get(c, 0.0) + s
+        self.cls = max(self.votes, key=self.votes.get)
         self.embed = _FADE * self.embed + embed
         for name, p in attrs.items():
             if p.any():  # zeros: not an attribute of its class
@@ -130,10 +140,14 @@ class _Objects:
     ``same_iou`` or more, only that of the query that has held something for longest stays (then the best score), and the
     other queries forget: they look at the next frame as at a photo.
 
+    ``one_place``: there is one object in a place. Finds that overlap so are one whatever their classes (without a memory, the
+    best score stays), and one that lies inside another of its class and attributes is a part of it; a find goes on with the
+    object that lies there, also if it says another class; and the class of an object is what all its finds say, by their scores.
+
     ``window``: over how many frames the score of an object is taken (:meth:`_Object.score`)."""
 
-    def __init__(self, max_gap: int | None = None, same_iou: float = 0.7, window: int = 1):
-        self.max_gap, self.same_iou, self.window = max_gap, same_iou, window
+    def __init__(self, max_gap: int | None = None, same_iou: float = 0.7, window: int = 1, one_place: bool = False):
+        self.max_gap, self.same_iou, self.window, self.one_place = max_gap, same_iou, window, one_place
         self.frame, self.memory, self.numbers = 0, None, 0
         self.objects: list[_Object] = []
         self._known: list[int] = []  # those a find may be
@@ -151,7 +165,8 @@ class _Objects:
             shapes = shapes[:, ::step, ::step]
         self._forget()
         scores = [1.0] * len(queries) if scores is None else scores
-        keep = self._once(queries, classes, shapes, [x >= sure for x in scores])
+        attrs = {name: p.float().cpu().numpy() for name, p in (attrs or {}).items()}
+        keep, stands = self._once(queries, classes, shapes, [x >= sure for x in scores], attrs, memory is not None)
         now = {q: (self._since[q][0] if self._lately(q) else self.frame, self.frame) for q in (queries[k] for k in keep)}
         copies = [q for q in queries if q not in now]
         self._since = {**{q: v for q, v in self._since.items() if self._lately(q) and q not in copies}, **now}
@@ -160,11 +175,8 @@ class _Objects:
             memory[0, copies] = 0
         self.memory = memory
 
-        def of(x: torch.Tensor) -> np.ndarray:
-            return x[torch.tensor(keep, dtype=torch.long, device=x.device)].float().cpu().numpy()
-
-        embed, attrs = _unit(of(embed)), {name: of(p) for name, p in (attrs or {}).items()}
-        shapes = shapes[torch.tensor(keep, dtype=torch.long, device=shapes.device)]
+        embed = _unit(embed[torch.tensor(keep, dtype=torch.long, device=embed.device)].float().cpu().numpy())
+        shapes, attrs = shapes[torch.tensor(keep, dtype=torch.long, device=shapes.device)], {n: p[keep] for n, p in attrs.items()}
         who = [-1] * len(keep)
         for these in ([k for k, i in enumerate(keep) if (scores[i] >= sure) is first] for first in (True, False)):
             if these:
@@ -178,7 +190,7 @@ class _Objects:
                 self.objects.append(_Object(classes[keep[k]]))
                 self._known.append(i)
             self.objects[i].add(self.frame, shapes[k], embed[k], {name: p[k] for name, p in attrs.items()}, scores[keep[k]],
-                                self.window)
+                                self.window, [(classes[j], scores[j]) for j in stands[keep[k]]])
         self.frame += 1
         return keep, who
 
@@ -241,16 +253,29 @@ class _Objects:
     def _lately(self, query: int) -> bool:
         return query in self._since and self.frame - self._since[query][1] <= _RECENT
 
-    def _once(self, queries: list[int], classes: list[int], shapes: torch.Tensor, sure: list[bool]) -> list[int]:
-        """The places of the finds without those that repeat another one."""
-        if self.same_iou >= 1 or len(set(classes)) == len(classes):
-            return list(range(len(queries)))
-        iou, since = _shape_iou(shapes, shapes), [self._since[q][0] if self._lately(q) else self.frame for q in queries]
-        keep: list[int] = []
-        for k in sorted(range(len(queries)), key=lambda k: (not sure[k], since[k])):
-            if not any(classes[k] == classes[j] and iou[k, j] >= self.same_iou for j in keep):
-                keep.append(k)
-        return sorted(keep)
+    def _once(self, queries: list[int], classes: list[int], shapes: torch.Tensor, sure: list[bool],
+              attrs: dict[str, np.ndarray], remembers: bool) -> tuple[list[int], dict[int, list[int]]]:
+        """The places of the finds without those that repeat another one, and for each, the ones it stands for, itself first."""
+        n = len(queries)
+        if n < 2 or self.same_iou >= 1 or not self.one_place and len(set(classes)) == n:
+            return list(range(n)), {k: [k] for k in range(n)}
+        iou = _shape_iou(shapes, shapes)
+        same = np.array(classes)[:, None] == np.array(classes)[None]
+        if self.one_place:
+            size = _areas(shapes)
+            inside = iou / (1 + iou) * (size[:, None] + size[None]) / np.maximum(np.minimum(size[:, None], size[None]), 1e-6)
+            for p in attrs.values():  # a row of zeros: it has none, which is a value too
+                value = np.where(p.any(1), p.argmax(1), -1)
+                same = same & (value[:, None] == value[None])
+            twins = (iou >= self.same_iou) | same & (inside >= _INSIDE)
+        else:
+            twins = same & (iou >= self.same_iou)
+        since = [self._since[q][0] if self._lately(q) else self.frame for q in queries]
+        stands: dict[int, list[int]] = {}
+        for k in sorted(range(n), key=lambda k: (not sure[k], 0 if self.one_place and not remembers else since[k])):
+            j = next((j for j in stands if twins[k, j]), k)
+            stands.setdefault(j, []).append(k)
+        return sorted(stands), stands
 
     def _who(self, classes: list[int], shapes: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray],
              taken: set[int]) -> list[int]:
@@ -264,9 +289,16 @@ class _Objects:
         for name, p in attrs.items():
             like = like * _agreement(p, np.stack([o.attribute(name, p.shape[1]) for o in objects])) ** _AGREE
         near = [j for j, o in enumerate(objects) if o.shape is not None and o.shape.shape == shapes.shape[1:]]
+        lies = np.zeros(like.shape)
         if near:
-            like[:, near] += _THERE * _shape_iou(shapes, torch.stack([objects[j].shape for j in near]))
-        like[np.array(classes)[:, None] != np.array([o.cls for o in objects])[None]] = -1.0
+            lies[:, near] = _shape_iou(shapes, torch.stack([objects[j].shape for j in near]))
+        like = like + _THERE * lies
+        if self.one_place:
+            here = lies >= _PLACE
+            claims = np.array([[o.votes.get(c, 0.0) >= _CLAIM * sum(o.votes.values()) for o in objects] for c in classes])
+            like = np.where(here | claims, like + _ON * here, -1.0)
+        else:
+            like[np.array(classes)[:, None] != np.array([o.cls for o in objects])[None]] = -1.0
         seen = np.array([o.seen for o in objects], float)
         for k, j in zip(*linear_sum_assignment(-(like + _KNOWN * seen / (seen + 5)))):
             if like[k, j] >= _ALIKE:
@@ -277,6 +309,13 @@ class _Objects:
 def _unit(x: np.ndarray) -> np.ndarray:
     """The rows of ``x`` with length 1."""
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+
+
+def _areas(shapes: torch.Tensor) -> np.ndarray:
+    """Of masks ``(N, H, W)``, their pixels; of ``xyxy`` boxes ``(N, 4)``, their areas."""
+    if shapes.dim() == 2:
+        return box_area(shapes.float()).cpu().numpy()
+    return shapes.flatten(1).sum(1).float().cpu().numpy()
 
 
 def _agreement(p: np.ndarray, q: np.ndarray) -> np.ndarray:
@@ -302,8 +341,16 @@ class Tracker:
     another frame if the first was not sure (at 0.5: it scored under 0.75). A frame that misses it counts as 0, but not once it
     has been away for half a window. 1: each frame's own score. :meth:`inventory`: the objects of the video, once each.
 
-    ``max_gap``: the frames an object can be away and still be the same one (None: the whole video). ``same_iou``: two finds of
-    a class with that IoU are one object, and only one stays (1: both do). ``average``: the categorical attributes (``aux``)
+    ``one_place``: in a place there is one object. A model that doubts between two classes, or between one mark and two, gives
+    several finds of one thing, and says one class now and another then: the finds that overlap by ``same_iou`` are one, whatever
+    their classes; one that lies inside another of its class and attributes is a part of it; a find goes on with the object that
+    lay there, also if it says another class; and ``classes`` is what all the finds of the object say, by their scores. False: an
+    object is of one class, and two classes in a place are two objects. None (the default): for masks, and not for boxes, where
+    a thing and another one in front of it share most of theirs.
+
+    ``max_gap``: the frames an object can be away and still be the same one (None: the whole video). ``same_iou``: two finds
+    with that IoU, of any class with ``one_place`` (0.5 by default) and of the same one without it (0.7), are one object, and
+    only one stays (1: all do). ``average``: the categorical attributes (``aux``)
     are the object's, by all the frames it was seen in so far (False: this frame's alone); the regressed ones are always the
     frame's.
 
@@ -329,12 +376,14 @@ class Tracker:
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
-                 same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None,
-                 on: Tracker | None = None, steady: bool = False, live: float | None = None):
+                 same_iou: float | None = None, average: bool = True, window: int = 8, memory: bool | None = None,
+                 on: Tracker | None = None, steady: bool = False, live: float | None = None, one_place: bool | None = None):
         if window < 1:
             raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
             raise ValueError(f"max_gap={max_gap}: a number of frames, 1 or more, or None")
+        one_place = getattr(model, "family", "instance") != "detect" if one_place is None else bool(one_place)
+        same_iou = (0.5 if one_place else 0.7) if same_iou is None else same_iou
         if not 0 < same_iou <= 1:
             raise ValueError(f"same_iou={same_iou}: an IoU, over 0 and up to 1 (off)")
         if live is not None and (isinstance(live, bool) or not live > 0):
@@ -343,7 +392,7 @@ class Tracker:
         if memory and not has:
             raise ValueError("memory=True: this model has no memory of the frame before: train it on video first (mode='video')")
         self.model, self.max_gap, self.same_iou = model.eval(), max_gap, float(same_iou)
-        self.average, self.window = bool(average), int(window)
+        self.average, self.window, self.one_place, self._scopes = bool(average), int(window), one_place, _aux_scopes(model)
         self.remembers = has and (int(window) == 1 if memory is None else bool(memory))
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
@@ -357,7 +406,7 @@ class Tracker:
         if self._job is not None:
             wait([self._job[0]])
         self._job, self._due = None, -math.inf  # and from when on there can be another
-        self._objects = _Objects(self.max_gap, self.same_iou, self.window)
+        self._objects = _Objects(self.max_gap, self.same_iou, self.window, self.one_place)
         self._votes: dict[int, dict[int, float]] = {}  # object -> what it may lie on (a place in on's objects) -> how much
         self._steady = Steady() if self.steady else None
         self._rows: dict[int, dict] = {}  # what is on, by the last look (steady): object -> its row when it was last found
@@ -395,7 +444,7 @@ class Tracker:
         """What the object ``i`` is, by all its frames."""
         o, names, aux = self._objects.objects[i], self.model.names, {}
         for spec in self.model.aux_specs:
-            if spec.name in o.attrs:
+            if spec.name in o.attrs and (spec.applies_to is None or o.cls in spec.applies_to):
                 p = o.attribute(spec.name, len(o.attrs[spec.name]) - 1)
                 aux[spec.name] = ((spec.names or {}).get(int(p.argmax()), int(p.argmax())), float(p.max()))
         return {"track_id": o.number, "class": o.cls, "name": names[o.cls] if names else str(o.cls), "aux": aux}
@@ -557,9 +606,13 @@ class Tracker:
         result["scores"] = torch.tensor(scores, dtype=result["scores"].dtype)
         result["track_ids"], result["frame"] = torch.tensor(numbers, dtype=torch.long), at
         result["num_detections"] = len(who)
+        classes = [self._objects.objects[i].cls for i in who]
+        result["classes"] = torch.tensor(classes, dtype=result["classes"].dtype)
         for name, said in (result.get("aux") or {}).items() if self.average and who else ():
             probs = torch.from_numpy(self._objects.attributes(who, name, said["probs"].shape[1])).to(said["probs"].dtype)
-            said["probs"], said["ids"] = probs, torch.where(said["ids"] < 0, said["ids"], probs.argmax(-1))
+            if name in self._scopes:
+                probs[[c not in self._scopes[name] for c in classes]] = 0
+            said["probs"], said["ids"] = probs, torch.where(probs.any(-1), probs.argmax(-1), -1)
         if self.on is not None:
             result["on"] = [self.lies_on(i) for i in who]
         return result
