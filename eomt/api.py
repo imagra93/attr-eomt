@@ -433,7 +433,7 @@ class EoMT:
               imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None, same_iou: float | None = None,
               average: bool = True, window: int = 8, memory: bool | None = None, whole: bool = False,
               on: EoMT | None = None, steady: bool = False, every: int = 1, fps: float | None = None,
-              one_place: bool | None = None, context: bool = False, by_place: Collection[str] = (), **draw):
+              one_place: bool | None = None, context: bool = False, by_place: Collection[str] = (), wide: bool = False, **draw):
         """Follow the objects of a video: one result a frame as they are asked for, as :meth:`predict`'s and with
         ``track_ids``, who each object is: the same number in every frame that shows it, also after something hid it
         (:func:`eomt.engine.video.track`). In the end, ``.inventory()`` of what this returns: the objects of the video, one row
@@ -458,7 +458,8 @@ class EoMT:
         the model looks at one frame out of N, and the others show what it said, where it is there. ``context``: the model sees
         each frame with the features of the last ones, carried by the same motion, and changes its mind less. ``by_place``: the attributes
         (and ``"class"``) that are of the place an object is in, such as its side: they are what all the frames have said of that
-        place, so that a close-up keeps what showed from afar. ``conf_thres`` /
+        place, so that a close-up keeps what showed from afar. ``wide``, for a model that takes several photos of one thing
+        (``xview``): each frame goes with one seen before, taken from farther, that shows its place. ``conf_thres`` /
         ``max_det`` / ``mask_thresh`` / ``score`` / ``imgsz`` as in :meth:`predict`; ``draw`` options: ``alpha``,
         ``show_scores``."""
         from .engine.video import track as _track
@@ -466,7 +467,7 @@ class EoMT:
         return _track(self.model, source, plot=plot, save=save, fps=fps, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp,
                       max_gap=max_gap, same_iou=same_iou, average=average, window=window, memory=memory, whole=whole,
                       on=on.tracker() if isinstance(on, EoMT) else on, steady=steady, every=every, one_place=one_place,
-                      context=context, by_place=by_place,
+                      context=context, by_place=by_place, wide=wide,
                       **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score),
                       **draw)
 
@@ -474,7 +475,7 @@ class EoMT:
                 score: str | None = None, imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
                 same_iou: float | None = None, average: bool = True, window: int = 8, memory: bool | None = None,
                 on: EoMT | None = None, steady: bool = False, live: float | None = None, one_place: bool | None = None,
-                context: bool = False, by_place: Collection[str] = ()):
+                context: bool = False, by_place: Collection[str] = (), wide: bool = False):
         """:meth:`track` a frame at a time, for a camera: ``t = model.tracker(); result = t(frame)``, and ``t.reset()``
         before another video; ``t.inventory()``: the objects so far (:class:`eomt.engine.video.Tracker`). One for each video that
         runs at once. With ``steady``, ``t(frame, look=False)`` gives a frame without the model, in a few ms: what the last one
@@ -484,7 +485,7 @@ class EoMT:
 
         return Tracker(self.model, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, max_gap=max_gap, same_iou=same_iou,
                        average=average, window=window, memory=memory, on=on.tracker() if isinstance(on, EoMT) else on,
-                       steady=steady, live=live, one_place=one_place, context=context, by_place=by_place,
+                       steady=steady, live=live, one_place=one_place, context=context, by_place=by_place, wide=wide,
                        **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score))
 
     # ------------------------------------------------------------------ match

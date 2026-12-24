@@ -763,6 +763,29 @@ the mark, and its neighbours would only mislead it (named too, it was wrong more
 one photo the picture moves as a flat one does: around a real thing the flow is sure of less, and what it is not sure of counts half
 at each frame.
 
+**A close-up, with the photo from before that shows where it is.** A model with cross-view layers (`xview`) reads several photos of one
+thing together. With `wide=True` a video gives it that: each frame goes with one from before, taken from farther, that shows this place
+and what is around it. The optical flow says which: from a look to the next the picture shifts, turns and zooms, and so where in each
+photo kept the present one lies. That photo does not run again: what it left for the others (the keys and values of its cross-view
+layers) was kept when it was seen.
+
+```python
+tracker = model.tracker(live=8, wide=True, by_place=["class", "side"])
+```
+
+The same 93 clips, with a model of small marks that takes several photos. Of 100 marks in view, a look at a time, at 0.5:
+
+| | shown | shown with everything right (place, part, side, end, kind) | near: the same | go off by the next look | change what they say |
+|---|---|---|---|---|---|
+| each look alone | 76.5 | 51.4 | 47.6 | 3.1 | 11.6 |
+| `tracker(steady=True)` | 76.0 | 57.7 | 57.5 | 1.7 | 1.6 |
+| and `by_place` | 76.0 | 60.6 | 61.2 | 1.7 | 1.0 |
+| and `wide` | 77.5 | **63.2** [+8.5, +15.1] | **64.0** [+11.6, +20.7] | 1.7 [-2.0, -0.9] | **0.8** [-12.6, -9.0] |
+
+(In brackets, the 95 % interval of the difference with the first row.) The marks on nothing stay at 0.3 a look. So it says better what
+it finds, and hardly finds more. On an RTX 3090 a look takes 51 ms instead of 50 (both photos anew: 96), and each photo kept 38 MB
+of the GPU at 644 px, up to 6 of them for each tracker. It runs in PyTorch, not by the TensorRT engines.
+
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
 takes that to 26 and 34 ms: 39 and 29 frames a second. A model that uses its memory (below) runs in PyTorch.

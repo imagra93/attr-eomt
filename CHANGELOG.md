@@ -38,6 +38,12 @@ less. Everything else computes what it did.
     flow (it needs OpenCV): a close-up keeps what showed from afar. In clips of 27 s that go up to a mark and stay, the marks
     listed with a wrong part, side or end of the thing went 21.9 -> 17.2 % (boxes: 17.1). What is found and followed does not
     change, and it takes 0.5 ms a frame. Off by default: which attributes are of the place, only the user knows.
+  - `wide=True`, for a model with cross-view layers (`xview`): each frame goes with one from before that was taken from farther
+    and shows its place, chosen by the optical flow (it needs OpenCV). In the same clips, of the marks in view near, those shown
+    with everything right (part, side, end, kind) go 47.6 -> 57.5 % with a steady tracker, 61.2 with `by_place` and 64.0 with
+    both; and those that change what they say from a look to the next, 11.6 -> 0.8 %. 2 ms a look, and 38 MB of the GPU for each
+    photo kept at 644 px, 6 at most. Off by default. Underneath, a photo can be kept for others: `model(x, keep=True)["kept"]`,
+    and `model(y, beside=[kept])` reads it without running it again.
   - `one_place`: finds in the same place are one object, also when they say different classes, and its class is what all its
     frames say, so that a model that doubts between two classes does not have a thing twice. On with masks: of 100 objects
     found, those listed again went 107 -> 16 with a model of small marks and 23 -> 8 with one of large objects, and the F1 of

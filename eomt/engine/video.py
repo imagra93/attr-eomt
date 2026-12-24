@@ -41,6 +41,7 @@ from .distributed import shard, sum_over_processes
 from .predict import _amp_dtype, _aux_scopes, _forward, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
 from .steady import Steady, _cv2, _Motion, gray_of, shapes_of
 from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _shape_iou, binarize_gt, encode_masks
+from .views import Views
 
 
 #: How the finds of a frame are given to the objects of a video (:class:`_Objects`). How alike the embeddings are counts most;
@@ -573,15 +574,20 @@ class Tracker:
     they said it of: near, where a mark fills the frame, what was seen from afar still counts, and most. What is found, what is
     shown and which number it has do not change.
 
+    ``wide``: for a model that takes several photos of one thing (``xview``): each frame goes with one from before that was taken
+    from farther and shows this place and what is around it, if there is one (:class:`~eomt.engine.views.Views`; it needs
+    OpenCV). That one is not looked at again: what it left for the others was kept. So a close-up is seen as in a set of two
+    photos, for hardly more than alone.
+
     The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
-    TensorRT engines, but not while it remembers or has a ``context``: they are of photos, and there it runs in PyTorch (or
-    ``compile("torch")``)."""
+    TensorRT engines, but not while it remembers, has a ``context`` or is ``wide``: they are of photos, and there it runs in
+    PyTorch (or ``compile("torch")``)."""
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
                  same_iou: float | None = None, average: bool = True, window: int = 8, memory: bool | None = None,
                  on: Tracker | None = None, steady: bool = False, live: float | None = None, one_place: bool | None = None,
-                 context: bool = False, by_place: Collection[str] = ()):
+                 context: bool = False, by_place: Collection[str] = (), wide: bool = False):
         if window < 1:
             raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
@@ -595,6 +601,8 @@ class Tracker:
         can = ["class", *(spec.name for spec in model.aux_specs if not spec.regression)]
         if isinstance(by_place, str) or any(name not in can for name in by_place):
             raise ValueError(f"by_place={by_place!r}: a list of some of {can}")
+        if wide and not getattr(model, "xview_cfg", None):
+            raise ValueError("wide=True: this model takes one photo at a time: train it with cross-view layers first (xview)")
         has = bool(getattr(model, "propagate", False))
         if memory and not has:
             raise ValueError("memory=True: this model has no memory of the frame before: train it on video first (mode='video')")
@@ -604,10 +612,11 @@ class Tracker:
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
         self._amp, self.on, self.live, self.steady, self.context = amp, on, live, bool(steady or live), bool(context)
-        self.by_place = tuple(by_place)
-        if context or by_place:
+        self.by_place, self.wide = tuple(by_place), bool(wide)
+        self._moves = self.context or bool(by_place) or self.wide  # the looks need the motion between them
+        if self._moves:
             _cv2()  # without it, now and not at the second frame
-        self._moves = self.context or bool(by_place) or self.one_place and find_spec("cv2") is not None  # the looks need the motion between them
+        self._moves = self._moves or one_place and find_spec("cv2") is not None
         self._worker = ThreadPoolExecutor(1, "eomt-live") if live else None
         self._job = None  # live: the look that is on its way, and the small picture of its frame
         self.reset()
@@ -621,6 +630,7 @@ class Tracker:
         self._votes: dict[int, dict[int, float]] = {}  # object -> what it may lie on (a place in on's objects) -> how much
         self._steady = Steady() if self.steady else None
         self._context = Context() if self.context else None
+        self._views = Views() if self.wide else None
         self._picture: tuple | None = None  # the last frame that the model looked at, small and gray, and its size
         self._rows: dict[int, dict] = {}  # what is on, by the last look (steady): object -> its row when it was last found
         self._looks: list[int] = []  # the frames that the model looked at
@@ -819,7 +829,7 @@ class Tracker:
         model, device = self.model, next(self.model.parameters()).device
         prepared = _preprocess(model, frame, self.imgsz, bool(getattr(model, "preprocess_letterbox", True)), device)
         (_, x, metas), = rect_inputs(_stack([prepared], device), [prepared[1]], model)
-        if self.remembers or self._context is not None:
+        if self.remembers or self._context is not None or self._views is not None:
             dtype, before = _amp_dtype(device, self._amp), {}
             with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
                 if self._context is not None:
@@ -828,7 +838,12 @@ class Tracker:
                     before["trunk"] = self._context(model.eomt.encode_trunk(x), grid, motion, holds)
                 if self.remembers:
                     before["memory"] = self._objects.memory
+                if self._views is not None:
+                    small = self._picture[0].shape
+                    before.update(beside=self._views.beside(motion, small), keep=self._views.keeps)
                 out = type(model).forward(model, x, **before)
+            if self._views is not None:
+                self._views.keep(out.get("kept"), small)
         else:  # a photo after another: by the model's engines, if it has them
             out = _forward(model, x, device, self._amp)
         k = self._keep

@@ -79,6 +79,7 @@ class EoMTOutput:
     indices: list | None = None  # training: the final prediction's query -> target matching
     xview_attn: list | None = None  # keep_xview_attn: per cross-view sublayer and set, its query rows and keys
     memory: torch.Tensor | None = None  # a model for video: its queries after the last block, what the next frame takes
+    kept: list | None = None  # keep: what another photo reads of this one, per cross-view sublayer (its keys and values)
 
 
 def _act(name: str):
@@ -782,12 +783,58 @@ class CrossViewAttention(nn.Module):
                for i, w in enumerate(windows)]
         return out, keys, [[(i + j) % views for j in range(1, views)] for i in range(views)]
 
+    def keep(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """What another photo reads of one ``[1, N, D]``: its keys and values, ``(N, heads, dim)`` each."""
+        a, x = self.attention, self.norm(hidden)[0]
+        return a.k_proj(x).view(-1, a.num_heads, a.head_dim), a.v_proj(x).view(-1, a.num_heads, a.head_dim)
+
+    def read(self, hidden: torch.Tensor, grid: tuple[int, int], kept: list[tuple[torch.Tensor, torch.Tensor]], num_queries: int,
+             num_prefix: int) -> torch.Tensor:
+        """The tokens ``[B, N, D]`` of photos of one shape, after each read those of the photos ``kept`` (:meth:`keep`), which
+        do not read it: what :meth:`forward` does for a photo of a set."""
+        a, nq, start = self.attention, num_queries, num_queries + num_prefix
+        rows, pgrid = self._rows(self.norm(hidden), grid, nq, start)
+        q = a.q_proj(rows).view(hidden.shape[0], rows.shape[1], a.num_heads, a.head_dim).transpose(1, 2)
+        k, v = (torch.cat(t).transpose(0, 1)[None].expand(hidden.shape[0], -1, -1, -1) for t in zip(*kept))
+        queries, patches = self._took(F.scaled_dot_product_attention(q, k, v, scale=a.scale), rows, grid, pgrid, nq)
+        hidden = hidden.clone()
+        if queries is not None:
+            hidden[:, :nq] += queries.to(hidden.dtype)
+        if patches is not None:
+            hidden[:, start:] += patches.to(hidden.dtype)
+        return hidden
+
+    def _rows(self, x: torch.Tensor, grid: tuple[int, int], nq: int, start: int) -> tuple[torch.Tensor, tuple[int, int] | None]:
+        """The rows ``[n, Q + P, D]`` of photos that read the others: their queries and their pooled patches, and the grid of
+        these."""
+        rows, pgrid = x[:, :nq], None
+        if self.patches:
+            pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(x.shape[0], x.shape[2], *grid), self.pool,
+                                  ceil_mode=any(side % self.pool for side in grid))  # exportable when it divides
+            pgrid = pooled.shape[-2:]
+            rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)
+        return rows, pgrid
+
+    def _took(self, out: torch.Tensor, rows: torch.Tensor, grid: tuple[int, int], pgrid: tuple[int, int] | None,
+              nq: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """What the queries and the patches of photos take of what their ``rows`` read, ``out`` ``[n, heads, Q + P, dim]``."""
+        a, n, queries, patches = self.attention, out.shape[0], None, None
+        if nq:
+            gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [n, h, Q, 1]
+            queries = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(n, nq, a.embed_dim))
+        if self.patches:
+            pgate = torch.tanh(self.patch_gate(rows[:, nq:])).transpose(1, 2)[..., None]  # [n, h, P, 1]
+            pupd = a.out_proj((out[:, :, nq:] * pgate).transpose(1, 2).reshape(n, -1, a.embed_dim))
+            pupd = F.interpolate(pupd.transpose(1, 2).reshape(n, a.embed_dim, *pgrid), size=grid, mode="nearest")
+            patches = pupd.flatten(2).transpose(1, 2)
+        return queries, patches
+
     def forward(self, hidden: list[torch.Tensor], grids: list[tuple[int, int]], sets: list, num_queries: int,
                 num_prefix: int, cache: list | None = None) -> list[torch.Tensor]:
         """``hidden``: the tokens ``[B, N, D]`` of the batch's photos by input shape, and ``grids`` the patch grid of each
         shape. ``sets``: each set's photos and where they are (:func:`_places`). Returns ``hidden`` updated."""
         a, nq = self.attention, num_queries
-        h, dh, d = a.num_heads, a.head_dim, a.embed_dim
+        h, dh = a.num_heads, a.head_dim
         start = nq + num_prefix  # the first patch token
         queries, patches = [x[:, :nq] for x in hidden], [x[:, start:] for x in hidden]
         for photos, members in sets:
@@ -797,12 +844,7 @@ class CrossViewAttention(nn.Module):
                 x, grid = self.norm(hidden[shape][idx]), grids[shape]  # [n, N, D]: every token of these photos
                 n, tokens = len(places), x.shape[1]
                 ks, vs = a.k_proj(x).view(n, tokens, h, dh), a.v_proj(x).view(n, tokens, h, dh)
-                rows, pgrid = x[:, :nq], None
-                if self.patches:
-                    pooled = F.avg_pool2d(x[:, start:].transpose(1, 2).reshape(n, d, *grid), self.pool,
-                                          ceil_mode=any(side % self.pool for side in grid))  # exportable when it divides
-                    pgrid = pooled.shape[-2:]
-                    rows = torch.cat((rows, pooled.flatten(2).transpose(1, 2)), dim=1)  # [n, Q + P, D]
+                rows, pgrid = self._rows(x, grid, nq, start)  # [n, Q + P, D]
                 qs = a.q_proj(rows).view(n, rows.shape[1], h, dh).transpose(1, 2)  # [n, h, R, dh]
                 kept.append((rows, pgrid))
                 for i, place in enumerate(places):
@@ -819,18 +861,12 @@ class CrossViewAttention(nn.Module):
                     cache.append({"photos": photos, "grids": [of[i] for i in range(views)], "q": [t[:, :nq] for t in q],
                                   "k": keys, "others": others})
             for (shape, idx, places), (rows, pgrid) in zip(members, kept):
-                n = len(places)
                 out = read if torch.is_tensor(read) else torch.stack([read[place] for place in places])  # [n, h, R, dh]
-                if nq:
-                    gate = torch.tanh(self.gate(rows[:, :nq])).transpose(1, 2)[..., None]  # [n, h, Q, 1]
-                    upd = a.out_proj((out[:, :, :nq] * gate).transpose(1, 2).reshape(n, nq, d))
+                upd, pupd = self._took(out, rows, grids[shape], pgrid, nq)
+                if upd is not None:
                     queries[shape] = queries[shape].index_add(0, idx, upd.to(queries[shape].dtype))
-                if self.patches:
-                    pgate = torch.tanh(self.patch_gate(rows[:, nq:])).transpose(1, 2)[..., None]  # [n, h, P, 1]
-                    pupd = a.out_proj((out[:, :, nq:] * pgate).transpose(1, 2).reshape(n, -1, d))
-                    pupd = F.interpolate(pupd.transpose(1, 2).reshape(n, d, *pgrid), size=grids[shape], mode="nearest")
-                    patches[shape] = patches[shape].index_add(
-                        0, idx, pupd.flatten(2).transpose(1, 2).to(patches[shape].dtype))
+                if pupd is not None:
+                    patches[shape] = patches[shape].index_add(0, idx, pupd.to(patches[shape].dtype))
         return [torch.cat((qu, x[:, nq:start], pa), dim=1) for qu, x, pa in zip(queries, hidden, patches)]
 
 
@@ -1109,6 +1145,8 @@ class EoMTEncoder(nn.Module):
         clip: int | None = None,
         inst_ids: list[torch.Tensor] | None = None,
         carry: dict | None = None,
+        beside: list[list] | None = None,
+        keep: bool = False,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -1132,7 +1170,12 @@ class EoMTEncoder(nn.Module):
         row, predicted frame by frame with their memory; in training ``inst_ids``, per photo, says which instance of its
         clip each target is, and an instance keeps the query it was first matched to
         (:func:`~eomt.loss.match_clips`). ``carry``, for clips that come in parts: a dict, empty for the first part, that
-        takes what one leaves to the next (the memory, without its gradient, and the query of each instance)."""
+        takes what one leaves to the next (the memory, without its gradient, and the query of each instance).
+
+        A cross-view model, one photo after another: ``keep=True`` (a batch of one) leaves in the output's ``kept`` what the
+        other photos of a set would read of it, and ``beside`` is a list of those, of photos seen before: the photos of the batch
+        read them as those of their set. A photo seen once goes so with any number of others, for hardly more than each of them
+        costs alone. It is not the set to the last digit: there, that photo reads the others too."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
         if (memory is not None or clip) and self.propagate is None:
@@ -1140,8 +1183,13 @@ class EoMTEncoder(nn.Module):
         if clip:
             return self._forward_clips(pixel_values, clip, trunk, box_labels if self.family == "detect" else mask_labels,
                                        class_labels, inst_ids, ignore_masks, neg_weight, carry)
+        if (beside or keep) and (self.xview is None or set_ids is not None or one_set):
+            raise ValueError("beside / keep: with a cross-view model (xview) and without set_ids or one_set")
+        if keep and pixel_values.shape[0] != 1:
+            raise ValueError(f"keep=True takes one photo at a time, got {pixel_values.shape[0]}")
         device = pixel_values.device
         shapes = _Photos.of(pixel_values, canvas, self.config.patch_size)
+        kept = [] if keep else None
         if self.xview is None:
             sets = []
         elif one_set and canvas is None:
@@ -1158,9 +1206,9 @@ class EoMTEncoder(nn.Module):
             recall = self.recall(memory)
             for p in shapes:
                 p.recall = recall if len(shapes) == 1 else recall[_index(p.rows, device)]
-        self._run(shapes, trunk, sets, training, xview_cache)
+        self._run(shapes, trunk, sets, training, xview_cache, beside, kept)
         out = self._finish(shapes, hw, geom_labels if training else None, class_labels, ignore_masks, neg_weight)
-        out.xview_attn = xview_cache
+        out.xview_attn, out.kept = xview_cache, kept
         return out
 
     def recall(self, memory: torch.Tensor) -> torch.Tensor:
@@ -1209,9 +1257,11 @@ class EoMTEncoder(nn.Module):
         return self._finish([whole], hw, geom_labels if training else None, class_labels, ignore_masks, neg_weight,
                             partial(match_clips, inst_ids=inst_ids, frames=frames, forgot=forgot, owners=owners))
 
-    def _run(self, shapes: list[_Photos], trunk, sets: list, training: bool, xview_cache: list | None) -> None:
+    def _run(self, shapes: list[_Photos], trunk, sets: list, training: bool, xview_cache: list | None,
+             beside: list[list] | None = None, kept: list | None = None) -> None:
         """The blocks on the photos of ``shapes`` (those below the queries but for what ``trunk`` holds), and the
-        predictions they leave in each: every query block's in training, and the final one."""
+        predictions they leave in each: every query block's in training, and the final one. ``kept`` takes what others can read
+        of the photo, and ``beside`` is that of others."""
         nq, prefix = self.config.num_queries, self.embeddings.num_prefix_tokens
         first_query_block = self.num_hidden_layers - self.config.num_blocks
         if trunk is None:
@@ -1220,25 +1270,36 @@ class EoMTEncoder(nn.Module):
             p.hidden = hidden
             p.detail = self.detail_branch(p.x, p.grid) if self.detail_branch is not None else None
 
+        met = iter(zip(*beside or ()))  # of each sublayer, in order, what each photo beside left for it
+
         def together(sublayer, queries: int, cache=None) -> None:
             """Each photo takes what the other photos of its set show."""
+            if kept is not None:
+                kept.append(sublayer.keep(shapes[0].hidden))
+            if beside:
+                there = next(met)
+                for p in shapes:
+                    p.hidden = sublayer.read(p.hidden, p.grid, there, queries, prefix)
+            if not sets:
+                return
             hidden = sublayer([p.hidden for p in shapes], [p.grid for p in shapes], sets, queries, prefix, cache)
             for p, x in zip(shapes, hidden):
                 p.hidden = x
 
+        views = bool(sets or beside or kept is not None)
         for idx, layer in enumerate(self.layers):
             block = idx - first_query_block
             if block < 0:  # the trunk blocks above encode_trunk's, each with its cross-view sublayer
                 for p in shapes if idx >= self.trunk_split else ():
                     p.hidden = layer(p.hidden)
-                if self.xview_trunk is not None and sets and str(idx) in self.xview_trunk:
+                if self.xview_trunk is not None and views and str(idx) in self.xview_trunk:
                     together(self.xview_trunk[str(idx)], 0)
                 continue
             for p in shapes:
                 if block == 0:
                     self._add_queries(p)
                 self._query_block(p, block, layer, training)
-            if sets:
+            if views:
                 together(self.xview[block], nq, xview_cache)
 
         for p in shapes:
@@ -1714,6 +1775,8 @@ class EoMTModel(nn.Module):
         clip: int | None = None,
         inst_ids: list[torch.Tensor] | None = None,
         carry: dict | None = None,
+        beside: list[list] | None = None,
+        keep: bool = False,
     ):
         video = {} if memory is None and not clip else {"memory": memory, "clip": clip, "inst_ids": inst_ids, "carry": carry}
         out = self.eomt(
@@ -1729,6 +1792,7 @@ class EoMTModel(nn.Module):
             one_set=one_set,
             canvas=canvas,
             **video,
+            **({"beside": beside, "keep": keep} if beside or keep else {}),
         )
         training = out.loss is not None
         if self.family == "detect":
@@ -1745,6 +1809,8 @@ class EoMTModel(nn.Module):
         result["query_embed"] = q
         if out.memory is not None:  # what the next frame of a video takes (``memory``)
             result["memory"] = out.memory
+        if out.kept is not None:  # what other photos can read of this one (``keep``, ``beside``)
+            result["kept"] = out.kept
         # The photo's embedding [B, hidden]: the mean of its final patch tokens over the photo itself, what comparing
         # photos by appearance reads (e.g. grouping a subject's photos, :func:`eomt.engine.predict.similar_groups`).
         # A patch whose pixels are all exactly 0 is letterbox padding (the preprocessing fills it with 0, which no

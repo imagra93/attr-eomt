@@ -22,6 +22,8 @@ from eomt.engine.predict import predict_image
 from eomt.engine.steady import Steady, _Motion, gray_of, shapes_of
 from eomt.engine.train import _clip_parts
 from eomt.engine.video import ClipScores, Tracker, _covered, _Objects, clip_metric_keys, evaluate_clips, track
+from eomt.engine import views
+from eomt.engine.views import Views, moved
 from eomt.loss import match_clips
 from eomt.model import build_model
 from eomt.serialization import load_model, save_checkpoint, wrap_checkpoint
@@ -888,6 +890,95 @@ def test_a_tracker_with_context(family, propagate, monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "cv2", None)
     with pytest.raises(ImportError, match="OpenCV"):
         Tracker(model, context=True)
+
+
+def _near(times, at=(0.5, 0.5), seed=0):
+    """A picture of 160 x 120, seen so many times nearer around a point of it."""
+    big = np.random.default_rng(seed).integers(0, 256, (48, 64, 3), dtype=np.uint8)
+    big = Image.fromarray(big).resize((640, 480), Image.Resampling.BICUBIC)
+    w, h = 640 / times, 480 / times
+    x, y = (at[0] * (640 - w), at[1] * (480 - h))
+    return np.asarray(big.resize((160, 120), Image.Resampling.BILINEAR, box=(x, y, x + w, y + h)))
+
+
+def test_the_photo_that_goes_with_a_frame_is_the_widest_that_shows_its_place(monkeypatch):
+    monkeypatch.setattr(views, "_EVERY", 2)
+    v, chosen, before = Views(), [], None
+
+    def look(frame, name):
+        nonlocal before
+        now = gray_of(frame)
+        motion, before = None if before is None else _Motion(before[0], *now), now
+        chosen.append((v.beside(motion, now[0].shape) or [[None]])[0][0])
+        v.keep([name, torch.zeros(2)] if v.keeps else None, now[0].shape)
+
+    path = [1.0, 1.0, 1.1, 1.2, 1.3, 1.4, 1.6, 1.8, 2.0]
+    for k, times in enumerate(path):
+        look(_near(times), k)
+    assert chosen[:4] == [None] * 4 and chosen[5:] == [0] * 4  # the first one, as soon as it is wide enough
+    whole, last = v._kept[0], v._kept[-1]
+    assert abs(whole.wider - 2.0) < 0.05 and whole.holds((240, 320)) > 0.99 and [w.said[0] for w in v._kept] == [0, 2, 4, 6, 8]
+    assert abs(whole.to @ [160, 120, 1] - [160, 120, 1]).max() < 4 and last.wider == 1  # the middle is where it was
+    for k in range(1, 9):  # away to a side of it, as near: what is there was not in that photo's middle, but it was in it
+        look(_near(2.0, at=(0.5 + 0.05 * k, 0.5)), 100 + k)
+    assert chosen[-1] == 0 and len(v._kept) == views._MOST and v._kept[0].said[0] == 0  # of the narrow ones, some went
+    lost = SimpleNamespace(sure=np.zeros((240, 320), bool), back=np.zeros((240, 320, 2), np.float32))
+    assert moved(lost) is None and v.beside(lost, (240, 320)) == [] == v._kept  # another picture: forgotten
+    monkeypatch.setattr(views, "_OLD", 3)
+    for k in range(4):
+        look(_near(1.0, seed=2), 300 + k)
+        look(_near(1.0, seed=2), 400 + k)
+    assert all(w.age <= 3 for w in v._kept)
+    assert abs(moved(_Motion(*[gray_of(_near(1.0))[0]] * 2, (120, 160))) - np.eye(3)).max() < 1e-3  # still
+
+
+@pytest.mark.parametrize("propagate", [False, True])
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_wide_tracker_sees_a_close_up_with_the_photo_from_before(family, propagate, monkeypatch, tmp_path):
+    model = _model(family, propagate=propagate, xview={"max_views": 2})
+    model.init_xview()
+    for sub in model.eomt.xview:
+        torch.nn.init.normal_(sub.gate.bias)
+        torch.nn.init.normal_(sub.patch_gate.bias)
+    kw, path = dict(conf_thres=0.0, max_det=5, window=1, amp=False), [1.0, 1.2, 1.5, 1.8]
+    frames, seen, run = [_near(times) for times in path], [], type(model).forward
+
+    def forward(self, x, **more):
+        seen.append((x, more, run(self, x, **more)))
+        return seen[-1][-1]
+
+    def scores(frames, **more):
+        t = Tracker(model, **kw, **more)
+        return t, [t(f)["scores"] for f in frames]
+
+    _, alone = scores(frames)
+    _, near = scores(frames[3:])
+    monkeypatch.setattr(type(model), "forward", forward)
+    t, wide = scores(frames, wide=True)
+    assert [len(more["beside"]) for _, more, _ in seen] == [0, 0, 1, 1]  # with the first, once it is much wider
+    assert [more["keep"] for _, more, _ in seen] == [True, False, False, False]
+    assert torch.allclose(wide[0], alone[0], atol=1e-6)
+    assert len(wide[3]) != len(alone[3]) or not torch.allclose(wide[3], alone[3], atol=1e-4)
+    if not propagate:  # it is the model given that photo
+        x, first = seen[3][0], seen[0][0]
+        with torch.no_grad():
+            pair = run(model, x, beside=[run(model, first, keep=True)["kept"]])
+        assert torch.allclose(pair["class_queries_logits"], seen[3][-1]["class_queries_logits"], atol=1e-5)
+    t.reset()
+    assert torch.allclose(t(frames[3])["scores"], near[0], atol=1e-6) and not seen[-1][1]["beside"]  # it forgot
+    both = scores(frames, wide=True, context=True)[1]
+    assert len(both) == 4 and torch.allclose(both[0], alone[0], atol=1e-6)
+    save_checkpoint(wrap_checkpoint(model.state_dict(), size="s", nc=2, imgsz=112, names=["a", "b"], task=family,
+                                    loss_weights=model.loss_weights, propagate=propagate, xview=model.xview_cfg, box_maps=family == "detect" or None), tmp_path / "x.pt")
+    m = EoMT(str(tmp_path / "x.pt"), device="cpu")
+    out = list(m.track([Image.fromarray(f) for f in frames], wide=True, **kw))
+    again = m.tracker(wide=True, **kw)
+    assert again.wide and all(torch.allclose(a["scores"], again(f)["scores"], atol=1e-5) for a, f in zip(out, frames))
+    with pytest.raises(ValueError, match="one photo at a time"):
+        Tracker(_model(family, propagate=False), wide=True)
+    monkeypatch.setitem(__import__("sys").modules, "cv2", None)
+    with pytest.raises(ImportError, match="OpenCV"):
+        Tracker(model, wide=True)
 
 
 @pytest.mark.parametrize("family", FAMILIES)
