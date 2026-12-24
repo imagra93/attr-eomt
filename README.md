@@ -650,6 +650,35 @@ side a mark is on was wrong 9.2 -> 5.3 % of the times in clips that go in to one
 6.7 % in the same with 60 frames (as the frames come, without `whole`: 8.6 -> 6.4 and 12.9 -> 7.0). The two models run one
 after the other: a frame takes the sum of their times.
 
+**On a screen, live.** A model looks 8 times a second and the picture moves 30: the marks stay behind the thing they are on,
+their contours dance, and one that a look misses goes out for a moment. With `steady=True` what is shown goes with the
+picture, by its optical flow (OpenCV, on the CPU):
+
+```python
+tracker = model.tracker(steady=True)
+result = tracker(frame)                                     # the model looks at this frame
+result = tracker(frame, look=False)                         # not at this one: what was shown, where it is now
+model.track("video.mp4", steady=True, every=4, plot=True)   # the same over a file: one look every 4 frames
+```
+
+The mask (or the box) of an object is mixed with the one it had, carried to this frame. One that a look misses stays on where
+it is (`result["carried"]`: the rows that are no find of this frame), unless the flow is not sure of the way. An object goes on
+sooner than by the mean of 8 looks, when that of its last 3 is clearly over `conf_thres` (1.2 of it), and off later, when that
+of 8 is under 0.8 of it.
+
+Ten videos taken with a phone, a model of small marks (trained on photos) and 8 looks a second; of the marks that are on from
+one look to the next, with their place still in the picture:
+
+| | go off | come on | change an attribute | their contour (IoU, carried by the flow) | flashes of 1 or 2 looks |
+|---|---|---|---|---|---|
+| each look alone | 14.0 % | 13.6 % | 2.0 % | 72.8 % | 31 |
+| `tracker()` | 4.6 % | 5.1 % | 0.0 % | 73.6 % | 8 |
+| `tracker(steady=True)` | 3.4 % | 4.2 % | 0.2 % | 75.6 % | 3 |
+
+`tracker()` alone shows 17 % fewer marks than the looks do (it waits to be sure), and with `steady` 2 % fewer. It is about what
+an eye sees: in clips with their truth, the F1 of the marks is the same, and a mask that comes from several frames overlaps it
+0.3 to 2 points less.
+
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
 takes that to 26 and 34 ms: 39 and 29 frames a second. A model that uses its memory (below) runs in PyTorch.

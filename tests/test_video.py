@@ -15,6 +15,7 @@ from eomt.box_loss import box_cxcywh_to_xyxy
 from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.predict import predict_image
+from eomt.engine.steady import Steady
 from eomt.engine.train import _clip_parts
 from eomt.engine.video import ClipScores, Tracker, _covered, _Objects, clip_metric_keys, evaluate_clips, track
 from eomt.loss import match_clips
@@ -422,6 +423,22 @@ def test_a_model_remembers_where_no_frames_are_averaged_and_its_engines_take_the
         Tracker(_model(propagate=False), memory=True)
 
 
+def test_on_a_screen_an_object_goes_on_soon_and_off_late():
+    """Scores under the threshold and then over it: the mean of 3 is clearly over it at once, and that of 8 not even later; then
+    it stays while that of 8 is over 0.8 of the threshold."""
+    said = [0.3] * 4 + [0.55] + [0.8] * 3 + [0.1] * 4
+    out = {}
+    for screen in (False, True):
+        o, on, out[screen] = _Objects(window=8), set(), []
+        for score in said:
+            _, who = o.take([0], [0], _mask(0, 0, 10, 10)[None], torch.eye(4)[:1], None, {}, [score], 0.5)
+            places, _, scores = o.show(who, 0.5, on if screen else None)
+            on = {who[p] for p in places}
+            out[screen].append(round(scores[0], 2) if scores else None)
+    assert out[False] == [None] * 7 + [0.52] + [None] * 4
+    assert out[True] == [None] * 6 + [0.72, 0.8, 0.57, 0.47, 0.44, 0.42]
+
+
 def test_what_an_object_lies_on_is_voted_by_its_frames(monkeypatch, tmp_path):
     """A mark on a plate for three frames; the first takes the plate for one of the other side, and in the last a cover is in front."""
     specs = [AuxHeadSpec("side", 2, {0: "l", 1: "r"})]
@@ -442,6 +459,8 @@ def test_what_an_object_lies_on_is_voted_by_its_frames(monkeypatch, tmp_path):
 
     def look(self, frame):
         r = script[id(self.model)][self.frame]
+        self._looks.append(self.frame)
+        self.frame += 1
         embed = torch.eye(4)[r["classes"]]
         return dict(r), *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["masks"], embed, None,
                                             {n: v["probs"] for n, v in r.get("aux", {}).items()}, r["scores"].tolist(), 0.5)
@@ -465,6 +484,102 @@ def test_what_an_object_lies_on_is_voted_by_its_frames(monkeypatch, tmp_path):
     m = EoMT(str(tmp_path / "m.pt"), device="cpu")
     r = next(m.track([Image.new("RGB", (80, 60))], on=m, conf_thres=0.0, max_det=3, verbose=False))
     assert len(r["on"]) == len(r["scores"]) and "on" in m.tracker(on=m.tracker(window=1))(Image.new("RGB", (80, 60)))
+
+
+def _scene(dx=0, dy=0, seed=0):
+    """A textured picture of 160 x 120 that has moved by ``(dx, dy)``, as an RGB array."""
+    big = np.random.default_rng(seed).integers(0, 256, (24, 28, 3), dtype=np.uint8)
+    big = np.asarray(Image.fromarray(big).resize((280, 240), Image.Resampling.BICUBIC))
+    return big[60 - dy:180 - dy, 60 - dx:220 - dx].copy()
+
+
+def _marks(shape, boxes, on=True, class_=0):
+    """A result with one find or none: a mask that covers ``shape`` (xyxy), or that box."""
+    m = torch.zeros(1, 120, 160, dtype=torch.bool)
+    m[0, shape[1]:shape[3], shape[0]:shape[2]] = True
+    r = {"num_detections": 1, "boxes": torch.tensor([shape], dtype=torch.float32), "scores": torch.tensor([0.9]),
+         "classes": torch.tensor([class_]), "query_idx": torch.tensor([3]), "aux": {}}
+    r = r if boxes else {**r, "masks": m}
+    return r if on else {k: v[:0] if torch.is_tensor(v) else 0 if k == "num_detections" else v for k, v in r.items()}
+
+
+@pytest.mark.parametrize("boxes", [False, True])
+def test_what_is_shown_goes_with_the_picture(boxes):
+    """A picture that moves 4 px a frame, and what is on it with it, without the model."""
+    s = Steady()
+    with pytest.raises(ValueError, match="has to be looked at"):
+        s.now()
+    s.see(_scene())
+    first, who = s.mix(_marks((40, 30, 80, 60), boxes), [7], {7}, None)
+    assert who == [7] and first["boxes"].tolist() == [[40, 30, 80, 60]] and first["carried"].tolist() == [False]
+    for k in range(1, 6):
+        s.see(_scene(4 * k, 2 * k))
+        r, who = s.now()
+        assert who == [7] and r["carried"].tolist() == [True] and r["scores"].tolist() == first["scores"].tolist()
+        assert (r["boxes"] - torch.tensor([[40 + 4 * k, 30 + 2 * k, 80 + 4 * k, 60 + 2 * k]])).abs().max() <= 1.5, k
+        assert boxes or r["masks"].shape == (1, 120, 160)
+    # the next look: its shape is mixed with the one that came along; one that is elsewhere stands alone; and another size
+    # of picture, or another picture, lets go of it
+    at = torch.tensor([[60, 40, 100, 70]])
+    r, _ = s.mix(_marks((60, 40, 100, 78), boxes), [7], {7}, None)
+    assert (r["boxes"] - at).abs().max() <= 4 and r["carried"].tolist() == [False]
+    assert s.mix(_marks((110, 80, 150, 110), boxes), [7], {7}, None)[0]["boxes"].tolist() == [[110, 80, 150, 110]]
+    s.see(_scene(seed=5))
+    assert s.now()[1] == [] and s.now()[0]["boxes"].shape == (0, 4)
+    s.mix(_marks((40, 30, 80, 60), boxes), [7], {7}, None)
+    s.see(_scene()[:100])
+    assert s.now()[1] == []
+
+
+@pytest.mark.parametrize("boxes", [False, True])
+def test_what_a_frame_misses_stays_on_while_its_scores_say_so(boxes, monkeypatch):
+    """Seen four times at 0.9 and then never again: with a window of 4 its mean is 0.67 with one 0, 0.45 with two and 0.22 with
+    three, and what is on stays down to 0.4 (0.8 of the threshold)."""
+    model = _model("detect" if boxes else "instance", propagate=False, names={0: "a", 1: "b"})
+    there = [True] * 4 + [False] * 3
+
+    def look(self, frame):
+        k = self._objects.frame
+        self._looks.append(self.frame)
+        self.frame += 1
+        r = _marks((40 + 4 * k, 30, 80 + 4 * k, 60), boxes, there[k])
+        return r, *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["boxes" if boxes else "masks"],
+                                      torch.eye(4)[r["classes"]], None, {}, r["scores"].tolist(), 0.5)
+
+    monkeypatch.setattr(Tracker, "_look", look)
+    shown = {}
+    for steady in (False, True):
+        t = Tracker(model, conf_thres=0.5, window=4, steady=steady)
+        for _ in range(2):  # and the same after a reset
+            t.reset()
+            out = [t(_scene(4 * k)) for k in range(7)]
+            shown[steady] = [r["num_detections"] for r in out]
+    assert shown == {False: [1, 1, 1, 1, 0, 0, 0], True: [1, 1, 1, 1, 1, 1, 0]}
+    kept = out[4]
+    assert kept["carried"].tolist() == [True] and kept["track_ids"].tolist() == [0] and kept["frame"] == 4
+    assert kept["scores"].tolist() == pytest.approx([0.675]) and (kept["boxes"] - torch.tensor([[56, 30, 96, 60]])).abs().max() <= 1.5
+    # two looks and what is between them: the frames count, the model does not run
+    t.reset()
+    out = [t(_scene(2 * k), look=k % 2 == 0) for k in range(6)]
+    assert [r["frame"] for r in out] == list(range(6)) and t.frame == 6 and t._objects.frame == 3
+    assert [r["carried"].tolist() for r in out] == [[False], [True]] * 3
+    assert t.inventory()[0]["last"] == 4 and (out[5]["boxes"][0, 0] - 50).abs() <= 1.5
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_track_looks_at_some_frames_and_shows_all(family, tmp_path):
+    save_checkpoint(wrap_checkpoint(_model(family, propagate=False).state_dict(), size="s", nc=2, imgsz=112, family=family),
+                    tmp_path / "m.pt")
+    m = EoMT(str(tmp_path / "m.pt"), device="cpu")
+    kw = dict(conf_thres=0.0, max_det=3, verbose=False)
+    out = list(m.track([Image.fromarray(_scene(3 * k)) for k in range(5)], steady=True, every=2, save=str(tmp_path), plot=True, **kw))
+    assert [r["frame"] for r in out] == list(range(5)) and all(len(r["carried"]) == len(r["scores"]) == r["num_detections"] for r in out)
+    assert not out[0]["carried"].any() and out[1]["carried"].all() and Path(out[-1]["plot_path"]).stat().st_size
+    for bad, error in ((dict(every=2), "steady=True"), (dict(every=0, steady=True), "every=0"), (dict(whole=True, steady=True), "whole=True")):
+        with pytest.raises(ValueError, match=error):
+            list(m.track([_scene()], **bad, **kw))
+    with pytest.raises(ValueError, match="look=False"):
+        m.tracker()(_scene(), look=False)
 
 
 def test_clip_scores_by_hand():

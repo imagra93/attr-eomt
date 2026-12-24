@@ -22,6 +22,11 @@ less. Everything else computes what it did.
   - `on=` another model: what each object lies on, by all the frames (a mark on a part, with the part's side). Which side a
     mark is on was wrong 9.2 -> 5.3 % of the times in clips that go in to one and to another, and 13.9 -> 6.7 % in longer
     ones.
+  - `steady=True`, for a screen: what is shown goes with the picture, by its optical flow (it needs OpenCV). A contour does not
+    dance, what a look misses stays on while its scores say so, and `tracker(frame, look=False)` (or `track(every=N)`) gives a
+    frame that the model does not look at: what was shown, where it is now. Off by default. On ten
+    phone videos at 8 looks a second, marks that go off with their place in the picture: 14.0 % when each look stands alone,
+    4.6 % with a tracker, 3.4 % with this (and it shows 18 % more than the tracker); flashes of 1 or 2 looks: 31, 8 and 3.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
   - A model with TensorRT engines (`compile()`) runs a video by them: 63 -> 34 ms a frame with an L on an RTX 3090 (720p, 14
     objects a frame), unless it uses a memory of the frame before.
