@@ -398,6 +398,64 @@ def test_objects_that_keep_to_one_place_are_one(boxes):
     assert o.objects[0].place is None
 
 
+@pytest.mark.parametrize("boxes", [False, True])
+def test_what_was_said_of_a_place_goes_with_it(boxes):
+    """A mark seen from afar, and then, twice as near, another find of that place, which says another class and another side."""
+    def take(o, finds, motion=None):
+        """``finds``: a place, a class, the probability of the first side, a score and a name (its embedding) each."""
+        at = torch.tensor([b for b, *_ in finds], dtype=torch.float32)
+        at = at if boxes else torch.cat([_marks(b, False)["masks"] for b, *_ in finds])
+        side = torch.tensor([[p, 1 - p] for _, _, p, *_ in finds])
+        return o.take(list(range(len(finds))), [c for _, c, *_ in finds], at, torch.eye(8)[[e for *_, e in finds]], None,
+                      {"side": side, "type": side}, [s for *_, s, _ in finds], 0.5, motion, (120, 160))
+
+    def twice(sure):  # the picture is now the middle of what it was
+        y, x = torch.meshgrid(torch.linspace(-0.5, 0.5, 60), torch.linspace(-0.5, 0.5, 80), indexing="ij")
+        return SimpleNamespace(sure=np.full((60, 80), sure), came=lambda device: torch.stack((x, y, torch.full_like(x, sure))))
+
+    afar, near, beside = ((70, 50, 90, 70), 1, 0.9, 0.6, 0), ((60, 40, 100, 80), 0, 0.1, 0.9, 1), ((0, 0, 20, 20), 0, 0.1, 0.9, 2)
+    o = _Objects(places=("class", "side"))
+    assert take(o, [afar])[1] == [0] and take(o, [near, beside], twice(1.0))[1] == [1, 2]
+    _, a, b = o.objects
+    assert (a.cls, a.kind, b.cls, b.kind) == (0, 1, 0, 0)
+    assert a.there == {1: pytest.approx(0.9 * 28.8 / 39.6, abs=0.03), 0: pytest.approx(0.9 * 10.8 / 39.6, abs=0.03)}  # score / share of the picture
+    assert a.attribute("side", 2).argmax() == 0 and a.attribute("side", 2, own=True).argmax() == 1 and b.attribute("side", 2).argmax() == 1
+    assert a.attribute("type", 2).argmax() == 1  # not of the place: its own
+    # another picture, and by default: each is what its own finds say
+    for o, sure in ((_Objects(places=("class", "side")), 0.0), (_Objects(), 1.0)):
+        take(o, [afar])
+        take(o, [near], twice(sure))
+        assert o.objects[1].kind == 0 and o.objects[1].attribute("side", 2).argmax() == 1
+    o = _Objects(places=("side",))
+    take(o, [afar])
+    take(o, [near], twice(1.0))
+    assert o.objects[1].kind == 0 and o.objects[1].attribute("side", 2).argmax() == 0
+    assert o.take([], [], torch.zeros(0, 4) if boxes else torch.zeros(0, 120, 160, dtype=torch.bool), torch.zeros(0, 8), None,
+                  {"side": torch.zeros(0, 2)}, [], 0.5, twice(1.0), (120, 160)) == ([], [])
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_tracker_by_place(family):
+    """What is found, shown and numbered is the same; the class and the attribute are of the place."""
+    m = _model(family, propagate=False, aux_heads=[AuxHeadSpec("side", 2, {0: "l", 1: "r"})])
+    frames, kw = [_scene(4 * k) for k in range(5)], dict(conf_thres=0.05, max_det=6, window=4)
+    plain, there = Tracker(m, **kw), Tracker(m, **kw, by_place=["class", "side"])
+    a, b = [plain(f) for f in frames], [there(f) for f in frames]
+    assert sum(len(r["track_ids"]) for r in a) > 0
+    for x, y in zip(a, b):
+        for key in ("track_ids", "scores", "boxes" if family == "detect" else "masks"):
+            assert torch.equal(x[key], y[key])
+        assert torch.equal(y["aux"]["side"]["ids"], y["aux"]["side"]["probs"].argmax(-1))
+    said = there._objects
+    assert said._said.shape[0] == 2 + len(said._words) and all(o.there and "side" in o.around for o in said.objects if o.seen)
+    assert {r["track_id"]: r["class"] for r in there.inventory()} == {o.number: o.kind for o in (said.objects[i] for i in said.shown)}
+    there.reset()
+    assert there._objects._said is None
+    for wrong in ("class", ["color"]):
+        with pytest.raises(ValueError, match="by_place"):
+            Tracker(m, by_place=wrong)
+
+
 @pytest.mark.parametrize("way", ["plain", "steady", "whole", "on"])
 @pytest.mark.parametrize("family", FAMILIES)
 def test_a_tracker_says_which_objects_turned_out_to_be_one(family, way, monkeypatch):
@@ -938,7 +996,7 @@ def test_only_the_memory_trains_and_a_photo_stays_as_it_was(family, data, tmp_pa
     path, ck = _run_yaml(data, tmp_path, start, video={"frames": 3, "val_clips": 0, "trainable": "memory"}, train={"mode": "video"})
     out = EoMT(str(ck), device="cpu").train(str(path), epochs=1, name="m", project=str(tmp_path / "runs"), **FAST)
     for name in ("best.pt", "last.pt"):  # the average and the live weights
-        trained = load_model(str(Path(out["weights_dir"]) / name)).state_dict()
+        trained = load_model(str(Path(out["weights_dir"]) / name), device="cpu").state_dict()
         moved = {k for k, v in trained.items() if k not in start.state_dict() or not torch.equal(v, start.state_dict()[k])}
         assert moved == {"eomt.propagate.weight", "eomt.propagate.bias"}
     assert trained["eomt.propagate.weight"].abs().sum() > 0

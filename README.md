@@ -740,6 +740,29 @@ or more**: the mean score of each object over its frames gives 2.8, 3.8 and 5.9 
 5.5 %, a sure gain in the first row only [-1.0, -0.2]. What the context always adds to it is a steadier contour (+0.3 to +0.6). These
 are flat photos: no real video with its truth has been measured.
 
+**What was said of a place stays there.** Close to a thing, a mark fills the frame and nothing around it tells which part it is on,
+or which side; from afar it showed. An object already has its class and its attributes by all its frames, but one that is first
+found in a close-up has no other. `by_place` names what is of the place more than of the object:
+
+```python
+tracker = model.tracker(live=8, by_place=["class", "side"])   # here the class of a mark is the part it lies on
+```
+
+Every find writes what it says of them on its place in the picture, by its score and the more the smaller it is there, and that
+goes with the picture, by its optical flow. An object is what has been said of its place, whatever object it was said of. In 93
+clips of 27 s, each made of a photo (up to a mark, 6 s there, on to another, back), with a model of small marks looking 8 times
+a second, of the marks listed in the end:
+
+| wrong | part | side | front or rear | any of them | first found in a close-up |
+|---|---|---|---|---|---|
+| `tracker()` | 14.4 % | 10.7 % | 8.4 % | 21.9 % | 36.1 % |
+| `by_place` | 8.8 % | 8.8 % | 7.4 % | **17.2 %** [-8.4, -1.4] | 32.8 % |
+
+With boxes, 21.9 -> 17.1 %. What is found, shown and numbered is the same, and so is what it does not name: a kind of mark is of
+the mark, and its neighbours would only mislead it (named too, it was wrong more often). It takes 0.5 ms a frame. In a clip made of
+one photo the picture moves as a flat one does: around a real thing the flow is sure of less, and what it is not sure of counts half
+at each frame.
+
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
 takes that to 26 and 34 ms: 39 and 29 frames a second. A model that uses its memory (below) runs in PyTorch.
