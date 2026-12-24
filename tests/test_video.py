@@ -14,10 +14,11 @@ from eomt.box_loss import box_cxcywh_to_xyxy
 from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.predict import predict_image
+from eomt.engine.train import _clip_parts
 from eomt.engine.video import ClipScores, Tracker, _Objects, clip_metric_keys, evaluate_clips, track
 from eomt.loss import match_clips
 from eomt.model import build_model
-from eomt.serialization import save_checkpoint, wrap_checkpoint
+from eomt.serialization import load_model, save_checkpoint, wrap_checkpoint
 
 FAMILIES = ("instance", "detect")
 STILL = {"pan": 0.0, "zoom": 1.0, "rotate": 0.0, "light": 0.0, "motion_blur_prob": 0.0, "paste_prob": 0.0, "occlude_prob": 0.0}
@@ -98,6 +99,26 @@ def test_every_weight_trains_on_clips(family, data):
     out = m(x, class_labels=classes, clip=frames, inst_ids=ids, **{"box_labels" if family == "detect" else "mask_labels": shapes})
     out["loss"].backward()
     assert torch.isfinite(out["loss"]) and not [n for n, p in m.named_parameters() if p.grad is None]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_clip_in_parts_is_the_clip(family, data):
+    ds = CocoClips(*data, imgsz=112, boxes=family == "detect", seed=0, video={"frames": 4})
+    x, shapes, classes, aux, _, ids, extras = collate_clips([ds[0], ds[1]])
+    m = _remember(_model(family)).train()
+    m.eomt.query_drop = 0.0
+    key = "box_labels" if family == "detect" else "mask_labels"
+    whole = m(x, class_labels=classes, clip=4, inst_ids=ids, **{key: shapes})
+    parts, carry = _clip_parts((x, shapes, classes, aux, None, ids, extras), 4, 2), {}
+    assert len(parts) == 2 and torch.equal(parts[1][0], x[[2, 3, 6, 7]])
+    for k, (px, sh, cl, _, _, who, _) in enumerate(parts):
+        at, out = [2 * k, 2 * k + 1, 4 + 2 * k, 5 + 2 * k], m(px, class_labels=cl, clip=2, inst_ids=who, carry=carry, **{key: sh})
+        assert torch.allclose(out["class_queries_logits"], whole["class_queries_logits"][at], atol=1e-3)
+        for (q, t), j in zip(out["indices"], at):  # and each instance at the query it had
+            assert torch.equal(q, whole["indices"][j][0]) and torch.equal(t, whole["indices"][j][1])
+        assert not carry["memory"].requires_grad and len(carry["owners"]) == 2
+        out["loss"].backward()  # each part on its own: the graph of the one before is gone
+    assert m.eomt.propagate.weight.grad.abs().sum() > 0
 
 
 class _Costs:
@@ -374,13 +395,22 @@ def test_a_reset_forgets_and_a_model_of_photos_is_followed_too(remembers):
     assert torch.equal(first["scores"], again["scores"]) and again["track_ids"].tolist() == first["track_ids"].tolist() and again["frame"] == 0
 
 
-def test_the_engines_of_a_compiled_model_take_its_frames_if_it_remembers_nothing():
+def test_a_model_remembers_where_no_frames_are_averaged_and_its_engines_take_the_rest():
     x, calls = Image.new("RGB", (80, 60)), []
-    for remembers in (False, True):
-        m = _model(propagate=remembers)
-        m.forward = lambda *args, m=m, **kw: calls.append(remembers) or type(m).forward(m, *args, **kw)  # as install() does
-        Tracker(m, conf_thres=0.0, max_det=5)(x)
-    assert calls == [False]
+    m = _remember(_model())
+    m.forward = lambda *args, **kw: calls.append(1) or type(m).forward(m, *args, **kw)  # as install() does: engines of photos
+    for kw, engines in (({}, 1), ({"window": 1}, 0), ({"memory": True}, 0), ({"window": 1, "memory": False}, 1)):
+        calls.clear()
+        t = Tracker(m, conf_thres=0.0, max_det=5, **kw)
+        first, second = t(x), t(x)
+        assert len(calls) == 2 * engines and t.remembers != engines
+        assert t.window > 1 or torch.allclose(first["scores"], second["scores"]) == (engines == 1)
+    for kw, engines in (({}, 1), ({"window": 1}, 1), ({"memory": True}, 0)):  # a video that is over
+        calls.clear()
+        list(track(m, [x] * 2, whole=True, conf_thres=0.0, max_det=5, verbose=False, **kw))
+        assert len(calls) == 2 * engines
+    with pytest.raises(ValueError, match="no memory"):
+        Tracker(_model(propagate=False), memory=True)
 
 
 def test_clip_scores_by_hand():
@@ -453,6 +483,18 @@ def test_a_training_on_video_from_a_model_of_photos(family, data, tmp_path):
                                                                     **kw)
 
 
+@pytest.mark.parametrize("family", FAMILIES)
+def test_only_the_memory_trains_and_a_photo_stays_as_it_was(family, data, tmp_path):
+    start = _model(family, propagate=False)
+    path, ck = _run_yaml(data, tmp_path, start, video={"frames": 3, "val_clips": 0, "trainable": "memory"}, train={"mode": "video"})
+    out = EoMT(str(ck), device="cpu").train(str(path), epochs=1, name="m", project=str(tmp_path / "runs"), **FAST)
+    for name in ("best.pt", "last.pt"):  # the average and the live weights
+        trained = load_model(str(Path(out["weights_dir"]) / name)).state_dict()
+        moved = {k for k, v in trained.items() if k not in start.state_dict() or not torch.equal(v, start.state_dict()[k])}
+        assert moved == {"eomt.propagate.weight", "eomt.propagate.bias"}
+    assert trained["eomt.propagate.weight"].abs().sum() > 0
+
+
 def test_a_video_training_cut_short_goes_on_as_if_it_had_not(data, tmp_path):
     path, ck = _run_yaml(data, tmp_path, _model(propagate=False), video={"frames": 2, "val_clips": 0}, train={"mode": "video"})
     kw = {**FAST, "project": str(tmp_path / "runs"), "epochs": 2}
@@ -463,6 +505,8 @@ def test_a_video_training_cut_short_goes_on_as_if_it_had_not(data, tmp_path):
     EoMT(str(last), device="cpu").train(str(path), resume=True, **{k: v for k, v in kw.items() if k != "project"})
     a, b = (torch.load(tmp_path / "runs" / n / "weights" / "last.pt", weights_only=False)["model"] for n in ("whole", "cut"))
     assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+    long = EoMT(str(ck), device="cpu").train(str(path), name="long", video={"frames": 4, "chunk": 2, "val_clips": 1}, **kw)
+    assert long["best_key"] == "clips/idf1"  # a longer clip, in parts
 
 
 @pytest.mark.parametrize("kw, error", [
@@ -471,6 +515,10 @@ def test_a_video_training_cut_short_goes_on_as_if_it_had_not(data, tmp_path):
     ({"mode": "video", "multiview": {}}, "two trainings"),
     ({"mode": "video", "video": {"frame": 3}}, "unknown keys"),
     ({"mode": "video", "video": {"frames": 1}}, "2 or more"),
+    ({"mode": "video", "video": {"frames": 5, "chunk": 2}}, "divide video.frames=5"),
+    ({"mode": "video", "video": {"frames": 4, "chunk": 1}}, "2 or more"),
+    ({"mode": "video", "video": {"trainable": "head"}}, "all, memory"),
+    ({"mode": "video", "video": {"trainable": "memory"}, "optim": {"freeze_blocks": 4}}, "their groups choose"),
     ({"mode": "video", "val": {"best_key": "clips/idf"}}, "clips/idf1"),
 ])
 def test_a_wrong_video_setting_stops_the_run(data, tmp_path, kw, error):

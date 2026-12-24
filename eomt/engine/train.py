@@ -443,12 +443,13 @@ def _llrd_scale(name: str, num_layers: int, llrd: float) -> float:
     return 1.0
 
 
-def _default_freeze_blocks(size: str, multiview: bool, resume_ckpt: dict | None) -> int:
+def _default_freeze_blocks(size: str, groups: bool, resume_ckpt: dict | None) -> int:
     """``optim.freeze_blocks`` left unset: a resume keeps its run's (its optimizer state holds exactly the parameters
-    that trained; a run from before the option froze none), a multi-view post-training 0, else the size's default."""
+    that trained; a run from before the option froze none), a post-training whose ``trainable`` ``groups`` choose what trains 0,
+    else the size's default."""
     if resume_ckpt is not None:
         return int(((resume_ckpt.get("run_config") or {}).get("optim") or {}).get("freeze_blocks") or 0)
-    return 0 if multiview else DEFAULT_FREEZE_BLOCKS.get(size, 0)
+    return 0 if groups else DEFAULT_FREEZE_BLOCKS.get(size, 0)
 
 
 def _adamw(groups: list[dict], lr: float, weight_decay: float) -> torch.optim.AdamW:
@@ -481,10 +482,12 @@ def build_optimizer(model, lr: float, weight_decay: float, backbone_lr_mult: flo
 
 #: Parameter groups of a multi-view post-training -> name prefixes (the query blocks are added per model). The detail
 #: branch: its deformable attention goes with the query blocks it lives in, its readouts of the mask with the heads; its
-#: CNN stays frozen, like the FPN. In the detect family, what tells a query its box goes with the blocks.
+#: CNN stays frozen, like the FPN. In the detect family, what tells a query its box goes with the blocks. "memory": what a
+#: query takes of the frame before (a training on video).
 _MULTIVIEW_GROUPS = {
     "xview": ("eomt.xview.", "eomt.xview_trunk."),
     "matcher": ("matcher.",),
+    "memory": ("eomt.propagate.",),
     "query_blocks": ("eomt.cross_blocks.", "eomt.query.", "eomt.detail_branch.deform.", "eomt.detail_branch.v4.",
                      "eomt.detail_branch.v_fine.", "eomt.box_place."),
     "heads": ("eomt.class_predictor.", "eomt.mask_head.", "eomt.upscale_block.", "eomt.quality_head.", "eomt.box_head.",
@@ -505,7 +508,7 @@ def build_multiview_optimizer(model, lr: float, weight_decay: float, trainable: 
     explicit = sorted((k for k in trainable if k not in named), key=len, reverse=True)
     unknown = [k for k in explicit if not any(nm == k or nm.startswith(k + ".") for nm in names)]
     if unknown:
-        raise ValueError(f"multiview trainable {unknown}: neither a group ({sorted(named)}) nor a parameter-name prefix")
+        raise ValueError(f"trainable {unknown}: neither a group ({sorted(named)}) nor a parameter-name prefix")
 
     def group_of(name: str):
         if ".parametrizations.weight.0.lora_" in name:  # a LoRA factor (eomt.lora)
@@ -524,7 +527,7 @@ def build_multiview_optimizer(model, lr: float, weight_decay: float, trainable: 
         groups.setdefault((g, wd), {"params": [], "lr": lr * float(trainable[g]), "weight_decay": wd,
                                     "is_backbone": name.startswith(named["query_blocks"])})["params"].append(p)
     if not groups:
-        raise ValueError(f"multiview trainable {trainable}: no parameter of the model trains")
+        raise ValueError(f"trainable {trainable}: no parameter of the model trains")
     return _adamw(list(groups.values()), lr, weight_decay)
 
 
@@ -878,6 +881,21 @@ class _CsvLogger:
             csv.writer(f).writerow([row.get(k, float("nan")) for k in self.fields])
 
 
+def _clip_parts(micro: tuple, frames: int, chunk: int) -> list[tuple]:
+    """A micro-batch of clips of ``frames`` photos in a row as one for each ``chunk`` of their frames, in order."""
+    pixels, geom, classes, aux, set_ids, inst_ids, extras = micro
+    out = []
+    for first in range(0, frames, chunk):
+        at = [c + t for c in range(0, len(pixels), frames) for t in range(first, first + chunk)]
+
+        def of(x):
+            return x[at] if torch.is_tensor(x) else None if x is None else [x[i] for i in at]
+
+        out.append((pixels[at], of(geom), of(classes), {k: of(v) for k, v in aux.items()}, set_ids, of(inst_ids),
+                    None if extras is None else {k: of(v) for k, v in extras.items()}))
+    return out
+
+
 class _Forward(torch.nn.Module):
     """``fn(model, *args)`` as a module's forward, so that DistributedDataParallel sees every parameter a training step
     uses: the attribute, matcher and attention losses run on the model's outputs, outside ``model.forward``."""
@@ -982,12 +1000,17 @@ def _check_sizes(patch: int, imgsz: int, val_imgsz: int | None, imgsz_mix: dict 
                              f"{f'{low} or ' if low else ''}{low + patch}")
 
 
-def _check_freeze_blocks(n: int | None, size: str, multiview: bool) -> None:
+def _groups(mv, vid) -> dict[str, float] | None:
+    """The LR multipliers of the parameter groups a post-training trains (``trainable``); None: the whole model trains."""
+    return mv.groups() if mv is not None else vid.groups() if vid is not None else None
+
+
+def _check_freeze_blocks(n: int | None, size: str, groups: bool) -> None:
     """Raise unless a model of ``size`` can train with its first ``n`` blocks frozen (``optim.freeze_blocks``)."""
     below = EOMT_CONFIGS[size].num_hidden_layers - EOMT_CONFIGS[size].num_blocks
-    if n and (multiview or not 0 < n <= below):
-        raise ValueError(f"optim.freeze_blocks={n}: 1 to {below} (the blocks below the queries), and not with multiview "
-                         "(its `trainable` groups choose what trains)")
+    if n and (groups or not 0 < n <= below):
+        raise ValueError(f"optim.freeze_blocks={n}: 1 to {below} (the blocks below the queries), and not with multiview or "
+                         "video.trainable (their groups choose what trains)")
 
 
 def _check_group_by(group_by, photos) -> None:
@@ -1158,7 +1181,7 @@ def check_train(**kw) -> dict:
         elif a[key]:
             start, size = str(a[key]), None  # on the Hub: its size is not known
     if size:
-        _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None)
+        _check_freeze_blocks(ocfg.freeze_blocks, size, _groups(mv, vid) is not None)
     # the input size as train() resolves it; None: the start checkpoint's (a resume, a multi-view post-training, or a
     # warm start without one given)
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
@@ -1513,8 +1536,8 @@ def train(
             matcher_cfg = _matcher_config(src.get("matcher"), mv.match_rel_pos)
 
     if ocfg.freeze_blocks is None:
-        ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt)
-    _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None)
+        ocfg.freeze_blocks = _default_freeze_blocks(size, _groups(mv, vid) is not None, resume_ckpt)
+    _check_freeze_blocks(ocfg.freeze_blocks, size, _groups(mv, vid) is not None)
 
     # --- the run, as args.yaml and every checkpoint's run_config record it
     if isinstance(pretrained, str) and pretrained not in ("dinov2", "coco") and Path(pretrained).is_dir():
@@ -1615,8 +1638,8 @@ def train(
                  "parameters)")
 
     def make_optimizer():
-        if mv is not None:
-            return build_multiview_optimizer(net, ocfg.lr0, ocfg.weight_decay, mv.groups())
+        if _groups(mv, vid) is not None:
+            return build_multiview_optimizer(net, ocfg.lr0, ocfg.weight_decay, _groups(mv, vid))
         return build_optimizer(net, ocfg.lr0, ocfg.weight_decay, ocfg.backbone_lr_mult, ocfg.llrd)
 
     optimizer = make_optimizer()
@@ -1627,6 +1650,9 @@ def train(
               + (f", LoRA {lora_cfg} on blocks {sorted({int(n.split('.')[2]) for n, _ in net.named_parameters() if '.lora_' in n})}"
                  if lora_cfg else "")
               + f"; training {mv.groups()} ({n_train:.1f} M parameters), the rest of the checkpoint is frozen")
+    elif _groups(mv, vid) is not None:
+        n_train = sum(p.numel() for p in net.parameters() if p.requires_grad) / 1e6
+        LOG.info(f"[video] training {vid.groups()} ({n_train:.1f} M parameters), the rest of the checkpoint is frozen")
     if resume_ckpt is not None:
         net.load_state_dict(resume_ckpt["model"])
         optimizer.load_state_dict(resume_ckpt["optimizer"])
@@ -1634,13 +1660,14 @@ def train(
     cross_view = net.eomt.xview is not None
     geom_key = "box_labels" if is_detect else "mask_labels"
 
-    def micro_step(m, pixel_values, geom_labels, class_labels, aux_labels, set_ids=None, inst_ids=None, extras=None):
+    def micro_step(m, pixel_values, geom_labels, class_labels, aux_labels, set_ids=None, inst_ids=None, extras=None,
+                   carry=None):
         """One micro-batch: the model's loss (detection, in the forward) plus the matching and attribute losses on the
         final prediction's matching, gated. Returns ``(loss, stats)``, the stats as device tensors."""
         partial = {} if extras is None else {"ignore_masks": extras["ignore"], "neg_weight": extras["neg_weight"],
                                              "canvas": extras.get("canvas")}
         if vid is not None:
-            partial.update(clip=vid.frames, inst_ids=inst_ids)
+            partial.update(clip=vid.chunk or vid.frames, inst_ids=inst_ids, carry=carry)
         attn_w = mv.attn_w if mv is not None and cross_view else 0.0
         out = m(pixel_values, class_labels=class_labels, set_ids=set_ids if cross_view else None,
                 keep_xview_attn=attn_w > 0, **{geom_key: geom_labels}, **partial)
@@ -1851,11 +1878,18 @@ def train(
             if step % accum_steps == 0:
                 optimizer.zero_grad(set_to_none=True)
             boundary = (step + 1) % accum_steps == 0 or (step + 1) == iters_per_epoch
-            with step_model.no_sync() if world > 1 and not boundary else contextlib.nullcontext():
-                with torch.amp.autocast("cuda", enabled=amp_on, dtype=autocast_dtype):
-                    loss, stats = step_model(pixel_values, geom_labels, class_labels, aux_labels, set_ids, inst_ids,
-                                             extras)
-                scaler.scale(loss / accum_steps).backward()
+            micro = (pixel_values, geom_labels, class_labels, aux_labels, set_ids, inst_ids, extras)
+            parts = [micro] if vid is None or not vid.chunk else _clip_parts(micro, vid.frames, vid.chunk)
+            loss, stats, carry = 0.0, {}, {}  # carry: what a part of a clip leaves to the next one
+            for k, part in enumerate(parts):
+                with step_model.no_sync() if world > 1 and not (boundary and k + 1 == len(parts)) else contextlib.nullcontext():
+                    with torch.amp.autocast("cuda", enabled=amp_on, dtype=autocast_dtype):
+                        part_loss, part_stats = step_model(*part, carry)
+                    scaler.scale(part_loss / (accum_steps * len(parts))).backward()
+                loss = loss + part_loss.detach() / len(parts)
+                part_aux, stats_aux = part_stats.get("aux", {}), stats.get("aux", {})
+                stats = {**part_stats, **({"aux": {n: tuple(a + b for a, b in zip(v, stats_aux[n])) if n in stats_aux else v
+                                                   for n, v in part_aux.items()}} if part_aux else {})}
             if boundary:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(net.parameters(), ocfg.clip_norm)
@@ -1946,7 +1980,7 @@ def train(
             with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []), _inference_numerics():
                 torch.manual_seed(0)
                 metrics, aux_pc = validate_parts(
-                    eval_model, val_parts, device=dev, batch=batch * (vid.frames if vid is not None else 1), workers=workers,
+                    eval_model, val_parts, device=dev, batch=batch * (vid.chunk or vid.frames if vid is not None else 1), workers=workers,
                     conf_thres=vcfg.conf_thres, max_det=vcfg.max_det, amp=amp, verbose=main, is_detect=is_detect,
                     aux_iou_gate=acfg.iou_gate,
                     aux_class_gate=acfg.class_gate, link_group_by=link["link_group_by"], link_conf=link_conf,

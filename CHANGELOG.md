@@ -21,7 +21,10 @@ less. Everything else computes what it did.
     its frames, its attributes and the frames it was in.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
   - A model with TensorRT engines (`compile()`) runs a video by them: 63 -> 34 ms a frame with an L on an RTX 3090 (720p, 14
-    objects a frame). Not one with a memory of the frame before.
+    objects a frame), unless it uses a memory of the frame before.
+  - `memory`: a model trained on video remembers the frame before only with `window=1` (`True` / `False`: always / never).
+    With a window or `whole=True`, the mean of frames that looked on their own is as good or better: F1 85.3 -> 86.7 % with an
+    L in clips of 60 frames, 61.8 -> 64.4 with a model of small marks, the same with S.
 - **Drawing the masks of a frame or a photo is faster**, with the same pixels: 15 masks on 720 x 1280, 75 -> 27 ms.
 - **`train(mode="video")`** from a checkpoint, on the same photos, and a `video` section for its clips. It keeps the
   checkpoint's architecture, loss weights, attribute heads and `inference` settings; `batch` counts clips. Each validation
@@ -33,6 +36,10 @@ less. Everything else computes what it did.
   (`propagate="found"`, `video.memory`), so that the rest find what comes in: of the objects that enter a clip, S found 21 % in
   their first frame, and 11 % when every query remembers. `forward(memory=...)` for a frame, `forward(clip=T)` for clips.
   With the weights of VidEoMT-S, the masks and classes are those of its authors' code.
+- **What trains** (`video.trainable`): `all` (default), `memory` (that layer alone: a photo gives what the checkpoint gave, to
+  the bit) or `{group or prefix: LR multiplier}`, as `multiview.trainable`.
+- **Clips longer than what fits** (`video.chunk`): trained that many frames at a time, the memory and the query of each
+  object going on from one part to the next. An option: with S, 20 frames were no better than 5.
 - **An object keeps its query through a clip** (`eomt.loss.match_clips`): the one it was matched to where it first appears.
 - **Clips made of annotated photos** (`eomt.data.clips`: `CocoClips`, `VideoConfig`): a camera that pans, zooms and turns,
   instances of other photos that move over it, something that hides an object for a moment, light and motion blur; or, with

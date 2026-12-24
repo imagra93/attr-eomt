@@ -236,7 +236,8 @@ def match_predictions(matcher, predictions, targets, class_labels) -> list[list[
 
 
 def match_clips(matcher, predictions, targets, class_labels, *, inst_ids: list[Tensor], frames: int,
-                forgot: list[Tensor | None] | None = None) -> list[list[tuple[Tensor, Tensor]]]:
+                forgot: list[Tensor | None] | None = None,
+                owners: list[dict[int, int]] | None = None) -> list[list[tuple[Tensor, Tensor]]]:
     """:func:`match_predictions` for clips of ``frames`` photos in a row: an instance (``inst_ids``, per photo the
     instance each of its targets is) goes with one query through its clip, as a tracker should have it.
 
@@ -245,17 +246,19 @@ def match_clips(matcher, predictions, targets, class_labels, *, inst_ids: list[T
     one's is the query it keeps. From then on every prediction has it at that query, whatever it costs; while it is out of
     sight that query is of nothing ("no object") and still its own. ``forgot`` ``(clips, Q)`` bool, per frame (None: none):
     the queries that lost their memory before it, whose instances are matched afresh. A negative id: matched in each frame
-    on its own."""
+    on its own. ``owners``, per clip the query each instance has: of the frames before these, if the clip comes in parts;
+    updated."""
     costs = _on_host([c for geometry, classes in predictions for c in matcher.costs(geometry, classes, targets, class_labels)])
     b, dev = len(class_labels), predictions[0][1].device
     out: list[list] = [[None] * b for _ in predictions]
     for first in range(0, b, frames):
-        owner: dict[int, int] = {}  # instance -> its query
+        owner: dict[int, int] = {} if owners is None else owners[first // frames]  # instance -> its query
         for t in range(frames):
             k = first + t
             if forgot is not None and forgot[t] is not None:
                 lost = set(forgot[t][first // frames].nonzero().flatten().tolist())
-                owner = {i: q for i, q in owner.items() if q not in lost}
+                for i in [i for i, q in owner.items() if q in lost]:
+                    del owner[i]
             ids = inst_ids[k].tolist()
             known = [j for j, i in enumerate(ids) if i in owner]
             new = [j for j, i in enumerate(ids) if i not in owner]

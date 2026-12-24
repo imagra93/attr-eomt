@@ -638,7 +638,7 @@ answers of an S were wrong frame by frame, and 7 % this way.
 
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
-takes that to 26 and 34 ms: 39 and 29 frames a second. A model with a memory (below) runs in PyTorch.
+takes that to 26 and 34 ms: 39 and 29 frames a second. A model that uses its memory (below) runs in PyTorch.
 
 On 57 clips made of held-out photos of one dataset (a camera goes in to one part, on to another and back out, so that nearly
 everything leaves the frame and returns; masks, one seed each), of the objects that came back, those with the identity they
@@ -650,7 +650,12 @@ had:
 | S, trained on photos | 10 % | 51 % | **81 %** |
 | S, trained on video | 10 % | 44 % | **90 %** |
 
-Not measured: an object seen again from another side. [`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py)
+**From another side**, in real photos: with an L trained on photos, over several photos of a subject as if they were the frames
+of a video (small marks), of the objects seen again in another photo 95 % were known as the same one, and 1 % of the new ones
+were taken for one already seen (against an approximate reference). Not measured: telling apart two marks of a kind on the
+same part.
+
+[`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py)
 is a tracker from outside (ByteTrack) on the same results.
 
 ### Training on video
@@ -665,6 +670,12 @@ near the threshold comes and goes. A model for video starts each query from what
 objects found in one of two frames in a row and not in the other went from 5.8 to 3.7 % with S; with L, which flickers half as
 much to begin with, from 2.7 to 2.4 %, with the same F1 (one short training each; the L with `memory: all`).
 
+**`track()` uses that memory only with `window=1`**, where each frame is shown by its own score. A frame that remembers says
+again what the one before said, so their mean says less than the mean of frames that looked on their own. The same L without
+its memory, in clips of 60 frames: F1 84.1 -> 85.2 % with `window=8` and 85.3 -> 86.7 with `whole=True`; a model of small marks,
+58.8 -> 61.5 and 61.8 -> 64.4 (right at an IoU of 0.2). With S there was no difference (69.5 and 69.5, 70.9 and 71.2).
+`memory=True` or `False` says it outright. Without it the video also runs by the TensorRT engines.
+
 Only the queries that held an object remember it (`memory: found`): the others look at the frame as at a photo, and find what
 comes in. When every query remembers (`memory: all`, as VidEoMT), of the objects that enter a clip S found half as many in
 their first frame (11 against 21 %), and was no better at anything else.
@@ -674,8 +685,18 @@ The training keeps the checkpoint's architecture, loss weights, attribute heads 
 of each clip is a photo as before, so that the model goes on predicting photos. In a run config: `train: {mode: video,
 init_weights: ...}` and, for the clips, a `video` section.
 
+**Only the memory** (`trainable: memory`) trains that layer, 1 million weights of an L's 348, and leaves the rest of the
+checkpoint as it was: a photo alone gives its result, to the bit. For a model that serves photos too. With S (4 epochs, half
+the time) the flicker went 5.3 -> 3.3 % with a slow camera, as with the whole model (3.7), and F1 68.7 -> 69.3 % (69.9); in
+clips of 60 frames, 8.3 -> 6.0 % and F1 70.9 -> 69.8. With a model of small marks it was worse than no memory: it also
+carried on what was not there, and F1 fell by 2 to 6 points. `trainable` also takes groups or prefixes of parameters with a
+multiplier of `lr0`, as `multiview` does.
+
 A clip takes the memory of as many photos as it has frames: for L at 644 px, one of 5 frames does not fit in 24 GB, and with
-`recompute_masks: true` it takes 14 GB.
+`recompute_masks: true` it takes 14 GB. Longer clips fit in parts: `frames: 20, chunk: 5` trains 5 frames at a time, and the
+memory and the query of each object go on from one part to the next (the gradient does not). Give them slower paces (`pan`,
+`zoom`, `rotate`: they are per frame). With S, on the same number of frames, 20 were no better than 5 (F1 68.7 and 69.9 %
+with a slow camera, 70.1 and 71.1 in clips of 60 frames).
 
 ### Video out of photos
 

@@ -37,6 +37,9 @@ from .transforms import (_PROB_FIELDS, AugConfig, TrainAugment, _affine, _apply_
 
 #: The most a clip of boxes turns, in degrees: the box of what turned is only an estimate (as in ``aug.rotate_deg``).
 _BOX_TURN = 10.0
+#: What trains in a training on video (``VideoConfig.trainable``): parameter group -> multiplier of ``optim.lr0``, and the rest
+#: of the checkpoint stays frozen; None: all of it trains, as on photos.
+VIDEO_TRAINABLE: dict[str, dict[str, float] | None] = {"all": None, "memory": {"memory": 1.0}}
 #: How far the camera may look past the photo's border, as a share of the frame.
 _MARGIN = 0.25
 #: The largest object laid over a clip, as a share of the frame.
@@ -63,8 +66,16 @@ class VideoConfig:
     ``memory``: which queries start a frame from what they were in the one before, ``found`` (those that held an object) or
     ``all`` (as VidEoMT; a new object then waits for a query with nothing else in mind). The weights are the same ones.
 
+    ``trainable``: what trains. ``all``: the whole model. ``memory``: only what a query takes of the frame before, so that a
+    photo alone gives the checkpoint's result, to the bit. Or ``{group or parameter-name prefix: LR multiplier}``, as in a
+    multi-view post-training (groups ``memory``, ``query_blocks``, ``heads``).
+
     ``query_drop``: the share of the queries that forget, at each frame. An object whose query forgot has to be found
     again, by any query: without it a model stops looking for new objects.
+
+    ``chunk``: a clip is trained that many frames at a time (0: all of them at once): the memory, and which query holds each
+    object, go on from one part to the next, and the gradient does not. A long clip takes the GPU memory of a short one. Its
+    paces are per frame: a clip four times as long needs them slower.
 
     ``val_clips``: the validation photos made into fixed clips, that the model is scored on as a tracker (``clips/...``)."""
 
@@ -80,7 +91,9 @@ class VideoConfig:
     closeup_prob: float = 0.0
     closeup_zoom: float = 8.0
     memory: str = "found"
+    trainable: str | dict = "all"
     query_drop: float = 0.1
+    chunk: int = 0
     val_clips: int = 200
 
     def __post_init__(self) -> None:
@@ -91,8 +104,14 @@ class VideoConfig:
         for name in ("motion_blur_prob", "paste_prob", "occlude_prob", "closeup_prob", "query_drop"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"video.{name}={getattr(self, name)}: from 0 to 1")
+        if isinstance(self.chunk, bool) or not isinstance(self.chunk, int) or self.chunk and (
+                self.chunk < 2 or self.frames % self.chunk):
+            raise ValueError(f"video.chunk={self.chunk!r}: 0 (the whole clip), or 2 or more frames that divide "
+                             f"video.frames={self.frames}")
         if self.memory not in ("found", "all"):
             raise ValueError(f"video.memory={self.memory!r}: found or all")
+        if isinstance(self.trainable, str) and self.trainable not in VIDEO_TRAINABLE:
+            raise ValueError(f"video.trainable={self.trainable!r}: one of {', '.join(VIDEO_TRAINABLE)}, or a dict")
         if not 0 <= self.pan < 1 or not 0 <= self.light < 1:
             raise ValueError(f"video.pan={self.pan}, video.light={self.light}: shares, from 0 up to 1")
         if not self.zoom >= 1:
@@ -101,6 +120,10 @@ class VideoConfig:
             raise ValueError(f"video.closeup_zoom={self.closeup_zoom}: a factor, 2 or more")
         if not 0 <= self.rotate <= 45:
             raise ValueError(f"video.rotate={self.rotate}: degrees between two frames, 0 to 45")
+
+    def groups(self) -> dict[str, float] | None:
+        """The LR multiplier of each parameter group or prefix that trains; None: the whole model does."""
+        return VIDEO_TRAINABLE[self.trainable] if isinstance(self.trainable, str) else dict(self.trainable)
 
 
 def _sway(x: float, lo: float, hi: float) -> float:

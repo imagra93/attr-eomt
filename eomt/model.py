@@ -1108,6 +1108,7 @@ class EoMTEncoder(nn.Module):
         memory: torch.Tensor | None = None,
         clip: int | None = None,
         inst_ids: list[torch.Tensor] | None = None,
+        carry: dict | None = None,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -1130,14 +1131,15 @@ class EoMTEncoder(nn.Module):
         each photo's (None: a first frame, as any photo). ``clip``: the batch is clips of that many frames, each one's in a
         row, predicted frame by frame with their memory; in training ``inst_ids``, per photo, says which instance of its
         clip each target is, and an instance keeps the query it was first matched to
-        (:func:`~eomt.loss.match_clips`)."""
+        (:func:`~eomt.loss.match_clips`). ``carry``, for clips that come in parts: a dict, empty for the first part, that
+        takes what one leaves to the next (the memory, without its gradient, and the query of each instance)."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
         if (memory is not None or clip) and self.propagate is None:
             raise ValueError("this model has no memory of the frame before: train it on video first (mode='video')")
         if clip:
             return self._forward_clips(pixel_values, clip, trunk, box_labels if self.family == "detect" else mask_labels,
-                                       class_labels, inst_ids, ignore_masks, neg_weight)
+                                       class_labels, inst_ids, ignore_masks, neg_weight, carry)
         device = pixel_values.device
         shapes = _Photos.of(pixel_values, canvas, self.config.patch_size)
         if self.xview is None:
@@ -1172,7 +1174,7 @@ class EoMTEncoder(nn.Module):
         return recall
 
     def _forward_clips(self, pixel_values, frames: int, trunk, geom_labels, class_labels, inst_ids, ignore_masks,
-                       neg_weight) -> EoMTOutput:
+                       neg_weight, carry: dict | None = None) -> EoMTOutput:
         """:meth:`forward` for clips of ``frames`` photos in a row: the blocks below the queries on all of them at once,
         the query blocks frame after frame, each frame's queries with what those of the one before ended as."""
         b, hw = pixel_values.shape[0], tuple(pixel_values.shape[-2:])
@@ -1180,19 +1182,21 @@ class EoMTEncoder(nn.Module):
             raise ValueError(f"{b} photos are no whole number of clips of {frames} frames")
         training = self.training and geom_labels is not None
         trunk = self._trunk(pixel_values) if trunk is None else trunk
-        runs, memory, forgot = [], None, [None]
+        carry = {} if carry is None else carry
+        owners = carry.setdefault("owners", [{} for _ in range(b // frames)])
+        runs, memory, forgot = [], carry.get("memory"), []
         for t in range(frames):  # frame t of every clip
             p = _Photos(list(range(b // frames)), pixel_values[t::frames], self.config.patch_size)
+            forgot.append(None)
             if memory is not None:
                 p.recall = self.recall(memory)
                 if training and self.query_drop > 0:
-                    forgot.append(torch.rand(p.recall.shape[:2]) < self.query_drop)  # on the CPU: the matching reads it
+                    forgot[-1] = torch.rand(p.recall.shape[:2]) < self.query_drop  # on the CPU: the matching reads it
                     p.recall = p.recall.masked_fill(forgot[-1].to(p.recall.device, non_blocking=True)[..., None], 0.0)
-                else:
-                    forgot.append(None)
             self._run([p], trunk[t::frames], [], training, None)
             memory = p.memory
             runs.append(p)
+        carry["memory"] = memory.detach()
 
         def in_a_row(parts: list[torch.Tensor]) -> torch.Tensor:
             return torch.stack(parts, 1).flatten(0, 1)  # the batch's order: each clip's frames together
@@ -1203,7 +1207,7 @@ class EoMTEncoder(nn.Module):
         whole.hidden, whole.memory = in_a_row([p.hidden for p in runs]), in_a_row([p.memory for p in runs])
         whole.quality = in_a_row([p.quality for p in runs]) if self.quality_head is not None else None
         return self._finish([whole], hw, geom_labels if training else None, class_labels, ignore_masks, neg_weight,
-                            partial(match_clips, inst_ids=inst_ids, frames=frames, forgot=forgot))
+                            partial(match_clips, inst_ids=inst_ids, frames=frames, forgot=forgot, owners=owners))
 
     def _run(self, shapes: list[_Photos], trunk, sets: list, training: bool, xview_cache: list | None) -> None:
         """The blocks on the photos of ``shapes`` (those below the queries but for what ``trunk`` holds), and the
@@ -1709,8 +1713,9 @@ class EoMTModel(nn.Module):
         memory: torch.Tensor | None = None,
         clip: int | None = None,
         inst_ids: list[torch.Tensor] | None = None,
+        carry: dict | None = None,
     ):
-        video = {} if memory is None and not clip else {"memory": memory, "clip": clip, "inst_ids": inst_ids}
+        video = {} if memory is None and not clip else {"memory": memory, "clip": clip, "inst_ids": inst_ids, "carry": carry}
         out = self.eomt(
             pixel_values=pixel_values,
             mask_labels=mask_labels,

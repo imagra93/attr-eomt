@@ -275,8 +275,9 @@ class Tracker:
     is: the same number in every frame that shows it, also when it comes back after something hid it or it left the frame.
     What was seen before is the tracker's: one for each video (or :meth:`reset` between them), and the frames in their order.
 
-    A model trained on video also remembers from one frame to the next, and flickers less; one of photos looks at each frame
-    as at a photo, and its objects are told apart all the same.
+    A model of photos looks at each frame as at a photo, and its objects are told apart all the same. One trained on video can
+    also remember the frame before (``memory``), and flickers less. A frame that remembers says again what that one said, so
+    their mean says less than that of frames that looked on their own: by default (None) it remembers only with ``window=1``.
 
     ``window``: a frame shows an object if the mean of its scores in its last ``window`` frames (and half of a 0 while they
     are fewer) reaches ``conf_thres``; ``scores`` is that mean. So a dip does not hide it, and what a frame hardly took for an
@@ -288,20 +289,23 @@ class Tracker:
     a class with that IoU are one object, and only one stays (1: both do). ``average``: the categorical attributes (``aux``)
     are the object's, by all the frames it was seen in so far (False: this frame's alone); the regressed ones are always the
     frame's. The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
-    TensorRT engines, unless it remembers: they are of photos, and there it runs in PyTorch (or ``compile("torch")``)."""
+    TensorRT engines, but not while it remembers: they are of photos, and there it runs in PyTorch (or ``compile("torch")``)."""
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
-                 same_iou: float = 0.7, average: bool = True, window: int = 8):
+                 same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None):
         if window < 1:
             raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
             raise ValueError(f"max_gap={max_gap}: a number of frames, 1 or more, or None")
         if not 0 < same_iou <= 1:
             raise ValueError(f"same_iou={same_iou}: an IoU, over 0 and up to 1 (off)")
+        has = bool(getattr(model, "propagate", False))
+        if memory and not has:
+            raise ValueError("memory=True: this model has no memory of the frame before: train it on video first (mode='video')")
         self.model, self.max_gap, self.same_iou = model.eval(), max_gap, float(same_iou)
         self.average, self.window = bool(average), int(window)
-        self.remembers = bool(getattr(model, "propagate", False))
+        self.remembers = has and (int(window) == 1 if memory is None else bool(memory))
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
         self._amp = amp
@@ -492,9 +496,11 @@ def track(model, source, *, plot: bool = False, save: str = "runs/track", fps: f
     OpenCV, the ``track`` extra), a folder of images or a list of them, or any iterable of frames, such as a camera's.
     ``plot``: also write ``<save>/<name>.mp4`` with each object in a colour of its own (``fps``: the video's, else 10), as
     the results are read. ``whole``: see the video to its end first, and show in each frame what the video has
-    (:meth:`Tracker.whole`): for a file, not for a camera. ``kw``: the :class:`Tracker`'s."""
+    (:meth:`Tracker.whole`): for a file, not for a camera. ``kw``: the :class:`Tracker`'s (its ``memory``: off with ``whole``)."""
     if whole and plot and isinstance(source, Iterator):
         raise ValueError("track(whole=True, plot=True) goes over the frames twice: give a video file, a folder or a list")
+    if whole and kw.get("memory") is None:
+        kw["memory"] = False  # all the frames are put together, as with a window
     tracker = Tracker(model, **kw)
     return Track(tracker, _follow(tracker, source, plot, save, fps, whole, verbose, alpha, show_scores))
 
