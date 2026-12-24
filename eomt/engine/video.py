@@ -457,6 +457,7 @@ class Tracker:
         """A frame's result, on the CPU, with what is of its objects and not of the frame."""
         result["scores"] = torch.tensor(scores, dtype=result["scores"].dtype)
         result["track_ids"], result["frame"] = torch.tensor(numbers, dtype=torch.long), at
+        result["num_detections"] = len(who)
         for name, said in (result.get("aux") or {}).items() if self.average and who else ():
             probs = torch.from_numpy(self._objects.attributes(who, name, said["probs"].shape[1])).to(said["probs"].dtype)
             said["probs"], said["ids"] = probs, torch.where(said["ids"] < 0, said["ids"], probs.argmax(-1))

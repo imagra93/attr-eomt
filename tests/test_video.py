@@ -396,6 +396,14 @@ def test_a_reset_forgets_and_a_model_of_photos_is_followed_too(remembers):
     assert torch.equal(first["scores"], again["scores"]) and again["track_ids"].tolist() == first["track_ids"].tolist() and again["frame"] == 0
 
 
+def test_a_result_counts_what_it_shows():
+    """With a window a tracker also finds what it does not show yet: ``num_detections`` is of what it shows."""
+    x, m = Image.new("RGB", (80, 60)), _model(propagate=False)
+    scores = Tracker(m, conf_thres=0.0, window=1, same_iou=1)(x)["scores"]
+    r = Tracker(m, conf_thres=float(scores.median()), same_iou=1)(x)
+    assert r["num_detections"] == len(r["scores"]) == len(r["track_ids"]) < len(scores)
+
+
 def test_a_model_remembers_where_no_frames_are_averaged_and_its_engines_take_the_rest():
     x, calls = Image.new("RGB", (80, 60)), []
     m = _remember(_model())
