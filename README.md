@@ -718,11 +718,27 @@ ended, not before.
 to change its mind. With `context=True` (in `track()` and `tracker()`, with masks or boxes, any checkpoint) the model sees a
 frame with the features of the last ones: between its ViT and its queries, the vector of each patch is averaged with the one
 that its place had, carried by the optical flow, and one that is no longer alike does not count. Nothing is trained, the model
-looks no more times, and it takes 4 ms a frame. On the same ten videos, at the same number of marks on the screen: from one look
-to the next, those that go off or come on, 30.8 -> 25.8 % for the looks alone (a model of large objects, 2.8 -> 2.2 %) and
-10.0 -> 8.9 % with `steady=True`, where the second is within the noise of ten videos; their contour, 69.6 -> 71.3 %. It
-steadies, it does not find more: in clips with their truth the F1 is about the same (70.0 and 69.1 %), and the scores come out a bit
-lower, so that at the same `conf_thres` it shows fewer marks. It is off by default. With it the model runs in PyTorch.
+looks no more times, and it takes 4 ms a frame, or less than 1 where the tracker already follows the picture. On the same ten
+videos, at the same number of marks on the screen: from one look to the next, those that go off or come on, 30.8 -> 25.8 % for
+the looks alone (a model of large objects, 2.8 -> 2.2 %) and 10.0 -> 8.9 % with `steady=True`, where the second is within the
+noise of ten videos; their contour, 69.6 -> 71.3 %. It steadies, it does not find more: in clips with their truth the F1 is
+about the same (70.0 and 69.1 %), and the scores come out a bit lower, so that at the same `conf_thres` it shows fewer marks.
+It is off by default. With it the model runs in PyTorch.
+
+The same holds away from those models. With the public EoMT-L of COCO, untouched, on 160 clips of 16 frames made of photos of COCO
+val2017 (a camera moves over each, and each frame has a noise and a JPEG of its own), at the number of marks that the model alone
+shows at 0.3, without -> with the context, and the 95 % interval of the difference:
+
+| the camera moves, a frame | found in only one of two frames in a row | mask AP | contour, frame to frame |
+|---|---|---|---|
+| 0.5 % of its view | 4.2 -> **2.9 %** [-1.9, -0.9] | 52.0 -> 51.7 | 95.3 -> 95.9 % |
+| 2 % | 6.1 -> **5.1 %** [-1.4, -0.6] | 48.9 -> 48.8 | 94.1 -> 94.3 % |
+| 5 % | 7.8 -> **7.1 %** [-1.2, -0.2] | 47.0 -> 47.1 | 93.8 -> 94.1 % |
+
+A memory that does not follow the picture costs 1.9 of AP in the first row and steadies nothing in the last. **A tracker does as much
+or more**: the mean score of each object over its frames gives 2.8, 3.8 and 5.9 % there, and with the context as well 2.3, 3.7 and
+5.5 %, a sure gain in the first row only [-1.0, -0.2]. What the context always adds to it is a steadier contour (+0.3 to +0.6). These
+are flat photos: no real video with its truth has been measured.
 
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))

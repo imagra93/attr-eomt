@@ -32,7 +32,7 @@ less. Everything else computes what it did.
     to 15 large objects, also while the GPU is busy. It turns `steady` on.
   - `context=True`: the model sees each frame with the features of the last ones. Between its ViT and its queries, the vector of
     each patch is averaged with the one that its place had, carried by the optical flow and by how alike they are (it needs
-    OpenCV). Nothing is trained and it looks no more times: 4 ms a frame. Off by default: README, "On a screen, live".
+    OpenCV). Nothing is trained and it looks no more times: 4 ms a frame at most. Off by default: README, "On a screen, live".
   - `one_place`: finds in the same place are one object, also when they say different classes, and its class is what all its
     frames say, so that a model that doubts between two classes does not have a thing twice. On with masks: of 100 objects
     found, those listed again went 107 -> 16 with a model of small marks and 23 -> 8 with one of large objects, and the F1 of
