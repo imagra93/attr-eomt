@@ -2,7 +2,10 @@
 
 import csv
 import json
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +18,7 @@ from eomt.box_loss import box_cxcywh_to_xyxy
 from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.predict import predict_image
-from eomt.engine.steady import Steady
+from eomt.engine.steady import Steady, shapes_of
 from eomt.engine.train import _clip_parts
 from eomt.engine.video import ClipScores, Tracker, _covered, _Objects, clip_metric_keys, evaluate_clips, track
 from eomt.loss import match_clips
@@ -458,9 +461,7 @@ def test_what_an_object_lies_on_is_voted_by_its_frames(monkeypatch, tmp_path):
               id(marks): [finds([mark, far], [0, 1])] * 3}
 
     def look(self, frame):
-        r = script[id(self.model)][self.frame]
-        self._looks.append(self.frame)
-        self.frame += 1
+        r = script[id(self.model)][self._objects.frame]
         embed = torch.eye(4)[r["classes"]]
         return dict(r), *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["masks"], embed, None,
                                             {n: v["probs"] for n, v in r.get("aux", {}).items()}, r["scores"].tolist(), 0.5)
@@ -509,26 +510,49 @@ def test_what_is_shown_goes_with_the_picture(boxes):
     s = Steady()
     with pytest.raises(ValueError, match="has to be looked at"):
         s.now()
+    def look(shape, **kw):
+        r = _marks(shape, boxes)
+        return s.mix(r, [7], shapes_of(r), **kw)
+
     s.see(_scene())
-    first, who = s.mix(_marks((40, 30, 80, 60), boxes), [7], {7}, None)
-    assert who == [7] and first["boxes"].tolist() == [[40, 30, 80, 60]] and first["carried"].tolist() == [False]
+    first = look((40, 30, 80, 60))
+    assert first["boxes"].tolist() == [[40, 30, 80, 60]] and first["carried"].tolist() == [False]
     for k in range(1, 6):
         s.see(_scene(4 * k, 2 * k))
-        r, who = s.now()
-        assert who == [7] and r["carried"].tolist() == [True] and r["scores"].tolist() == first["scores"].tolist()
+        r = s.now()
+        assert r["carried"].tolist() == [True] and r["scores"].tolist() == first["scores"].tolist()
         assert (r["boxes"] - torch.tensor([[40 + 4 * k, 30 + 2 * k, 80 + 4 * k, 60 + 2 * k]])).abs().max() <= 1.5, k
         assert boxes or r["masks"].shape == (1, 120, 160)
-    # the next look: its shape is mixed with the one that came along; one that is elsewhere stands alone; and another size
-    # of picture, or another picture, lets go of it
-    at = torch.tensor([[60, 40, 100, 70]])
-    r, _ = s.mix(_marks((60, 40, 100, 78), boxes), [7], {7}, None)
-    assert (r["boxes"] - at).abs().max() <= 4 and r["carried"].tolist() == [False]
-    assert s.mix(_marks((110, 80, 150, 110), boxes), [7], {7}, None)[0]["boxes"].tolist() == [[110, 80, 150, 110]]
+    # the next look: its shape is mixed with the one that came along; one that is elsewhere stands alone
+    r = look((60, 40, 100, 78))
+    assert (r["boxes"] - torch.tensor([[60, 40, 100, 70]])).abs().max() <= 4 and r["carried"].tolist() == [False]
+    assert look((110, 80, 150, 110))["boxes"].tolist() == [[110, 80, 150, 110]]
+    # what a look says of a picture of before comes from there
+    then = s.picture
+    for k in range(6, 9):
+        s.see(_scene(4 * k, 2 * k))
+    r = look((10, 40, 50, 70), then=then)
+    assert (r["boxes"] - torch.tensor([[22, 46, 62, 76]])).abs().max() <= 1.5 and r["carried"].tolist() == [True]
+    # another picture, or another size of it, lets go of it
     s.see(_scene(seed=5))
-    assert s.now()[1] == [] and s.now()[0]["boxes"].shape == (0, 4)
-    s.mix(_marks((40, 30, 80, 60), boxes), [7], {7}, None)
+    assert s.now()["boxes"].shape == (0, 4) and len(s.now()["scores"]) == 0
+    look((40, 30, 80, 60))
+    then = s.picture
     s.see(_scene()[:100])
-    assert s.now()[1] == []
+    assert len(s.now()["scores"]) == 0 and len(look((40, 30, 80, 60), then=then)["scores"]) == 0
+
+
+def test_a_mask_of_a_large_frame_is_carried_on_a_smaller_one():
+    """2400 x 1800, carried on 960 x 720: what comes back is what went in, by a pixel or two."""
+    frame = np.asarray(Image.fromarray(_scene()).resize((2400, 1800)))
+    m = torch.zeros(2, 1800, 2400, dtype=torch.bool)
+    m[0, 300:900, 500:1400] = m[1, 1700:, 2000:] = True
+    r = {"boxes": torch.zeros(2, 4), "masks": m, "scores": torch.ones(2), "classes": torch.zeros(2), "query_idx": torch.arange(2)}
+    s = Steady()
+    s.see(frame)
+    out = s.mix(r, [0, 1], shapes_of(r))
+    assert ((out["masks"] & m).sum((1, 2)) / (out["masks"] | m).sum((1, 2)) > 0.99).all()
+    assert (out["boxes"] - torch.tensor([[500, 300, 1400, 900], [2000, 1700, 2400, 1800]])).abs().max() <= 2
 
 
 @pytest.mark.parametrize("boxes", [False, True])
@@ -540,8 +564,6 @@ def test_what_a_frame_misses_stays_on_while_its_scores_say_so(boxes, monkeypatch
 
     def look(self, frame):
         k = self._objects.frame
-        self._looks.append(self.frame)
-        self.frame += 1
         r = _marks((40 + 4 * k, 30, 80 + 4 * k, 60), boxes, there[k])
         return r, *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["boxes" if boxes else "masks"],
                                       torch.eye(4)[r["classes"]], None, {}, r["scores"].tolist(), 0.5)
@@ -564,6 +586,59 @@ def test_what_a_frame_misses_stays_on_while_its_scores_say_so(boxes, monkeypatch
     assert [r["frame"] for r in out] == list(range(6)) and t.frame == 6 and t._objects.frame == 3
     assert [r["carried"].tolist() for r in out] == [[False], [True]] * 3
     assert t.inventory()[0]["last"] == 4 and (out[5]["boxes"][0, 0] - 50).abs() <= 1.5
+
+
+@pytest.mark.parametrize("boxes", [False, True])
+def test_live_no_frame_waits_for_the_model(boxes, monkeypatch):
+    """A look that lasts for three frames: each frame comes back at once with what the last one that ended said, where it is
+    now, and one that came to an error says so at the next frame."""
+    model, go, said = _model("detect" if boxes else "instance", propagate=False), threading.Semaphore(0), []
+
+    def look(self, frame):
+        at = next(k for k in range(8) if (frame == _scene(4 * k)).all())  # none is half another
+        if at:
+            assert go.acquire(timeout=20)
+        if at == 7:
+            raise RuntimeError("no more")
+        said.append(at)
+        r = _marks((40 + 4 * at, 30, 80 + 4 * at, 60), boxes)
+        return r, *self._objects.take([3], [0], r["boxes" if boxes else "masks"], torch.eye(4)[:1], None, {}, [0.9], 0.5)
+
+    monkeypatch.setattr(Tracker, "_look", look)
+    t = Tracker(model, conf_thres=0.5, live=1e6)
+    camera, out = np.empty((120, 160, 3), np.uint8), []
+    for k in range(8):
+        camera[:] = _scene(4 * k)  # a camera that writes over its last frame
+        if k in (4, 7):  # the look at the frame 1 ends now, and that at the frame 4
+            go.release()
+            t._wait()
+        out.append(t(camera))
+    assert said == [0, 1, 4] and [r["looked"] for r in out] == [0, 0, 0, 0, 1, 1, 1, 4] and [r["frame"] for r in out] == list(range(8))
+    for k, r in enumerate(out):
+        assert (r["boxes"] - torch.tensor([[40 + 4 * k, 30, 80 + 4 * k, 60]])).abs().max() <= 2, k
+        assert r["track_ids"].tolist() == [0] and r["carried"].tolist() == [k > 0]
+    go.release()
+    t._wait()
+    with pytest.raises(RuntimeError, match="no more"):
+        t(camera)
+    t.reset()
+    assert t(_scene())["looked"] == 0 and t.objects == 1 and t.inventory()[0]["shown"] == 1
+    assert t(_scene(), look=False)["looked"] == 0 and t._job is None  # not this one
+    for bad in (0, True):
+        with pytest.raises(ValueError, match=f"live={bad}"):
+            Tracker(model, live=bad)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_live_looks_no_more_than_so_many_times_a_second(family, monkeypatch):
+    t = Tracker(_model(family, propagate=False), live=8)
+    clock = [100.0]
+    monkeypatch.setattr("eomt.engine.video.time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=time.perf_counter))
+    for _ in range(60):  # two seconds at 30 a second
+        t(_scene())
+        t._wait()
+        clock[0] += 1 / 30
+    assert 15 <= len(t._looks) <= 17
 
 
 @pytest.mark.parametrize("family", FAMILIES)

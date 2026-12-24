@@ -27,6 +27,9 @@ less. Everything else computes what it did.
     frame that the model does not look at: what was shown, where it is now. Off by default. On ten
     phone videos at 8 looks a second, marks that go off with their place in the picture: 14.0 % when each look stands alone,
     4.6 % with a tracker, 3.4 % with this (and it shows 18 % more than the tracker); flashes of 1 or 2 looks: 31, 8 and 3.
+  - `tracker(live=8)`: no frame waits for the model, which looks 8 times a second in a thread of its own; what it says of a
+    frame is brought to the one on the screen. A 720p frame comes back in 5 ms with one or two marks on it, and in 12 ms with 12
+    to 15 large objects, also while the GPU is busy. It turns `steady` on.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
   - A model with TensorRT engines (`compile()`) runs a video by them: 63 -> 34 ms a frame with an L on an RTX 3090 (720p, 14
     objects a frame), unless it uses a memory of the frame before.

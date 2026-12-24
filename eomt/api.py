@@ -465,17 +465,18 @@ class EoMT:
     def tracker(self, *, conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
                 score: str | None = None, imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
                 same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None,
-                on: EoMT | None = None, steady: bool = False):
+                on: EoMT | None = None, steady: bool = False, live: float | None = None):
         """:meth:`track` a frame at a time, for a camera: ``t = model.tracker(); result = t(frame)``, and ``t.reset()``
         before another video; ``t.inventory()``: the objects so far (:class:`eomt.engine.video.Tracker`). One for each video that
         runs at once. With ``steady``, ``t(frame, look=False)`` gives a frame without the model, in a few ms: what the last one
-        showed, where it is now. For a screen that shows more frames than the model looks at."""
+        showed, where it is now. For a screen that shows more frames than the model looks at. ``live=8``: the same without a
+        wait: the model looks 8 times a second in a thread of its own, and every ``t(frame)`` comes back in a few ms."""
         from .engine.video import Tracker
 
         return Tracker(self.model, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, max_gap=max_gap, same_iou=same_iou,
                        average=average, window=window, memory=memory, on=on.tracker() if isinstance(on, EoMT) else on,
-                       steady=steady, **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
-                                       score=score))
+                       steady=steady, live=live,
+                       **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score))
 
     # ------------------------------------------------------------------ match
     def match(self, source: str | Path, *, plot: bool = True, save: str | None = "runs/match",

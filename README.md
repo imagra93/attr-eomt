@@ -661,6 +661,15 @@ result = tracker(frame, look=False)                         # not at this one: w
 model.track("video.mp4", steady=True, every=4, plot=True)   # the same over a file: one look every 4 frames
 ```
 
+And with `live=`, no frame waits for the model: it looks so many times a second in a thread of its own, at the frame that is
+there then, and every call comes back in a few ms (`result["looked"]`: the frame that the model saw):
+
+```python
+tracker = model.tracker(live=8)
+for frame in camera:                                        # as many a second as it gives
+    show(frame, tracker(frame))
+```
+
 The mask (or the box) of an object is mixed with the one it had, carried to this frame. One that a look misses stays on where
 it is (`result["carried"]`: the rows that are no find of this frame), unless the flow is not sure of the way. An object goes on
 sooner than by the mean of 8 looks, when that of its last 3 is clearly over `conf_thres` (1.2 of it), and off later, when that
@@ -678,6 +687,12 @@ one look to the next, with their place still in the picture:
 `tracker()` alone shows 17 % fewer marks than the looks do (it waits to be sure), and with `steady` 2 % fewer. It is about what
 an eye sees: in clips with their truth, the F1 of the marks is the same, and a mask that comes from several frames overlaps it
 0.3 to 2 points less.
+
+With `live=8`, some of those videos played at their own 30 frames a second in 720p, on an RTX 3090 that was also training
+another model: a call takes 5 ms (95 % of them under 11, and 16 at most) with the model of small marks, and 12 ms (95 % under
+25) with one that shows 12 to 15 large objects. It is the CPU's work: with other programs on 12 of its 32 cores, twice that. The
+marks blink no more than with a tracker that waits. A thing that comes into the picture is marked when a look has seen it and
+ended, not before.
 
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))

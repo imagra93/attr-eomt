@@ -12,7 +12,8 @@ import math
 import time
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Container, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from itertools import repeat
 from pathlib import Path
@@ -35,7 +36,7 @@ from ..progress import progress
 from ..visualize import draw_instances
 from .distributed import shard, sum_over_processes
 from .predict import _amp_dtype, _aux_scopes, _forward, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
-from .steady import Steady
+from .steady import Steady, shapes_of
 from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _shape_iou, binarize_gt, encode_masks
 
 
@@ -181,7 +182,7 @@ class _Objects:
         self.frame += 1
         return keep, who
 
-    def show(self, who: list[int], conf: float, on: set[int] | None = None) -> tuple[list[int], list[int], list[float]]:
+    def show(self, who: list[int], conf: float, on: Container[int] | None = None) -> tuple[list[int], list[int], list[float]]:
         """Of the objects a frame found (``who``, as :meth:`take` gives them; call it after), the places of those it shows,
         whose score is ``conf`` or more, their numbers (in the order they were first shown) and those scores. ``on``, for a
         screen: the objects that are on, which stay with a little less; and the others can go on by fewer frames."""
@@ -315,7 +316,13 @@ class Tracker:
     the mean of its scores says so (``carried`` ``(N,)``: which those are); and ``tracker(frame, look=False)`` gives a frame that
     the model does not look at, in a few ms: what was shown, where it is now. An object goes on sooner, when the mean of its
     last 3 scores is clearly over ``conf_thres`` (1.2 of it), and off later, when that of its ``window`` is under 0.8 of it
-    (so its score can be that low). For a screen: a mask is less that frame's own.
+    (so its score can be that low). ``looked``: the last frame that the model looked at. For a screen: a mask is less that
+    frame's own.
+
+    ``live``: no frame waits for the model. It looks up to so many times a second, in a thread of its own, at the frame that is
+    there when its time comes; and each frame comes back in a few ms with what the last look that ended says, ``steady``, where
+    it is now. Only the first frame waits. A number and not all it can: a mean of 8 looks is of a second at 8, and of a third of
+    one at 25. ``look=False``: not at this frame. For a camera, not for a file that is read faster than it was taken.
 
     The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
     TensorRT engines, but not while it remembers: they are of photos, and there it runs in PyTorch (or ``compile("torch")``)."""
@@ -323,13 +330,15 @@ class Tracker:
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
                  same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None,
-                 on: Tracker | None = None, steady: bool = False):
+                 on: Tracker | None = None, steady: bool = False, live: float | None = None):
         if window < 1:
             raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
             raise ValueError(f"max_gap={max_gap}: a number of frames, 1 or more, or None")
         if not 0 < same_iou <= 1:
             raise ValueError(f"same_iou={same_iou}: an IoU, over 0 and up to 1 (off)")
+        if live is not None and (isinstance(live, bool) or not live > 0):
+            raise ValueError(f"live={live}: how many times a second the model looks, or None (at each frame, which waits for it)")
         has = bool(getattr(model, "propagate", False))
         if memory and not has:
             raise ValueError("memory=True: this model has no memory of the frame before: train it on video first (mode='video')")
@@ -338,14 +347,20 @@ class Tracker:
         self.remembers = has and (int(window) == 1 if memory is None else bool(memory))
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
-        self._amp, self.on, self.steady = amp, on, bool(steady)
+        self._amp, self.on, self.live, self.steady = amp, on, live, bool(steady or live)
+        self._worker = ThreadPoolExecutor(1, "eomt-live") if live else None
+        self._job = None  # live: the look that is on its way, and the small picture of its frame
         self.reset()
 
     def reset(self) -> None:
         """Forget everything: the next frame is the first of another video."""
+        if self._job is not None:
+            wait([self._job[0]])
+        self._job, self._due = None, -math.inf  # and from when on there can be another
         self._objects = _Objects(self.max_gap, self.same_iou, self.window)
         self._votes: dict[int, dict[int, float]] = {}  # object -> what it may lie on (a place in on's objects) -> how much
-        self._steady, self._on = Steady() if self.steady else None, set()  # and the objects that the last look showed
+        self._steady = Steady() if self.steady else None
+        self._rows: dict[int, dict] = {}  # what is on, by the last look (steady): object -> its row when it was last found
         self._looks: list[int] = []  # the frames that the model looked at
         self.frame = 0  # the frames seen
         if self.on is not None:
@@ -354,13 +369,20 @@ class Tracker:
     @property
     def objects(self) -> int:
         """The objects shown, each once."""
+        self._wait()
         return self._objects.numbers
+
+    def _wait(self) -> None:
+        """Until the look that is on its way ends: what it counts is not to be read in the middle."""
+        if self._job is not None:
+            wait([self._job[0]])
 
     def inventory(self) -> list[dict]:
         """The objects of the video so far, one row for each: ``track_id``, ``class`` and ``name``, ``score`` (how likely it is
         there, by all its frames and not only by its best ones: to list what a video has, filter by it), ``aux`` (``{name:
         (value, probability)}``), the frames that showed it (``shown``), the ``first`` and the ``last`` and the ``best``, of its
         highest score; and what it lies ``on``, with a tracker of that."""
+        self._wait()
         rows = []
         for i in sorted((i for i, o in enumerate(self._objects.objects) if o.number is not None),
                         key=lambda i: self._objects.objects[i].number):
@@ -384,10 +406,12 @@ class Tracker:
         votes = self._votes.get(i)
         return self.on._what(max(votes, key=votes.get)) if votes else None
 
-    def _lay(self, frame, result: dict, keep: list[int], who: list[int]) -> None:
-        """Count what the finds of a frame lie on: all that ``on`` shows there and covers ``_LIES`` of a find or more."""
+    def _lay(self, frame, at: int, result: dict, keep: list[int], who: list[int]) -> None:
+        """Count what the finds of the frame number ``at`` lie on: all that ``on`` shows there and covers ``_LIES`` of a find or more."""
         on = self.on
         below, kept, them = on._look(frame)
+        on._looks.append(at)
+        on.frame = at + 1
         places = on._objects.show(them, on._keep["conf_thres"])[0]
         key = "masks" if "masks" in result and "masks" in below else "boxes"
         a, b = _pick(result[key], keep), _pick(below[key], [kept[p] for p in places])
@@ -406,22 +430,54 @@ class Tracker:
     def __call__(self, frame, look: bool = True) -> dict:
         if not look and not self.steady:
             raise ValueError("look=False: what was shown goes on without the model with steady=True")
-        if self.steady:
-            self._steady.see(frame)
-        if look:
-            result, keep, who = self._look(frame)
-            if self.on is not None:
-                self._lay(frame, result, keep, who)
-            places, numbers, scores = self._objects.show(who, self._keep["conf_thres"], self._on if self.steady else None)
-            found, keep, who = set(who), [keep[p] for p in places], [who[p] for p in places]
-            result = result if len(keep) == len(result["scores"]) else _pick(result, keep)
-        else:
+        at, steady = self.frame, self._steady
+        if not self.steady:
             self.frame += 1
-        if self.steady:
-            result, who = self._steady.mix(result, who, found, self._stays) if look else self._steady.now()
-            numbers, scores = [self._objects.objects[i].number for i in who], [self._score(i) for i in who]
-            self._on = set(who) if look else self._on
-        return self._said(_to_cpu(result), who, numbers, scores, self.frame - 1)
+            return self._see(frame, at)
+        steady.see(frame)
+        self.frame += 1
+        if self.live and at:
+            result = self._beside(frame, at, look)
+        else:
+            result = steady.mix(*self._see(frame, at)) if look else steady.now()
+        result["num_detections"], result["frame"] = len(result["scores"]), at
+        return result
+
+    def _beside(self, frame, at: int, look: bool) -> dict:
+        """A frame, ``live``: what the last look that ended says, where it is now; and if none is on its way and it is time,
+        this one is looked at in the other thread."""
+        result = None
+        if self._job is not None and self._job[0].done():
+            (job, then), self._job = self._job, None
+            result = self._steady.mix(*job.result(), then)
+        now = time.monotonic()
+        if look and self._job is None and now >= self._due:
+            # its own copy: a camera may write the next frame over this one
+            own = frame.copy() if isinstance(frame, (np.ndarray, Image.Image)) else frame
+            self._job = self._worker.submit(self._see, own, at), self._steady.picture
+            self._due = (self._due if now - self._due < 1 / self.live else now) + 1 / self.live
+        return self._steady.now() if result is None else result
+
+    @torch.no_grad()
+    def _see(self, frame, at: int):
+        """The model looks at the frame number ``at``: its result; or, ``steady``, what :meth:`Steady.mix` takes."""
+        result, keep, who = self._look(frame)
+        self._looks.append(at)
+        if self.on is not None:
+            self._lay(frame, at, result, keep, who)
+        places, numbers, scores = self._objects.show(who, self._keep["conf_thres"], self._rows if self.steady else None)
+        found, keep, who = set(who), [keep[p] for p in places], [who[p] for p in places]
+        result = result if len(keep) == len(result["scores"]) else _pick(result, keep)
+        if not self.steady:
+            return self._said(_to_cpu(result), who, numbers, scores, at)
+        shapes = shapes_of(result)
+        result = _to_cpu({**result, **({"masks": result["masks"][:, :0, :0]} if "masks" in result else {})})
+        rows = {i: _pick(result, [k]) for k, i in enumerate(who)}
+        rows.update((i, row) for i, row in self._rows.items() if i not in found and self._stays(i))
+        self._rows, who = rows, list(rows)
+        result = _together(list(rows.values())) if rows else result
+        numbers = [self._objects.objects[i].number for i in who]
+        return {**self._said(result, who, numbers, [self._score(i) for i in who], at), "looked": at}, who, shapes
 
     def _score(self, i: int) -> float:
         """The score of the object ``i`` now, by its last few looks or by all of its window, with a 0 for each look since it was
@@ -446,8 +502,10 @@ class Tracker:
         conf, seen, clear = self._keep["conf_thres"], deque(), {}
         for t, frame in enumerate(frames):
             result, keep, who = self._look(frame)
+            self._looks.append(t)
+            self.frame = t + 1
             if self.on is not None:
-                self._lay(frame, result, keep, who)
+                self._lay(frame, t, result, keep, who)
             self._objects.show(who, conf)
             result = _pick(result, keep)
             for i, score in zip(who, result["scores"].tolist()):
@@ -476,8 +534,6 @@ class Tracker:
         """The next frame: what it finds (a result of ``predict``, on the device, the best first), the places of the finds that
         stay and the object that each of them is."""
         model, device = self.model, next(self.model.parameters()).device
-        self._looks.append(self.frame)
-        self.frame += 1
         prepared = _preprocess(model, frame, self.imgsz, bool(getattr(model, "preprocess_letterbox", True)), device)
         (_, x, metas), = rect_inputs(_stack([prepared], device), [prepared[1]], model)
         if self.remembers:
@@ -523,6 +579,14 @@ def _covered(a: torch.Tensor, b: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
         a, b = (F.max_pool2d(x[None].float(), step, ceil_mode=True)[0].flatten(1) for x in (a, b))
         inter, own, size = a @ b.T, a.sum(1), b.mean(1)
     return (inter / own.clamp(min=1e-6)[:, None]).cpu().numpy(), size.cpu().numpy()
+
+
+def _together(results: list):
+    """The rows of several results, one after another."""
+    first = results[0]
+    if isinstance(first, dict):
+        return {k: _together([r[k] for r in results]) for k in first}
+    return torch.cat(results) if torch.is_tensor(first) else first
 
 
 def _decode(runs: list[dict], hw: tuple[int, int]) -> torch.Tensor:
