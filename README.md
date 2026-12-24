@@ -609,16 +609,20 @@ same one when it comes back (`max_gap`: for how many frames; by default, the who
 **One object in a place** (`one_place`). A model that doubts between two classes gives two masks of one thing, or one class now
 and another later, and the video would have it twice. So the masks that overlap by half (`same_iou`) are one object whatever
 their classes, one inside another of its class and attributes is a part of it, a find goes on with the object that lay there,
-and the class of an object is what all its frames say.
+and the class of an object is what all its frames say. And with OpenCV (the `track` extra), each object keeps its place in the
+picture, carried by the optical flow while it is in it, found or not: two that lie on each other look after look (after 4
+frames, by half on the mean; or by 0.3, or one inside the other, if they say the same) are one from then on, with the first
+number of the two. `inventory()` says the other in `joined`, for who had already written it down.
 In 27 s of a camera that goes up to one thing, stays, goes to another and comes back to the first (clips made of held-out photos,
 8 looks a second, `conf_thres: 0.5`, with the `steady` below):
 
-| | repeated in the list, for each 100 found | F1 of the list | F1 by frame |
+| `one_place=False` -> without the places that move -> as it is | repeated in the list, for each 100 found | F1 of the list | F1 by frame |
 |---|---|---|---|
-| Small marks, 93 clips | 107 -> 59 | 45.2 -> 53.0 | 67.7 -> 71.5 |
-| Large objects, 27 clips | 23 -> 11 | 83.5 -> 87.4 | 89.1 -> 90.8 |
+| Small marks, 93 clips | 107 -> 59 -> 16 | 45.2 -> 53.0 -> 62.8 | 67.7 -> 71.5 -> 72.4 |
+| Large objects, 27 clips | 23 -> 11 -> 8 | 83.5 -> 87.4 -> 88.3 | 89.1 -> 90.8 -> 90.6 |
 
-In ten videos taken with a phone, the looks that show two marks in one place went from 7.6 to 0.2 %. It is on with masks
+In ten videos taken with a phone, the looks that show two marks in one place went from 7.6 to 0.2 %, and the marks listed again
+from 13 to 10 with the places that move, for the same 35 things found (by eye, without knowing which was which). It is on with masks
 (`one_place=False`: two classes in a place are two objects). With boxes it is off, because two things side by side can share most
 of their boxes: with the boxes of those large objects it lost 5 points of recall by frame. `one_place=True` turns it on, and
 for small marks it gave as much as with masks.

@@ -19,7 +19,7 @@ from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.context import Context
 from eomt.engine.predict import predict_image
-from eomt.engine.steady import Steady, shapes_of
+from eomt.engine.steady import Steady, _Motion, gray_of, shapes_of
 from eomt.engine.train import _clip_parts
 from eomt.engine.video import ClipScores, Tracker, _covered, _Objects, clip_metric_keys, evaluate_clips, track
 from eomt.loss import match_clips
@@ -341,13 +341,101 @@ def test_one_object_in_a_place(boxes):
     assert o.memory[0].any(-1).tolist() == [True, False, True]
 
 
+@pytest.mark.parametrize("boxes", [False, True])
+def test_objects_that_keep_to_one_place_are_one(boxes):
+    """A mark found as two that lie on each other by 0.4 (an IoU that does not make them one in a frame), while the picture
+    moves: 4 frames after the first they are one, the first; and one found elsewhere stays another."""
+    def shapes(*places):
+        if boxes:
+            return torch.tensor(places, dtype=torch.float32)
+        m = torch.zeros(len(places), 120, 160, dtype=torch.bool)
+        for k, (x0, y0, x1, y1) in enumerate(places):
+            m[k, y0:y1, x0:x1] = True
+        return m
+
+    pictures = [gray_of(_scene(4 * k)) for k in range(14)]
+    embed = torch.eye(8)
+
+    def frame(o, k, finds, side=None, moves=True):
+        """``finds``: a name (its embedding), a place in the first picture and a class each."""
+        at = [(x0 + 4 * k, y0, x1 + 4 * k, y1) for _, (x0, y0, x1, y1), _ in finds]
+        motion = _Motion(pictures[k - 1][0], *pictures[k]) if k and moves else None
+        attrs = {"side": torch.tensor(side)} if side else None
+        out = o.take(list(range(len(finds))), [c for *_, c in finds], shapes(*at) if at else shapes((0, 0, 0, 0))[:0],
+                     embed[[e for e, *_ in finds]], attrs=attrs, scores=[0.9 - 0.05 * n for n in range(len(finds))], sure=0.5, motion=motion)
+        return (*out, o.show(out[1], 0.5)[1])
+
+    new = lambda: _Objects(window=4, same_iou=0.5, one_place=True)  # noqa: E731
+    left, right, far = (0, (20, 30, 60, 60), 0), (1, (37, 30, 77, 60), 0), (2, (30, 70, 60, 100), 0)
+    o = new()
+    seen = [frame(o, k, [left, right, far]) for k in range(6)]
+    assert [n for *_, n in seen] == [[0, 1, 2]] * 4 + [[0, 2]] * 2 and seen[4][0] == [0, 2]  # of the two, the best
+    assert len(o.shown) == 2 and o.objects[o.shown[0]].had == [1] and o.numbers == 3
+    one = o.objects[o.shown[0]]
+    assert (one.first, one.last, one.shown, one.votes) == (0, 5, 6, {0: pytest.approx(0.9 * 6 + 0.85 * 5)})
+    assert one.scores == pytest.approx([0.9] * 4)
+    # each half is still known as it
+    assert frame(o, 6, [right])[2] == [0] and frame(o, 7, [left])[2] == [0] and frame(o, 8, [far])[2] == [2]
+    # not for long enough, or without the motion, or if they say another thing and lie on each other by less than same_iou
+    o = new()
+    assert [frame(o, k, [left, right])[2] for k in range(4)][-1] == [0, 1]
+    for more in (dict(moves=False), dict(side=[[0.9, 0.1], [0.1, 0.9]])):
+        o = new()
+        assert [frame(o, k, [left, right], **more)[2] for k in range(6)] == [[0, 1]] * 6
+    o = new()
+    assert [frame(o, k, [left, (1, right[1], 1)])[2] for k in range(6)] == [[0, 1]] * 6
+    # what is not found keeps its place in the picture until it leaves it, and one that comes to it under another name is it
+    o = new()
+    frame(o, 0, [left])
+    for k in range(1, 3):
+        frame(o, k, [])
+    assert [frame(o, k, [(5, left[1], 0)])[2] for k in range(3, 8)] == [[1]] * 3 + [[0]] * 2 and o.objects[o.shown[0]].had == [1]
+    o = new()
+    frame(o, 0, [(0, (110, 30, 150, 60), 0)])
+    assert o.objects[0].place is not None
+    for k in range(1, 14):
+        frame(o, k, [])
+    assert o.objects[0].place is None
+
+
+@pytest.mark.parametrize("way", ["plain", "steady", "whole", "on"])
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_tracker_says_which_objects_turned_out_to_be_one(family, way, monkeypatch):
+    """Two finds that lie on each other by 0.4 in a picture that moves: two numbers for four frames and then one."""
+    boxes = family == "detect"
+
+    def look(self, frame, picture=None):
+        k = self._objects.frame
+        now = gray_of(_scene(4 * k))
+        finds = [_marks((x + 4 * k, 30, x + 40 + 4 * k, 60), boxes) for x in (20, 37)]
+        r = {n: torch.cat([f[n] for f in finds]) for n in finds[0] if torch.is_tensor(finds[0][n])} | {"num_detections": 2, "aux": {}}
+        r["query_idx"], r["scores"] = torch.tensor([3, 4]), torch.tensor([0.9, 0.8])
+        motion = _Motion(gray_of(_scene(4 * k - 4))[0], *now) if k else None
+        return r, *self._objects.take([3, 4], [0, 0], r["boxes" if boxes else "masks"], torch.eye(4)[:2], None, {}, [0.9, 0.8], 0.5, motion)
+
+    monkeypatch.setattr(Tracker, "_look", look)
+    model = _model(family, propagate=False, names={0: "a", 1: "b"})
+    kw = dict(conf_thres=0.5, window=4, one_place=True)
+    t = Tracker(model, **kw, steady=way == "steady", on=Tracker(model, **kw) if way == "on" else None)
+    frames = [_scene(4 * k) for k in range(7)]
+    out = list(t.whole(frames)) if way == "whole" else [t(f) for f in frames]
+    assert [r["track_ids"].tolist() for r in out] == ([[0]] * 7 if way == "whole" else [[0, 1]] * 4 + [[0]] * 3)
+    assert t.objects == 1
+    row, = t.inventory()
+    assert (row["track_id"], row["shown"], row["first"], row["last"]) == (0, 7, 0, 6) and row["joined"] == ([] if way == "whole" else [1])
+    if way == "on":
+        assert row["on"]["track_id"] == 0 and out[-1]["on"][0]["track_id"] == 0
+    if way == "steady":  # and it is still one on a frame that nobody looks at
+        assert t(_scene(28), look=False)["track_ids"].tolist() == [0]
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_the_class_and_the_attributes_of_a_result_are_the_objects(family, monkeypatch):
     spec = AuxHeadSpec("side", 2, {0: "l", 1: "r"}, applies_to=frozenset({0}))  # an attribute of class 0 alone
     m = _model(family, propagate=False, names={0: "a", 1: "b"}, aux_heads=[spec])
     said = iter([(0, 0.9), (1, 0.6), (1, 0.8)])
 
-    def look(self, frame):
+    def look(self, frame, picture=None):
         c, score = next(said)
         side = torch.tensor([[0.9, 0.1]]) if c == 0 else torch.zeros(1, 2)
         r = {**_marks((40, 30, 80, 60), family == "detect", True), "classes": torch.tensor([c]), "scores": torch.tensor([score]),
@@ -520,7 +608,7 @@ def test_what_an_object_lies_on_is_voted_by_its_frames(monkeypatch, tmp_path):
                           finds([cover | mark, plate & ~mark], [1, 0], [right, left])],
               id(marks): [finds([mark, far], [0, 1])] * 3}
 
-    def look(self, frame):
+    def look(self, frame, picture=None):
         r = script[id(self.model)][self._objects.frame]
         embed = torch.eye(4)[r["classes"]]
         return dict(r), *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["masks"], embed, None,
@@ -622,7 +710,7 @@ def test_what_a_frame_misses_stays_on_while_its_scores_say_so(boxes, monkeypatch
     model = _model("detect" if boxes else "instance", propagate=False, names={0: "a", 1: "b"})
     there = [True] * 4 + [False] * 3
 
-    def look(self, frame):
+    def look(self, frame, picture=None):
         k = self._objects.frame
         r = _marks((40 + 4 * k, 30, 80 + 4 * k, 60), boxes, there[k])
         return r, *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["boxes" if boxes else "masks"],
@@ -654,7 +742,7 @@ def test_live_no_frame_waits_for_the_model(boxes, monkeypatch):
     now, and one that came to an error says so at the next frame."""
     model, go, said = _model("detect" if boxes else "instance", propagate=False), threading.Semaphore(0), []
 
-    def look(self, frame):
+    def look(self, frame, picture=None):
         at = next(k for k in range(8) if (frame == _scene(4 * k)).all())  # none is half another
         if at:
             assert go.acquire(timeout=20)
@@ -692,24 +780,16 @@ def test_live_no_frame_waits_for_the_model(boxes, monkeypatch):
 def test_context_averages_a_patch_with_where_it_was():
     """A picture that moves by one patch: each patch is averaged with the one of its place, and not with its neighbour's; one
     that comes in has nothing before, and one that turned into another thing keeps its own."""
-    model = SimpleNamespace(patch_size=14, pixel_mean=torch.tensor([0.5, 0.4, 0.3]), pixel_std=torch.tensor([0.2, 0.2, 0.2]))
     world, noise = torch.randn(8, 9, 32), 0.1 * torch.randn(3, 1, 64, 32)
-    world[:, 5] = 0
-    world[:, 5, 0] = 9.0
     first = torch.randn(3, 1, 5, 32)  # the class token and the registers
-
-    def frame(k):  # the columns 0-7 of the world, then 1-8: it moves to the left
-        picture = _scene(dx=-14 * k)[:112, :112]
-        x = (torch.from_numpy(picture).float().permute(2, 0, 1)[None] / 255 - 0.4) / 0.2
-        return x, world[:, k:k + 8].reshape(1, 64, 32) + noise[k]
-
-    context = Context(model)
-    x, a = frame(0)
-    assert torch.equal(context(x, torch.cat((first[0], a), 1)), torch.cat((first[0], a), 1))  # as a photo
-    x, b = frame(1)
+    pictures = [gray_of(_scene(dx=-14 * k)[:112, :112]) for k in range(2)]
+    motion = _Motion(pictures[0][0], *pictures[1])
+    a, b = (world[:, k:k + 8].reshape(1, 64, 32) + noise[k] for k in range(2))  # the columns 0-7 of the world, then 1-8
+    context = Context()
+    assert torch.equal(context(torch.cat((first[0], a), 1), (8, 8)), torch.cat((first[0], a), 1))  # as a photo
     b = b.unflatten(1, (8, 8)).clone()
-    b[0, 3, 4] = -b[0, 3, 4]  # the column 5 of the world, in one row: another thing
-    out = context(x, torch.cat((first[1], b.flatten(1, 2)), 1))
+    b[0, 3, 4] = -b[0, 3, 4]  # another thing
+    out = context(torch.cat((first[1], b.flatten(1, 2)), 1), (8, 8), motion)
     assert torch.equal(out[:, :5], first[1])
     out, was = out[:, 5:].unflatten(1, (8, 8)), a.unflatten(1, (8, 8))[:, :, 1:]
     assert torch.equal(out[:, :, 7], b[:, :, 7])  # it was out of the picture
@@ -719,6 +799,14 @@ def test_context_averages_a_patch_with_where_it_was():
     assert weight[0][inner].median() > 0.8
     mean = (b[:, :, :7] + weight * was) / (1 + weight)
     assert (out[0][inner] - mean[0][inner]).abs().mean() < 0.3 * (b[0][inner] - mean[0][inner]).abs().mean()
+    # a picture that takes a part of the grid: the padding has no past, and the rest is as if it was not there
+    pad = lambda t: torch.nn.functional.pad(t.unflatten(1, (8, 8)), (0, 0, 0, 3, 0, 1), value=7.0).flatten(1, 2)  # noqa: E731
+    wide = Context()
+    wide(pad(a), (9, 11))
+    got = wide(pad(b.flatten(1, 2)), (9, 11), motion, (8.0, 8.0)).unflatten(1, (9, 11))
+    assert torch.allclose(got[:, :8, :8], out, atol=1e-5) and (got[:, 8] == 7).all() and (got[:, :, 8:] == 7).all()
+    # without a motion it starts again
+    assert torch.equal(context(a, (8, 8)), a)
 
 
 @pytest.mark.parametrize("propagate", [False, True])

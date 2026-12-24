@@ -440,8 +440,9 @@ class EoMT:
 
         ``source``: a video file (it needs the ``track`` extra), a folder of images or a list of them, or any iterable of
         frames. ``plot=True`` also writes ``<save>/<name>.mp4`` as the results are read. ``max_gap``: the frames an object can
-        be away and still be the same one (None: the whole video). ``one_place``: finds in the same place are one object, also when they say
-        different classes, and its class is what its frames say together (None: with masks yes, with boxes no). ``same_iou``: the
+        be away and still be the same one (None: the whole video). ``one_place``: finds in the same place are one object, also
+        when they say different classes, and its class is what its frames say together (None: with masks yes, with boxes no); with
+        OpenCV, also those that keep to one place of the picture while it moves. ``same_iou``: the
         IoU from which two finds are one (None: 0.5, or 0.7 for those of a class without ``one_place``; 1: all stay). ``window``: an object is shown while the mean of its scores in its last
         ``window`` frames reaches ``conf_thres`` (1: by each frame's own), so that a dip does not hide it and what a frame
         hardly saw and the next ones did not is not shown. ``memory``: a model trained on video (``train(mode="video")``)

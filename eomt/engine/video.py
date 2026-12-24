@@ -14,7 +14,8 @@ from bisect import bisect_left
 from collections import deque
 from collections.abc import Container, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from importlib.util import find_spec
 from itertools import repeat
 from pathlib import Path
 
@@ -38,7 +39,7 @@ from ..visualize import draw_instances
 from .context import Context
 from .distributed import shard, sum_over_processes
 from .predict import _amp_dtype, _aux_scopes, _forward, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
-from .steady import Steady, shapes_of
+from .steady import Steady, _cv2, _Motion, gray_of, shapes_of
 from .validate import LOADER_TIMEOUT, _autocast, _greedy_pairs, _in_ignore, _shape_iou, binarize_gt, encode_masks
 
 
@@ -52,6 +53,10 @@ _ALIKE, _AGREE, _THERE, _RECENT, _KNOWN = 0.5, 0.5, 0.3, 30, 0.2
 #: elsewhere, if the object has this share of its votes for that class. And of two finds of a frame of the same class and
 #: attributes, one that lies by ``_INSIDE`` of it in the other is a part of it.
 _PLACE, _ON, _CLAIM, _INSIDE = 0.3, 0.3, 0.2, 0.6
+#: Two objects whose places go with the picture are one when, after ``_LOOKS`` frames that had both or more, they lie on each
+#: other by this on the mean: an IoU of ``same_iou``; or, if they are of one class and their attributes agree by ``_SAYS``, one
+#: of ``_PLACE``, or one of them ``_WITHIN`` the other.
+_LOOKS, _SAYS, _WITHIN = 4, 0.5, 0.8
 #: What each frame leaves of an object's embedding of before.
 _FADE = 0.9
 #: With a ``window``, the finds over this share of ``conf_thres`` count for the score of an object, though they show nothing.
@@ -75,7 +80,9 @@ class _Object:
     """An object of a video: its class, that of most of its ``votes`` (its scores by the class they said); the running sum of its
     embeddings, per attribute the sum of the logarithms of its probabilities and their number, the frames it was seen in, the
     last of them and where it was there; its scores of late (0 where a frame missed it) and the sum and number of all of them;
-    and, once it was shown, its number, the first frame that did, how many did and the frame of its best score."""
+    and, once it was shown, its number, the first frame that did, how many did and the frame of its best score. One that turned
+    out to be another says which (``of``): it is still followed, as another look of it, and that one has the numbers it
+    ``had``."""
 
     cls: int
     votes: dict[int, float] = field(default_factory=dict)
@@ -84,12 +91,15 @@ class _Object:
     seen: int = 0
     last: int = -1
     shape: torch.Tensor | None = None
+    place: torch.Tensor | None = None  # where it is in the last frame, carried there since it was last found; a soft mask, or a box
     scores: list = field(default_factory=list)
     total: tuple[float, int] = (0.0, 0)
     number: int | None = None
     first: int = -1
     shown: int = 0
     best: tuple[float, int] = (-1.0, -1)
+    of: int | None = None
+    had: list[int] = field(default_factory=list)
 
     def add(self, frame: int, shape: torch.Tensor, embed: np.ndarray, attrs: dict[str, np.ndarray], score: float, window: int,
             votes: list[tuple[int, float]]) -> None:
@@ -107,7 +117,26 @@ class _Object:
         for name, p in attrs.items():
             if p.any():  # zeros: not an attribute of its class
                 self.attrs[name] = self.attrs.get(name, 0.0) + np.append(np.log(p + 1e-4), 1.0)
-        self.seen, self.last, self.shape = self.seen + 1, frame, shape
+        self.seen, self.last, self.shape, self.place = self.seen + 1, frame, shape, shape
+
+    def join(self, other: _Object, frame: int, window: int) -> None:
+        """What ``other`` was is this one's too, from the frame number ``frame`` on."""
+        for c, v in other.votes.items():
+            self.votes[c] = self.votes.get(c, 0.0) + v
+        self.cls = max(self.votes, key=self.votes.get)
+        for name, v in other.attrs.items():
+            self.attrs[name] = self.attrs.get(name, 0.0) + v
+        last = max(self.last, other.last)
+        a, b = ([0.0] * window + o.scores + [0.0] * min(last - o.last, window) for o in (self, other))
+        n = min(window, max(len(o.scores) + last - o.last for o in (self, other)))
+        self.scores = [max(pair) for pair in zip(a[-n:], b[-n:])]
+        self.total = self.total[0] + other.total[0], self.total[1] + other.total[1]
+        self.best, self.seen, self.last = max(self.best, other.best, key=lambda b: b[0]), self.seen + other.seen, last
+        if other.number is not None:
+            self.had = sorted({*self.had, *other.had, *(n for n in (self.number, other.number) if n is not None)})
+            self.first = other.first if self.number is None else min(self.first, other.first)
+            self.number = self.had.pop(0)
+            self.shown = min(self.shown + other.shown, frame - self.first)
 
     def score(self, window: int, whole: bool = False, missed: int = 0) -> float:
         """How likely it is there: the mean of its last ``window`` scores (``whole``: of all of them), with a 0 for each of the
@@ -144,6 +173,9 @@ class _Objects:
     ``one_place``: there is one object in a place. Finds that overlap so are one whatever their classes (without a memory, the
     best score stays), and one that lies inside another of its class and attributes is a part of it; a find goes on with the
     object that lies there, also if it says another class; and the class of an object is what all its finds say, by their scores.
+    And if :meth:`take` is told the ``motion`` from a frame to the next, the places of the objects go with it for as long as
+    they are in the picture, found or not, and two objects that keep to one place are one from then on, the first: a mark that
+    is found in two halves, or again under another class. Both are still followed (``of``), each with what it looks like.
 
     ``window``: over how many frames the score of an object is taken (:meth:`_Object.score`)."""
 
@@ -153,18 +185,32 @@ class _Objects:
         self.objects: list[_Object] = []
         self._known: list[int] = []  # those a find may be
         self._since: dict[int, tuple[int, int]] = {}  # query -> the first and the last frame of what it holds
+        # those, and for each two of them: the frames that had both places, and the sums of their IoU and of how much one is in the other
+        self._pairs: tuple[list[int], np.ndarray] = [], np.zeros((3, 0, 0))
+
+    def one(self, i: int) -> int:
+        """The object that ``i`` is, a place in ``objects``: itself, or the one it turned out to be."""
+        while self.objects[i].of is not None:
+            i = self.objects[i].of
+        return i
+
+    @property
+    def shown(self) -> list[int]:
+        """The objects that were shown, each once, in the order of their numbers."""
+        numbers = {o.number: i for i, o in enumerate(self.objects) if o.number is not None and o.of is None}
+        return [numbers[n] for n in sorted(numbers)]
 
     def take(self, queries: list[int], classes: list[int], shapes: torch.Tensor, embed: torch.Tensor,
              memory: torch.Tensor | None = None, attrs: dict[str, torch.Tensor] | None = None,
-             scores: list[float] | None = None, sure: float = 0.0) -> tuple[list[int], list[int]]:
+             scores: list[float] | None = None, sure: float = 0.0, motion: _Motion | None = None) -> tuple[list[int], list[int]]:
         """A frame's finds, the best first: ``shapes`` their masks or ``xyxy`` boxes, ``embed`` ``(N, hidden)``, ``attrs`` the
         probabilities ``(N, K)`` of each attribute (a row of zeros: it has none), the frame's ``memory`` ``(1, Q, hidden)`` and
-        their ``scores``: those under ``sure`` take only what the others leave.
+        their ``scores``: those under ``sure`` take only what the others leave. ``motion``: from the frame before to this one.
         Returns the places of those that stay, and who each of them is (a place in ``objects``)."""
         if shapes.dim() == 3:
             step = max(1, round(max(shapes.shape[-2:]) / _GRID))
             shapes = shapes[:, ::step, ::step]
-        self._forget()
+        self._forget(motion if self.one_place else None)
         scores = [1.0] * len(queries) if scores is None else scores
         attrs = {name: p.float().cpu().numpy() for name, p in (attrs or {}).items()}
         keep, stands = self._once(queries, classes, shapes, [x >= sure for x in scores], attrs, memory is not None)
@@ -185,15 +231,24 @@ class _Objects:
                                   {name: p[these] for name, p in attrs.items()}, taken=set(who))
                 for k, i in zip(these, found):
                     who[k] = i
+        ones = set()
         for k, i in enumerate(who):
             if i < 0:  # one never seen
                 who[k] = i = len(self.objects)
                 self.objects.append(_Object(classes[keep[k]]))
                 self._known.append(i)
-            self.objects[i].add(self.frame, shapes[k], embed[k], {name: p[k] for name, p in attrs.items()}, scores[keep[k]],
-                                self.window, [(classes[j], scores[j]) for j in stands[keep[k]]])
+            what = (embed[k], {name: p[k] for name, p in attrs.items()}, scores[keep[k]], self.window,
+                    [(classes[j], scores[j]) for j in stands[keep[k]]])
+            self.objects[i].add(self.frame, shapes[k], *what)
+            if (one := self.one(i)) != i and one not in ones:
+                self.objects[one].add(self.frame, None, *what)
+            ones.add(one)
+        if self.one_place and motion is not None and self.same_iou < 1:
+            self._join()
         self.frame += 1
-        return keep, who
+        ones = [self.one(i) for i in who]  # of two finds of one, the best
+        first = [k for k, i in enumerate(ones) if i not in ones[:k]]
+        return [keep[k] for k in first], [ones[k] for k in first]
 
     def show(self, who: list[int], conf: float, on: Container[int] | None = None) -> tuple[list[int], list[int], list[float]]:
         """Of the objects a frame found (``who``, as :meth:`take` gives them; call it after), the places of those it shows,
@@ -222,7 +277,7 @@ class _Objects:
         """The video is over: who it has is who scores ``conf`` or more by all its frames, numbered in the order of ``frames``
         (who each frame shows, if the video has it)."""
         for o in self.objects:
-            o.number, o.shown = None, 0
+            o.number, o.shown, o.had = None, 0, []
         self.numbers = 0
         for t, who in enumerate(frames):
             for o in (self.objects[i] for i in who):
@@ -237,19 +292,67 @@ class _Objects:
         """The probabilities ``(N, values)`` of an attribute of each object of ``who`` (:meth:`_Object.attribute`)."""
         return np.stack([self.objects[i].attribute(name, values) for i in who])
 
-    def _forget(self) -> None:
+    def _forget(self, motion: _Motion | None) -> None:
         """Leave out the objects that can be nobody any more, away for longer than ``max_gap`` or never shown and gone for a
-        window, and the places of those that left a while ago."""
+        window, and where those that left a while ago were; and take the places of the others along with the ``motion``."""
         known = []
         for i in self._known:
             o = self.objects[i]
             away = self.frame - o.last
             if away > _RECENT:
                 o.shape = None
+            if motion is None:
+                o.place = None
             if (self.max_gap is None or away <= self.max_gap) and (
-                    self.window == 1 or o.number is not None or away <= max(self.window, _RECENT)):
+                    self.window == 1 or self.objects[self.one(i)].number is not None or away <= max(self.window, _RECENT)):
                 known.append(i)
         self._known = known
+        if motion is not None:
+            self._carry([o for o in (self.objects[i] for i in known) if o.place is not None], motion)
+
+    def _carry(self, objects: list[_Object], motion: _Motion) -> None:
+        """Their places, where they are in this frame."""
+        if objects and objects[0].place.dim() == 1:
+            for o in objects:
+                box = motion(o.place.double().cpu().numpy(), motion.hw)
+                o.place = None if box is None else torch.as_tensor(box, dtype=o.place.dtype, device=o.place.device)
+        elif objects:
+            soft, there = motion.all_masks(torch.stack([o.place.float() for o in objects]))
+            for o, m, on in zip(objects, soft, there):
+                o.place = m if on else None
+
+    def _join(self) -> None:
+        """Count how the places of the objects lie on each other in this frame, and make one of those that keep to one place."""
+        there = [i for i in self._known if self.objects[i].place is not None]
+        known = {i: n for n, i in enumerate(self._pairs[0])}
+        old = [known.get(i, -1) for i in self._known]  # those that are no more go, and the new ones start at 0
+        pairs = np.pad(self._pairs[1], ((0, 0), (0, 1), (0, 1)))[:, old][:, :, old]
+        self._pairs = list(self._known), pairs
+        if len(there) < 2:
+            return
+        places = torch.stack([self.objects[i].place.float() for i in there])
+        places = places >= 0.5 if places.dim() == 3 else places
+        iou = _shape_iou(places, places)
+        at = np.array([self._known.index(i) for i in there])
+        pairs[:, at[:, None], at] += np.stack([np.ones_like(iou), iou, _inside(iou, _areas(places))])
+        looks, lie, within = pairs
+        near = (lie >= min(_PLACE, self.same_iou) * looks) | (within >= _WITHIN * looks)
+        for a, b in zip(*np.nonzero(np.triu(near & (looks >= _LOOKS), 1))):
+            pair = self.one(self._known[a]), self.one(self._known[b])
+            one, two = sorted(pair, key=lambda i: (self.objects[i].number is None, self.objects[i].number or 0, i))
+            if one != two and (lie[a, b] >= self.same_iou * looks[a, b] or _alike(self.objects[one], self.objects[two])):
+                self._follow(one)
+                self.objects[one].join(self.objects[two], self.frame, self.window)
+                self.objects[two].of = one
+
+    def _follow(self, i: int) -> None:
+        """What is followed of ``i``, which is about to be two, is a look of it from now on, and not itself."""
+        if i in self._known:
+            o, new = self.objects[i], len(self.objects)
+            self.objects.append(replace(o, votes=dict(o.votes), scores=list(o.scores), attrs=dict(o.attrs), had=[], of=i))
+            o.shape = o.place = None
+            for these in (self._known, self._pairs[0]):
+                these[these.index(i)] = new
 
     def _lately(self, query: int) -> bool:
         return query in self._since and self.frame - self._since[query][1] <= _RECENT
@@ -263,8 +366,7 @@ class _Objects:
         iou = _shape_iou(shapes, shapes)
         same = np.array(classes)[:, None] == np.array(classes)[None]
         if self.one_place:
-            size = _areas(shapes)
-            inside = iou / (1 + iou) * (size[:, None] + size[None]) / np.maximum(np.minimum(size[:, None], size[None]), 1e-6)
+            inside = _inside(iou, _areas(shapes))
             for p in attrs.values():  # a row of zeros: it has none, which is a value too
                 value = np.where(p.any(1), p.argmax(1), -1)
                 same = same & (value[:, None] == value[None])
@@ -319,6 +421,19 @@ def _areas(shapes: torch.Tensor) -> np.ndarray:
     return shapes.flatten(1).sum(1).float().cpu().numpy()
 
 
+def _inside(iou: np.ndarray, size: np.ndarray) -> np.ndarray:
+    """The share of the smaller of two shapes that lies in the other, from their IoU ``(N, N)`` and their areas ``(N,)``."""
+    return iou / (1 + iou) * (size[:, None] + size[None]) / np.maximum(np.minimum(size[:, None], size[None]), 1e-6)
+
+
+def _alike(a: _Object, b: _Object) -> bool:
+    """Whether they are of one class and their attributes do not say otherwise."""
+    agree = 1.0 if a.cls == b.cls else 0.0
+    for name in a.attrs.keys() & b.attrs.keys():
+        agree *= float(_agreement(*(o.attribute(name, len(o.attrs[name]) - 1)[None] for o in (a, b)))[0, 0])
+    return agree >= _SAYS
+
+
 def _agreement(p: np.ndarray, q: np.ndarray) -> np.ndarray:
     """How well each row of probabilities of ``p`` ``(N, K)`` agrees with each of ``q`` ``(M, K)``, whatever they add up to:
     1 if both are sure of the same value, near 0 if of another one, and 1 where one says nothing (zeros)."""
@@ -345,7 +460,9 @@ class Tracker:
     ``one_place``: in a place there is one object. A model that doubts between two classes, or between one mark and two, gives
     several finds of one thing, and says one class now and another then: the finds that overlap by ``same_iou`` are one, whatever
     their classes; one that lies inside another of its class and attributes is a part of it; a find goes on with the object that
-    lay there, also if it says another class; and ``classes`` is what all the finds of the object say, by their scores. False: an
+    lay there, also if it says another class; and ``classes`` is what all the finds of the object say, by their scores. With
+    OpenCV, the place of an object goes with the picture (its optical flow), found or not, and two objects that lie on each other
+    look after look are one from then on: the one with the first number (``joined``, in :meth:`inventory`: the others). False: an
     object is of one class, and two classes in a place are two objects. None (the default): for masks, and not for boxes, where
     a thing and another one in front of it share most of theirs.
 
@@ -405,6 +522,9 @@ class Tracker:
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
         self._amp, self.on, self.live, self.steady, self.context = amp, on, live, bool(steady or live), bool(context)
+        if context:
+            _cv2()  # without it, now and not at the second frame
+        self._moves = self.context or self.one_place and find_spec("cv2") is not None  # the looks need the motion between them
         self._worker = ThreadPoolExecutor(1, "eomt-live") if live else None
         self._job = None  # live: the look that is on its way, and the small picture of its frame
         self.reset()
@@ -417,7 +537,8 @@ class Tracker:
         self._objects = _Objects(self.max_gap, self.same_iou, self.window, self.one_place)
         self._votes: dict[int, dict[int, float]] = {}  # object -> what it may lie on (a place in on's objects) -> how much
         self._steady = Steady() if self.steady else None
-        self._context = Context(self.model) if self.context else None
+        self._context = Context() if self.context else None
+        self._picture: tuple | None = None  # the last frame that the model looked at, small and gray, and its size
         self._rows: dict[int, dict] = {}  # what is on, by the last look (steady): object -> its row when it was last found
         self._looks: list[int] = []  # the frames that the model looked at
         self.frame = 0  # the frames seen
@@ -428,7 +549,7 @@ class Tracker:
     def objects(self) -> int:
         """The objects shown, each once."""
         self._wait()
-        return self._objects.numbers
+        return len(self._objects.shown)
 
     def _wait(self) -> None:
         """Until the look that is on its way ends: what it counts is not to be read in the middle."""
@@ -439,14 +560,15 @@ class Tracker:
         """The objects of the video so far, one row for each: ``track_id``, ``class`` and ``name``, ``score`` (how likely it is
         there, by all its frames and not only by its best ones: to list what a video has, filter by it), ``aux`` (``{name:
         (value, probability)}``), the frames that showed it (``shown``), the ``first`` and the ``last`` and the ``best``, of its
-        highest score; and what it lies ``on``, with a tracker of that."""
+        highest score; and what it lies ``on``, with a tracker of that. ``joined``: the other numbers that it had, of what turned
+        out to be this one (``one_place``)."""
         self._wait()
         rows = []
-        for i in sorted((i for i, o in enumerate(self._objects.objects) if o.number is not None),
-                        key=lambda i: self._objects.objects[i].number):
+        for i in self._objects.shown:
             o, at = self._objects.objects[i], self._looks
             rows.append({**self._what(i), "score": o.score(self.window, whole=True), "shown": o.shown, "first": at[o.first],
-                         "last": at[o.last], "best": at[o.best[1]], **({} if self.on is None else {"on": self.lies_on(i)})})
+                         "last": at[o.last], "best": at[o.best[1]], "joined": list(o.had),
+                         **({} if self.on is None else {"on": self.lies_on(i)})})
         return rows
 
     def _what(self, i: int) -> dict:
@@ -461,13 +583,17 @@ class Tracker:
     def lies_on(self, i: int) -> dict | None:
         """What the object ``i`` lies on, of those the ``on`` tracker follows: the one that covered it most, by all the frames
         so far, as a row of :meth:`inventory` (``track_id``, ``class``, ``name``, ``aux``), or None."""
-        votes = self._votes.get(i)
+        votes: dict[int, float] = {}
+        for j, on in self._votes.items():
+            for k, v in on.items() if self._objects.one(j) == i else ():
+                k = self.on._objects.one(k)
+                votes[k] = votes.get(k, 0.0) + v
         return self.on._what(max(votes, key=votes.get)) if votes else None
 
-    def _lay(self, frame, at: int, result: dict, keep: list[int], who: list[int]) -> None:
+    def _lay(self, frame, at: int, result: dict, keep: list[int], who: list[int], picture: tuple | None = None) -> None:
         """Count what the finds of the frame number ``at`` lie on: all that ``on`` shows there and covers ``_LIES`` of a find or more."""
         on = self.on
-        below, kept, them = on._look(frame)
+        below, kept, them = on._look(frame, picture)
         on._looks.append(at)
         on.frame = at + 1
         places = on._objects.show(them, on._keep["conf_thres"])[0]
@@ -497,7 +623,7 @@ class Tracker:
         if self.live and at:
             result = self._beside(frame, at, look)
         else:
-            result = steady.mix(*self._see(frame, at)) if look else steady.now()
+            result = steady.mix(*self._see(frame, at, steady.picture)) if look else steady.now()
         result["num_detections"], result["frame"] = len(result["scores"]), at
         return result
 
@@ -512,17 +638,18 @@ class Tracker:
         if look and self._job is None and now >= self._due:
             # its own copy: a camera may write the next frame over this one
             own = frame.copy() if isinstance(frame, (np.ndarray, Image.Image)) else frame
-            self._job = self._worker.submit(self._see, own, at), self._steady.picture
+            self._job = self._worker.submit(self._see, own, at, self._steady.picture), self._steady.picture
             self._due = (self._due if now - self._due < 1 / self.live else now) + 1 / self.live
         return self._steady.now() if result is None else result
 
     @torch.no_grad()
-    def _see(self, frame, at: int):
-        """The model looks at the frame number ``at``: its result; or, ``steady``, what :meth:`Steady.mix` takes."""
-        result, keep, who = self._look(frame)
+    def _see(self, frame, at: int, picture: tuple | None = None):
+        """The model looks at the frame number ``at`` (``picture``: its :func:`gray_of`, if it is there): its result; or,
+        ``steady``, what :meth:`Steady.mix` takes."""
+        result, keep, who = self._look(frame, picture)
         self._looks.append(at)
         if self.on is not None:
-            self._lay(frame, at, result, keep, who)
+            self._lay(frame, at, result, keep, who, picture)
         places, numbers, scores = self._objects.show(who, self._keep["conf_thres"], self._rows if self.steady else None)
         found, keep, who = set(who), [keep[p] for p in places], [who[p] for p in places]
         result = result if len(keep) == len(result["scores"]) else _pick(result, keep)
@@ -531,7 +658,10 @@ class Tracker:
         shapes = shapes_of(result)
         result = _to_cpu({**result, **({"masks": result["masks"][:, :0, :0]} if "masks" in result else {})})
         rows = {i: _pick(result, [k]) for k, i in enumerate(who)}
-        rows.update((i, row) for i, row in self._rows.items() if i not in found and self._stays(i))
+        for i, row in self._rows.items():
+            i = self._objects.one(i)
+            if i not in found and i not in rows and self._stays(i):
+                rows[i] = row
         self._rows, who = rows, list(rows)
         result = _together(list(rows.values())) if rows else result
         numbers = [self._objects.objects[i].number for i in who]
@@ -577,7 +707,11 @@ class Tracker:
             after, before = clear.get(i, [])[k:k + 1], clear.get(i, [])[max(k - 1, 0):k]
             return after == [t] or bool(after and before) and after[0] - before[0] <= self.window + 1
 
-        places = [[k for k, i in enumerate(who) if shows(i, t)] for t, (*_, who) in enumerate(seen)]
+        one = self._objects.one  # by the end, some turned out to be another
+        seen = deque((result, runs, [one(i) for i in who]) for result, runs, who in seen)
+        for i in [i for i in clear if one(i) != i]:
+            clear[one(i)] = sorted({*clear.get(one(i), ()), *clear.pop(i)})
+        places = [[k for k, i in enumerate(who) if i not in who[:k] and shows(i, t)] for t, (*_, who) in enumerate(seen)]
         self._objects.settle([[who[k] for k in there] for there, (*_, who) in zip(places, seen)], conf)
         for t, there in enumerate(places):
             result, runs, who = seen.popleft()
@@ -588,9 +722,17 @@ class Tracker:
             objects = [self._objects.objects[i] for i in who]
             yield self._said(result, who, [o.number for o in objects], [o.score(self.window, whole=True) for o in objects], t)
 
-    def _look(self, frame) -> tuple[dict, list[int], list[int]]:
+    def _look(self, frame, picture: tuple | None = None) -> tuple[dict, list[int], list[int]]:
         """The next frame: what it finds (a result of ``predict``, on the device, the best first), the places of the finds that
         stay and the object that each of them is."""
+        motion = None
+        if self._moves:  # from the last look to this one
+            before, self._picture = self._picture, picture or gray_of(frame)
+            known = self._steady.motion if self._steady is not None else None
+            if known is not None and known[0] is before and known[1] is self._picture:
+                motion = known[2]
+            elif before is not None and before[1] == self._picture[1]:
+                motion = _Motion(before[0], *self._picture)
         model, device = self.model, next(self.model.parameters()).device
         prepared = _preprocess(model, frame, self.imgsz, bool(getattr(model, "preprocess_letterbox", True)), device)
         (_, x, metas), = rect_inputs(_stack([prepared], device), [prepared[1]], model)
@@ -598,7 +740,9 @@ class Tracker:
             dtype, before = _amp_dtype(device, self._amp), {}
             with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
                 if self._context is not None:
-                    before["trunk"] = self._context(x, model.eomt.encode_trunk(x))
+                    grid = tuple(side // model.patch_size for side in x.shape[-2:])
+                    holds = tuple(side / model.patch_size for side in metas[0].get("content_hw") or x.shape[-2:])
+                    before["trunk"] = self._context(model.eomt.encode_trunk(x), grid, motion, holds)
                 if self.remembers:
                     before["memory"] = self._objects.memory
                 out = type(model).forward(model, x, **before)
@@ -612,7 +756,7 @@ class Tracker:
         return result, *self._objects.take(
             queries.tolist(), result["classes"].tolist(), result["masks" if "masks" in result else "boxes"],
             out["query_embed"][0, queries], out.get("memory"), {n: v["probs"] for n, v in (result.get("aux") or {}).items()},
-            result["scores"].tolist(), conf)
+            result["scores"].tolist(), conf, motion)
 
     def _said(self, result: dict, who: list[int], numbers: list[int], scores: list[float], at: int) -> dict:
         """A frame's result, on the CPU, with what is of its objects and not of the frame."""

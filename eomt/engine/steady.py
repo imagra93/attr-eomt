@@ -55,12 +55,12 @@ class _Patch:
 
 
 class _Motion:
-    """How the picture went from a frame to a later one (two gray pictures of ``_SIDE``)."""
+    """How the picture went from a frame to a later one (two gray pictures of ``_SIDE``), of ``hw``."""
 
     _dis = None
 
-    def __init__(self, before: np.ndarray, after: np.ndarray):
-        cv2 = _cv2()
+    def __init__(self, before: np.ndarray, after: np.ndarray, hw: tuple[int, int]):
+        cv2, self.hw = _cv2(), hw
         dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
         self.back, self.forth = dis.calc(after, before, None), dis.calc(before, after, None)
         # there and back ends where it began: the motion is sure (out of the picture, one that agrees with none)
@@ -68,6 +68,23 @@ class _Motion:
         there = self.back + cv2.remap(self.forth, x + self.back[..., 0], y + self.back[..., 1], cv2.INTER_LINEAR, borderValue=(1e3, 1e3))
         self.sure = cv2.magnitude(*cv2.split(there)) < 2 + 0.05 * cv2.magnitude(*cv2.split(self.back))
         self._big: dict[tuple[int, int], tuple] = {}  # the same on the grid of the masks
+        self._came: torch.Tensor | None = None
+
+    def came(self, device) -> torch.Tensor:
+        """``(3, h, w)``: where in the picture before each pixel was, x and y from -1 to 1, and whether that is sure (0 or 1)."""
+        if self._came is None or self._came.device != torch.device(device):
+            (h, w), (xs, ys) = self.sure.shape, _mesh(*self.sure.shape)
+            came = (xs + self.back[..., 0] + 0.5) / w * 2 - 1, (ys + self.back[..., 1] + 0.5) / h * 2 - 1, self.sure.astype(np.float32)
+            self._came = torch.from_numpy(np.stack(came)).to(device)
+        return self._came
+
+    def all_masks(self, soft: torch.Tensor) -> tuple[torch.Tensor, list[bool]]:
+        """Soft masks ``(N, h, w)`` of the picture before, on any grid of it, where they are now, and which are there and sure."""
+        came = F.interpolate(self.came(soft.device)[None], soft.shape[-2:], mode="bilinear", align_corners=False)[0]
+        soft = F.grid_sample(soft[None], came[None, :2].permute(0, 2, 3, 1), mode="bilinear", align_corners=False)[0]
+        here = soft >= 0.5
+        n, sure = here.flatten(1).sum(1), (here & (came[2] >= 0.5)).flatten(1).sum(1)
+        return soft, ((n > 0) & (sure >= _SURE * n)).tolist()
 
     def __call__(self, shape, hw: tuple[int, int]):
         """The shape (a :class:`_Patch` on a grid of ``hw``, or a box in pixels of a frame of ``hw``), where it is now; None if
@@ -129,15 +146,11 @@ class Steady:
         self._who: list[int] = []
         self._own = 0  # the first of them are its finds
         self._on: dict = {}  # object -> its shape, where it is now
+        self.motion: tuple | None = None  # the last one that was measured: the two pictures, and it
 
     def see(self, frame) -> None:
         """The next frame: what is on goes to where it is there."""
-        cv2 = _cv2()
-        if not isinstance(frame, np.ndarray):
-            frame = np.asarray((frame if isinstance(frame, Image.Image) else open_image(frame)).convert("RGB"))
-        hw, k = frame.shape[:2], _SIDE / max(frame.shape[:2])
-        small = cv2.resize(frame, [max(16, round(n * k)) for n in hw[::-1]], interpolation=cv2.INTER_AREA)
-        before, self.picture = self.picture, (cv2.cvtColor(small, cv2.COLOR_RGB2GRAY), hw)
+        before, self.picture = self.picture, gray_of(frame)
         self._on = self._go(self._on, before)
 
     def _go(self, shapes: dict, before: tuple | None) -> dict:
@@ -145,7 +158,8 @@ class Steady:
         (gray, hw), shapes = self.picture, {i: x for i, x in shapes.items() if x is not None}
         if not shapes or before is None or before[1] != hw:
             return {}
-        motion = _Motion(before[0], gray)
+        motion = _Motion(before[0], gray, hw)
+        self.motion = before, self.picture, motion
         new = {i: motion(x, _grid(hw) if isinstance(x, _Patch) else hw) for i, x in shapes.items()}
         return {i: x for i, x in new.items() if x is not None}
 
@@ -181,6 +195,16 @@ class Steady:
         result["boxes"] = torch.as_tensor(boxes, dtype=result["boxes"].dtype)
         result["carried"] = torch.tensor([k >= own for k in there], dtype=torch.bool)
         return result
+
+
+def gray_of(frame) -> tuple[np.ndarray, tuple[int, int]]:
+    """A frame small and gray, for its motion, and the size ``(h, w)`` it has."""
+    cv2 = _cv2()
+    if not isinstance(frame, np.ndarray):
+        frame = np.asarray((frame if isinstance(frame, Image.Image) else open_image(frame)).convert("RGB"))
+    hw, k = frame.shape[:2], _SIDE / max(frame.shape[:2])
+    small = cv2.resize(frame, [max(16, round(n * k)) for n in hw[::-1]], interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY), hw
 
 
 def shapes_of(result: dict) -> list:
