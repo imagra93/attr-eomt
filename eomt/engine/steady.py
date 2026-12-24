@@ -30,7 +30,7 @@ def _cv2():
     try:
         import cv2
     except ImportError as e:
-        raise ImportError('steady=True needs OpenCV: pip install "attr-eomt[track]"') from e
+        raise ImportError('the motion of a video needs OpenCV: pip install "attr-eomt[track]"') from e
     return cv2
 
 

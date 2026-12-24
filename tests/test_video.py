@@ -17,6 +17,7 @@ from eomt import EoMT, check_train
 from eomt.box_loss import box_cxcywh_to_xyxy
 from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
+from eomt.engine.context import Context
 from eomt.engine.predict import predict_image
 from eomt.engine.steady import Steady, shapes_of
 from eomt.engine.train import _clip_parts
@@ -688,6 +689,61 @@ def test_live_no_frame_waits_for_the_model(boxes, monkeypatch):
             Tracker(model, live=bad)
 
 
+def test_context_averages_a_patch_with_where_it_was():
+    """A picture that moves by one patch: each patch is averaged with the one of its place, and not with its neighbour's; one
+    that comes in has nothing before, and one that turned into another thing keeps its own."""
+    model = SimpleNamespace(patch_size=14, pixel_mean=torch.tensor([0.5, 0.4, 0.3]), pixel_std=torch.tensor([0.2, 0.2, 0.2]))
+    world, noise = torch.randn(8, 9, 32), 0.1 * torch.randn(3, 1, 64, 32)
+    world[:, 5] = 0
+    world[:, 5, 0] = 9.0
+    first = torch.randn(3, 1, 5, 32)  # the class token and the registers
+
+    def frame(k):  # the columns 0-7 of the world, then 1-8: it moves to the left
+        picture = _scene(dx=-14 * k)[:112, :112]
+        x = (torch.from_numpy(picture).float().permute(2, 0, 1)[None] / 255 - 0.4) / 0.2
+        return x, world[:, k:k + 8].reshape(1, 64, 32) + noise[k]
+
+    context = Context(model)
+    x, a = frame(0)
+    assert torch.equal(context(x, torch.cat((first[0], a), 1)), torch.cat((first[0], a), 1))  # as a photo
+    x, b = frame(1)
+    b = b.unflatten(1, (8, 8)).clone()
+    b[0, 3, 4] = -b[0, 3, 4]  # the column 5 of the world, in one row: another thing
+    out = context(x, torch.cat((first[1], b.flatten(1, 2)), 1))
+    assert torch.equal(out[:, :5], first[1])
+    out, was = out[:, 5:].unflatten(1, (8, 8)), a.unflatten(1, (8, 8))[:, :, 1:]
+    assert torch.equal(out[:, :, 7], b[:, :, 7])  # it was out of the picture
+    assert torch.allclose(out[0, 3, 4], b[0, 3, 4], atol=1e-3)
+    weight = torch.exp((torch.cosine_similarity(was, b[:, :, :7], dim=-1) - 1) / 0.1)[..., None]
+    inner = slice(1, 7), slice(1, 6)
+    assert weight[0][inner].median() > 0.8
+    mean = (b[:, :, :7] + weight * was) / (1 + weight)
+    assert (out[0][inner] - mean[0][inner]).abs().mean() < 0.3 * (b[0][inner] - mean[0][inner]).abs().mean()
+
+
+@pytest.mark.parametrize("propagate", [False, True])
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_tracker_with_context(family, propagate, monkeypatch):
+    model = _model(family, propagate=propagate)
+    kw = dict(conf_thres=0.0, max_det=5, window=1, amp=False)
+
+    def run(frames, **more):
+        t = Tracker(model, **kw, **more)
+        return t, [t(f)["scores"] for f in frames]
+
+    still, other = _scene(), np.clip(_scene().astype(int) + 25, 0, 255).astype(np.uint8)
+    _, plain = run([still, still, other])
+    t, seen = run([still, still, other], context=True)
+    assert torch.allclose(plain[0], seen[0], atol=1e-5) and torch.allclose(plain[1], seen[1], atol=1e-4)  # nothing new to see
+    assert not torch.allclose(plain[2], seen[2], atol=1e-4)
+    t.reset()
+    assert torch.allclose(t(other)["scores"], run([other])[1][0], atol=1e-5)  # it forgot
+    assert t(np.asarray(Image.fromarray(still).resize((100, 140))))["frame"] == 1  # a frame of another shape: anew
+    monkeypatch.setitem(__import__("sys").modules, "cv2", None)
+    with pytest.raises(ImportError, match="OpenCV"):
+        Tracker(model, context=True)
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_live_looks_no_more_than_so_many_times_a_second(family, monkeypatch):
     t = Tracker(_model(family, propagate=False), live=8)
@@ -709,6 +765,8 @@ def test_track_looks_at_some_frames_and_shows_all(family, tmp_path):
     out = list(m.track([Image.fromarray(_scene(3 * k)) for k in range(5)], steady=True, every=2, save=str(tmp_path), plot=True, **kw))
     assert [r["frame"] for r in out] == list(range(5)) and all(len(r["carried"]) == len(r["scores"]) == r["num_detections"] for r in out)
     assert not out[0]["carried"].any() and out[1]["carried"].all() and Path(out[-1]["plot_path"]).stat().st_size
+    out = list(m.track([Image.fromarray(_scene(3 * k)) for k in range(3)], context=True, **kw))
+    assert [r["frame"] for r in out] == [0, 1, 2] and m.tracker(context=True).context
     for bad, error in ((dict(every=2), "steady=True"), (dict(every=0, steady=True), "every=0"), (dict(whole=True, steady=True), "whole=True")):
         with pytest.raises(ValueError, match=error):
             list(m.track([_scene()], **bad, **kw))

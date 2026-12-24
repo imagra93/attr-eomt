@@ -35,6 +35,7 @@ from ..postprocess import aux_result, is_iou_aware, query_scores
 from ..preprocess import open_image, rect_inputs
 from ..progress import progress
 from ..visualize import draw_instances
+from .context import Context
 from .distributed import shard, sum_over_processes
 from .predict import _amp_dtype, _aux_scopes, _forward, _postprocess, _preprocess, _size, _sources, _stack, _to_cpu
 from .steady import Steady, shapes_of
@@ -371,13 +372,20 @@ class Tracker:
     it is now. Only the first frame waits. A number and not all it can: a mean of 8 looks is of a second at 8, and of a third of
     one at 25. ``look=False``: not at this frame. For a camera, not for a file that is read faster than it was taken.
 
+    ``context``: the model sees a frame with what it saw in the ones before: between its ViT and its queries, the features of
+    each patch are averaged with those of the same place in the last frames, carried by the optical flow
+    (:class:`~eomt.engine.context.Context`; it needs OpenCV). Nothing is trained and it looks no more times. It changes its
+    mind less from a frame to the next; it finds about the same.
+
     The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
-    TensorRT engines, but not while it remembers: they are of photos, and there it runs in PyTorch (or ``compile("torch")``)."""
+    TensorRT engines, but not while it remembers or has a ``context``: they are of photos, and there it runs in PyTorch (or
+    ``compile("torch")``)."""
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
                  same_iou: float | None = None, average: bool = True, window: int = 8, memory: bool | None = None,
-                 on: Tracker | None = None, steady: bool = False, live: float | None = None, one_place: bool | None = None):
+                 on: Tracker | None = None, steady: bool = False, live: float | None = None, one_place: bool | None = None,
+                 context: bool = False):
         if window < 1:
             raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
@@ -396,7 +404,7 @@ class Tracker:
         self.remembers = has and (int(window) == 1 if memory is None else bool(memory))
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
-        self._amp, self.on, self.live, self.steady = amp, on, live, bool(steady or live)
+        self._amp, self.on, self.live, self.steady, self.context = amp, on, live, bool(steady or live), bool(context)
         self._worker = ThreadPoolExecutor(1, "eomt-live") if live else None
         self._job = None  # live: the look that is on its way, and the small picture of its frame
         self.reset()
@@ -409,6 +417,7 @@ class Tracker:
         self._objects = _Objects(self.max_gap, self.same_iou, self.window, self.one_place)
         self._votes: dict[int, dict[int, float]] = {}  # object -> what it may lie on (a place in on's objects) -> how much
         self._steady = Steady() if self.steady else None
+        self._context = Context(self.model) if self.context else None
         self._rows: dict[int, dict] = {}  # what is on, by the last look (steady): object -> its row when it was last found
         self._looks: list[int] = []  # the frames that the model looked at
         self.frame = 0  # the frames seen
@@ -585,10 +594,14 @@ class Tracker:
         model, device = self.model, next(self.model.parameters()).device
         prepared = _preprocess(model, frame, self.imgsz, bool(getattr(model, "preprocess_letterbox", True)), device)
         (_, x, metas), = rect_inputs(_stack([prepared], device), [prepared[1]], model)
-        if self.remembers:
-            dtype = _amp_dtype(device, self._amp)
+        if self.remembers or self._context is not None:
+            dtype, before = _amp_dtype(device, self._amp), {}
             with torch.autocast(device.type, dtype=dtype or torch.float32, enabled=dtype is not None):
-                out = type(model).forward(model, x, memory=self._objects.memory)
+                if self._context is not None:
+                    before["trunk"] = self._context(x, model.eomt.encode_trunk(x))
+                if self.remembers:
+                    before["memory"] = self._objects.memory
+                out = type(model).forward(model, x, **before)
         else:  # a photo after another: by the model's engines, if it has them
             out = _forward(model, x, device, self._amp)
         k = self._keep

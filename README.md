@@ -710,6 +710,16 @@ another model: a call takes 5 ms (95 % of them under 11, and 16 at most) with th
 marks blink no more than with a tracker that waits. A thing that comes into the picture is marked when a look has seen it and
 ended, not before.
 
+**What it saw before, as context.** A model of photos looks at each frame anew, and a noise that no eye sees is enough for it
+to change its mind. With `context=True` (in `track()` and `tracker()`, with masks or boxes, any checkpoint) the model sees a
+frame with the features of the last ones: between its ViT and its queries, the vector of each patch is averaged with the one
+that its place had, carried by the optical flow, and one that is no longer alike does not count. Nothing is trained, the model
+looks no more times, and it takes 4 ms a frame. On the same ten videos, at the same number of marks on the screen: from one look
+to the next, those that go off or come on, 30.8 -> 25.8 % for the looks alone (a model of large objects, 2.8 -> 2.2 %) and
+10.0 -> 8.9 % with `steady=True`, where the second is within the noise of ten videos; their contour, 69.6 -> 71.3 %. It
+steadies, it does not find more: in clips with their truth the F1 is about the same (70.0 and 69.1 %), and the scores come out a bit
+lower, so that at the same `conf_thres` it shows fewer marks. It is off by default. With it the model runs in PyTorch.
+
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
 takes that to 26 and 34 ms: 39 and 29 frames a second. A model that uses its memory (below) runs in PyTorch.
