@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from torchvision.ops import masks_to_boxes
 
 from eomt import EoMT, check_train
 from eomt.box_loss import box_cxcywh_to_xyxy
@@ -15,7 +16,7 @@ from eomt.config import AuxHeadSpec
 from eomt.data.clips import CocoClips, VideoConfig, collate_clips
 from eomt.engine.predict import predict_image
 from eomt.engine.train import _clip_parts
-from eomt.engine.video import ClipScores, Tracker, _Objects, clip_metric_keys, evaluate_clips, track
+from eomt.engine.video import ClipScores, Tracker, _covered, _Objects, clip_metric_keys, evaluate_clips, track
 from eomt.loss import match_clips
 from eomt.model import build_model
 from eomt.serialization import load_model, save_checkpoint, wrap_checkpoint
@@ -411,6 +412,51 @@ def test_a_model_remembers_where_no_frames_are_averaged_and_its_engines_take_the
         assert len(calls) == 2 * engines
     with pytest.raises(ValueError, match="no memory"):
         Tracker(_model(propagate=False), memory=True)
+
+
+def test_what_an_object_lies_on_is_voted_by_its_frames(monkeypatch, tmp_path):
+    """A mark on a plate for three frames; the first takes the plate for one of the other side, and in the last a cover is in front."""
+    specs = [AuxHeadSpec("side", 2, {0: "l", 1: "r"})]
+    parts = _model(aux_heads=specs, propagate=False, names={0: "plate", 1: "cover"})
+    marks = _model(propagate=False, names={0: "a", 1: "b"})
+
+    def finds(shapes, classes, side=None):
+        n = len(classes)
+        r = {"scores": torch.full((n,), 0.9), "classes": torch.tensor(classes), "masks": torch.stack(shapes), "query_idx": torch.arange(n)}
+        return {**r, "boxes": masks_to_boxes(r["masks"])} | ({} if side is None else {"aux": {"side": {
+            "probs": torch.tensor(side), "ids": torch.tensor(side).argmax(-1)}}})
+
+    plate, cover, mark, far = _mask(0, 0, 12, 12), _mask(12, 0, 18, 18), _mask(2, 2, 5, 5), _mask(0, 14, 4, 18)
+    left, right = [0.99, 0.01], [0.3, 0.7]
+    script = {id(parts): [finds([plate], [0], [right]), finds([plate], [0], [left]),
+                          finds([cover | mark, plate & ~mark], [1, 0], [right, left])],
+              id(marks): [finds([mark, far], [0, 1])] * 3}
+
+    def look(self, frame):
+        r = script[id(self.model)][self.frame]
+        embed = torch.eye(4)[r["classes"]]
+        return dict(r), *self._objects.take(r["query_idx"].tolist(), r["classes"].tolist(), r["masks"], embed, None,
+                                            {n: v["probs"] for n, v in r.get("aux", {}).items()}, r["scores"].tolist(), 0.5)
+
+    monkeypatch.setattr(Tracker, "_look", look)
+    kw = dict(conf_thres=0.5, window=4)
+    t = Tracker(marks, on=Tracker(parts, **kw), **kw)
+    for whole in (False, True):
+        t.reset()
+        out = list(t.whole(range(3))) if whole else [t(k) for k in range(3)]
+        said = [r["on"][0] for r in out]
+        assert [(s["track_id"], s["name"], s["aux"]["side"][0]) for s in said] == [(0, "plate", "l" if whole or k else "r") for k in range(3)]
+        assert [r["on"][1] for r in out] == [None] * 3 and [r["on"] and r["on"]["name"] for r in t.inventory()] == ["plate", None]
+    share, size = _covered(torch.tensor([[0.0, 0, 4, 4]]), torch.tensor([[2.0, 0, 8, 8], [5.0, 5, 6, 6]]))
+    assert share.tolist() == [[0.5, 0.0]] and size.tolist() == pytest.approx([1.0, 1 / 48])
+    big = torch.zeros(1, 1300, 900, dtype=torch.bool)
+    big[:, 3, 5] = True  # one pixel, on what covers it
+    assert _covered(big, torch.ones_like(big))[0] == 1
+    monkeypatch.undo()
+    save_checkpoint(wrap_checkpoint(_model(propagate=False).state_dict(), size="s", nc=2, imgsz=112), tmp_path / "m.pt")
+    m = EoMT(str(tmp_path / "m.pt"), device="cpu")
+    r = next(m.track([Image.new("RGB", (80, 60))], on=m, conf_thres=0.0, max_det=3, verbose=False))
+    assert len(r["on"]) == len(r["scores"]) and "on" in m.tracker(on=m.tracker(window=1))(Image.new("RGB", (80, 60)))
 
 
 def test_clip_scores_by_hand():

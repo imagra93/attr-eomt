@@ -431,7 +431,7 @@ class EoMT:
               max_det: int | None = None, mask_thresh: float | None = None, score: str | None = None,
               imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None, same_iou: float = 0.7,
               average: bool = True, window: int = 8, memory: bool | None = None, whole: bool = False,
-              fps: float | None = None, **draw):
+              on: EoMT | None = None, fps: float | None = None, **draw):
         """Follow the objects of a video: one result a frame as they are asked for, as :meth:`predict`'s and with
         ``track_ids``, who each object is: the same number in every frame that shows it, also after something hid it
         (:func:`eomt.engine.video.track`). In the end, ``.inventory()`` of what this returns: the objects of the video, one row
@@ -446,25 +446,30 @@ class EoMT:
         starts each frame from the one before, and flickers less; None: only with ``window=1``, because the mean of frames that
         looked on their own says more. ``whole=True``, for a video that is over: it is seen to its end before
         the first result, and each frame shows what the video has, by the score of all its frames. ``average``: the attributes
-        (``aux``) are the object's, by all the frames it was seen in so far (False: the frame's own). ``conf_thres`` /
+        (``aux``) are the object's, by all the frames it was seen in so far (False: the frame's own). ``on``: another model,
+        whose objects these lie on (marks on the parts of a thing): it follows them in the same frames, with its own inference
+        settings, and each result says in ``on`` what each object lies on, ``{track_id, class, name, aux}`` or None, by all the
+        frames so far; :meth:`tracker` with settings of its own also goes. ``conf_thres`` /
         ``max_det`` / ``mask_thresh`` / ``score`` / ``imgsz`` as in :meth:`predict`; ``draw`` options: ``alpha``,
         ``show_scores``."""
         from .engine.video import track as _track
 
         return _track(self.model, source, plot=plot, save=save, fps=fps, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp,
                       max_gap=max_gap, same_iou=same_iou, average=average, window=window, memory=memory, whole=whole,
+                      on=on.tracker() if isinstance(on, EoMT) else on,
                       **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score),
                       **draw)
 
     def tracker(self, *, conf_thres: float | None = None, max_det: int | None = None, mask_thresh: float | None = None,
                 score: str | None = None, imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
-                same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None):
+                same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None,
+                on: EoMT | None = None):
         """:meth:`track` a frame at a time, for a camera: ``t = model.tracker(); result = t(frame)``, and ``t.reset()``
         before another video; ``t.inventory()``: the objects so far (:class:`eomt.engine.video.Tracker`). One for each video that runs at once."""
         from .engine.video import Tracker
 
         return Tracker(self.model, imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, max_gap=max_gap, same_iou=same_iou,
-                       average=average, window=window, memory=memory,
+                       average=average, window=window, memory=memory, on=on.tracker() if isinstance(on, EoMT) else on,
                        **_inference_kw(self.model, conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh,
                                        score=score))
 

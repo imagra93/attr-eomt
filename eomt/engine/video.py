@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
 from torch.utils.data import DataLoader
@@ -53,6 +54,9 @@ _DOUBT = 0.5
 _CLEAR = 0.7
 #: The overlaps are measured on masks of about this many pixels a side.
 _GRID = 320
+#: What an object lies on (``Tracker(on=...)``) covers this share of it or more; and of two that cover it alike, the smaller
+#: one, by up to ``_SMALL``.
+_LIES, _SMALL = 0.3, 0.1
 
 
 @dataclass
@@ -288,12 +292,19 @@ class Tracker:
     ``max_gap``: the frames an object can be away and still be the same one (None: the whole video). ``same_iou``: two finds of
     a class with that IoU are one object, and only one stays (1: both do). ``average``: the categorical attributes (``aux``)
     are the object's, by all the frames it was seen in so far (False: this frame's alone); the regressed ones are always the
-    frame's. The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
+    frame's.
+
+    ``on``: the tracker of another model, whose objects these lie on, such as the marks on the parts of a thing. It is given the
+    same frames, and each result says in ``on`` what each object lies on (:meth:`lies_on`). What an object is on, and on
+    which side, shows from afar, and up close better by the large thing followed since than by the mark itself.
+
+    The rest as in :meth:`eomt.EoMT.predict`. A compiled model (:meth:`eomt.EoMT.compile`) runs by its
     TensorRT engines, but not while it remembers: they are of photos, and there it runs in PyTorch (or ``compile("torch")``)."""
 
     def __init__(self, model, *, conf_thres: float = 0.3, max_det: int = 100, mask_thresh: float = 0.5,
                  score: str = "quality", imgsz: int | None = None, amp: bool | str = "auto", max_gap: int | None = None,
-                 same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None):
+                 same_iou: float = 0.7, average: bool = True, window: int = 8, memory: bool | None = None,
+                 on: Tracker | None = None):
         if window < 1:
             raise ValueError(f"window={window}: a number of frames, 1 (each on its own) or more")
         if max_gap is not None and max_gap < 1:
@@ -308,12 +319,15 @@ class Tracker:
         self.remembers = has and (int(window) == 1 if memory is None else bool(memory))
         self.imgsz = int(imgsz if imgsz is not None else model.image_size)
         self._keep = dict(conf_thres=conf_thres, max_det=max_det, mask_thresh=mask_thresh, score=score)
-        self._amp = amp
+        self._amp, self.on = amp, on
         self.reset()
 
     def reset(self) -> None:
         """Forget everything: the next frame is the first of another video."""
         self._objects = _Objects(self.max_gap, self.same_iou, self.window)
+        self._votes: dict[int, dict[int, float]] = {}  # object -> what it may lie on (a place in on's objects) -> how much
+        if self.on is not None:
+            self.on.reset()
 
     @property
     def frame(self) -> int:
@@ -329,22 +343,53 @@ class Tracker:
         """The objects of the video so far, one row for each: ``track_id``, ``class`` and ``name``, ``score`` (how likely it is
         there, by all its frames and not only by its best ones: to list what a video has, filter by it), ``aux`` (``{name:
         (value, probability)}``), the frames that showed it (``shown``), the ``first`` and the ``last`` and the ``best``, of its
-        highest score."""
-        model, rows = self.model, []
-        for o in sorted((o for o in self._objects.objects if o.number is not None), key=lambda o: o.number):
-            aux = {}
-            for spec in model.aux_specs:
-                if spec.name in o.attrs:
-                    p = o.attribute(spec.name, len(o.attrs[spec.name]) - 1)
-                    aux[spec.name] = ((spec.names or {}).get(int(p.argmax()), int(p.argmax())), float(p.max()))
-            rows.append({"track_id": o.number, "class": o.cls, "name": model.names[o.cls] if model.names else str(o.cls),
-                         "score": o.score(self.window, whole=True), "aux": aux, "shown": o.shown, "first": o.first,
-                         "last": o.last, "best": o.best[1]})
+        highest score; and what it lies ``on``, with a tracker of that."""
+        rows = []
+        for i in sorted((i for i, o in enumerate(self._objects.objects) if o.number is not None),
+                        key=lambda i: self._objects.objects[i].number):
+            o = self._objects.objects[i]
+            rows.append({**self._what(i), "score": o.score(self.window, whole=True), "shown": o.shown, "first": o.first,
+                         "last": o.last, "best": o.best[1], **({} if self.on is None else {"on": self.lies_on(i)})})
         return rows
+
+    def _what(self, i: int) -> dict:
+        """What the object ``i`` is, by all its frames."""
+        o, names, aux = self._objects.objects[i], self.model.names, {}
+        for spec in self.model.aux_specs:
+            if spec.name in o.attrs:
+                p = o.attribute(spec.name, len(o.attrs[spec.name]) - 1)
+                aux[spec.name] = ((spec.names or {}).get(int(p.argmax()), int(p.argmax())), float(p.max()))
+        return {"track_id": o.number, "class": o.cls, "name": names[o.cls] if names else str(o.cls), "aux": aux}
+
+    def lies_on(self, i: int) -> dict | None:
+        """What the object ``i`` lies on, of those the ``on`` tracker follows: the one that covered it most, by all the frames
+        so far, as a row of :meth:`inventory` (``track_id``, ``class``, ``name``, ``aux``), or None."""
+        votes = self._votes.get(i)
+        return self.on._what(max(votes, key=votes.get)) if votes else None
+
+    def _lay(self, frame, result: dict, keep: list[int], who: list[int]) -> None:
+        """Count what the finds of a frame lie on: all that ``on`` shows there and covers ``_LIES`` of a find or more."""
+        on = self.on
+        below, kept, them = on._look(frame)
+        places = on._objects.show(them, on._keep["conf_thres"])[0]
+        key = "masks" if "masks" in result and "masks" in below else "boxes"
+        a, b = _pick(result[key], keep), _pick(below[key], [kept[p] for p in places])
+        if not len(a) or not len(b):
+            return
+        share, size = _covered(a, b)
+        score, sure = _pick(below["scores"], [kept[p] for p in places]).tolist(), _pick(result["scores"], keep).tolist()
+        for k, i in enumerate(who):
+            for j, p in enumerate(places):
+                if share[k, j] >= _LIES:
+                    votes = self._votes.setdefault(i, {})
+                    much = share[k, j] * (1 + _SMALL * (1 - size[j])) * score[j] * sure[k]
+                    votes[them[p]] = votes.get(them[p], 0.0) + float(much)
 
     @torch.no_grad()
     def __call__(self, frame) -> dict:
         result, keep, who = self._look(frame)
+        if self.on is not None:
+            self._lay(frame, result, keep, who)
         places, numbers, scores = self._objects.show(who, self._keep["conf_thres"])
         keep, who = [keep[p] for p in places], [who[p] for p in places]
         result = _to_cpu(result if len(keep) == len(result["scores"]) else _pick(result, keep))
@@ -360,6 +405,8 @@ class Tracker:
         conf, seen, clear = self._keep["conf_thres"], deque(), {}
         for t, frame in enumerate(frames):
             result, keep, who = self._look(frame)
+            if self.on is not None:
+                self._lay(frame, result, keep, who)
             self._objects.show(who, conf)
             result = _pick(result, keep)
             for i, score in zip(who, result["scores"].tolist()):
@@ -413,7 +460,25 @@ class Tracker:
         for name, said in (result.get("aux") or {}).items() if self.average and who else ():
             probs = torch.from_numpy(self._objects.attributes(who, name, said["probs"].shape[1])).to(said["probs"].dtype)
             said["probs"], said["ids"] = probs, torch.where(said["ids"] < 0, said["ids"], probs.argmax(-1))
+        if self.on is not None:
+            result["on"] = [self.lies_on(i) for i in who]
         return result
+
+
+def _covered(a: torch.Tensor, b: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    """The share of each of ``a`` that each of ``b`` covers ``(n, m)``, and the share of the frame (of the largest of them,
+    for boxes) that each of ``b`` takes ``(m,)``. Boolean masks ``(n, H, W)`` or ``xyxy`` boxes."""
+    b = b.to(a.device)
+    if a.dim() == 2:
+        a, b = a.float(), b.float()
+        wh = (torch.minimum(a[:, None, 2:], b[None, :, 2:]) - torch.maximum(a[:, None, :2], b[None, :, :2])).clamp(min=0)
+        own, size = ((x[:, 2:] - x[:, :2]).clamp(min=0).prod(1) for x in (a, b))
+        inter, size = wh.prod(-1), size / size.max().clamp(min=1e-6)
+    else:  # a small one is all of its pixels: the most of each cell, not one of them
+        step = max(1, math.ceil(max(a.shape[-2:]) / (2 * _GRID)))
+        a, b = (F.max_pool2d(x[None].float(), step, ceil_mode=True)[0].flatten(1) for x in (a, b))
+        inter, own, size = a @ b.T, a.sum(1), b.mean(1)
+    return (inter / own.clamp(min=1e-6)[:, None]).cpu().numpy(), size.cpu().numpy()
 
 
 def _decode(runs: list[dict], hw: tuple[int, int]) -> torch.Tensor:

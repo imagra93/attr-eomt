@@ -19,6 +19,9 @@ less. Everything else computes what it did.
     of all its frames. With a model of small marks, F1 by frame 41.5 -> 43.3 % in clips that go up to things and back.
   - `.inventory()`, of what `track()` returns or of a tracker: the objects of the video, one row for each, with a score by all
     its frames, its attributes and the frames it was in.
+  - `on=` another model: what each object lies on, by all the frames (a mark on a part, with the part's side). Which side a
+    mark is on was wrong 9.2 -> 5.3 % of the times in clips that go in to one and to another, and 13.9 -> 6.7 % in longer
+    ones.
   - Of two finds of a class with an IoU of `same_iou` (0.7), one stays, and the query of the other forgets.
   - A model with TensorRT engines (`compile()`) runs a video by them: 63 -> 34 ms a frame with an L on an RTX 3090 (720p, 14
     objects a frame), unless it uses a memory of the frame before.

@@ -636,6 +636,20 @@ An attribute is of the object and not of the frame, so `aux` is what all the fra
 frame's alone). Which side of its subject a part is on shows from afar and not in a close-up: past 4x of zoom, 27 % of those
 answers of an S were wrong frame by frame, and 7 % this way.
 
+**What an object lies on.** A small mark up close says little of where it is; the large thing it is on was seen from afar. With
+a model of each, `on` follows both through the same frames:
+
+```python
+for r in marks.track("video.mp4", on=parts, whole=True):    # or marks.tracker(on=parts), live
+    r["on"]           # for each object, {"track_id", "class", "name", "aux"} of the part that covers it, or None
+```
+
+It is the part that covered the object most, by all the frames so far, with the attributes that the part has by all of its
+own; `inventory()` says it too. With a model of small marks and one of the parts they are on, both trained on photos, which
+side a mark is on was wrong 9.2 -> 5.3 % of the times in clips that go in to one and to another in 16 frames, and 13.9 ->
+6.7 % in the same with 60 frames (as the frames come, without `whole`: 8.6 -> 6.4 and 12.9 -> 7.0). The two models run one
+after the other: a frame takes the sum of their times.
+
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
 takes that to 26 and 34 ms: 39 and 29 frames a second. A model that uses its memory (below) runs in PyTorch.
