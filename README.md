@@ -513,6 +513,13 @@ checkpoint trained on squares (every one before 3.3) keeps them, and a training 
 `rect: true`. A multi-view post-training takes its checkpoint's shapes too: each photo of a set goes through the network
 in its own, and reads the others in the cross-view attention.
 
+A model trained on squares can be tried without their padding: `model.model.rect = True`, and `model.val()` says what it
+loses. How much differs from one model to another. A multi-view L of small marks, trained on squares of 644 px, loses next to
+nothing on 2,048 photos (mask mAP 18.8 -> 18.5, box mAP and attributes the same, F1 67.2 and 67.0), and on a phone's 16:9
+frames it takes 33 ms instead of 55 (RTX 3090). Its scores are a little lower: in clips of that shape, followed by a tracker, it
+shows 75 of 100 marks in view at the same threshold, not 77, and with a threshold 0.05 lower as many as before (62 of 100 with
+all their attributes right, and 61), with as many marks on nothing.
+
 </details>
 
 <details>
@@ -690,11 +697,11 @@ for frame in camera:                                        # as many a second a
     show(frame, tracker(frame))
 ```
 
-The mask (or the box) of an object is mixed with the one it had, carried to this frame, so that a part that only one look sees
-does not show, and one that only one look misses stays; a box far from the one it had waits for a second look that says it too.
-One that a look misses stays on where it is (`result["carried"]`: the rows that are no find of this frame), unless the flow is not sure of the way. An object goes on
-sooner than by the mean of 8 looks, when that of its last 3 is clearly over `conf_thres` (1.2 of it), and off later, when that
-of 8 is under 0.8 of it.
+The mask (or the box) of an object is mixed with the one it had, carried to this frame, so that a part that only one look
+sees does not show, and one that only one look misses stays; a box far from the one it had waits for a second look that says
+it too. One that a look misses stays on where it is (`result["carried"]`: the rows that are no find of this frame), unless
+the flow is not sure of the way. An object goes on sooner than by the mean of 8 looks, when that of its last 3 is clearly
+over `conf_thres` (1.2 of it), and off later, when that of 8 is under 0.8 of it.
 
 Ten videos taken with a phone, a model of small marks (trained on photos) and 8 looks a second; of the marks that are on from
 one look to the next, with their place still in the picture:
