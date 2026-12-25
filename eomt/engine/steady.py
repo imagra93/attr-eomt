@@ -19,8 +19,9 @@ from ..preprocess import open_image
 
 #: The flow is measured on frames of this many pixels on their longest side, and the masks are carried on frames of so many.
 _SIDE, _GRID = 320, 960
-#: What the mask (or the box) carried from the frame before weighs against that of the new one, and the IoU they must have:
-#: with less, the object changed or the motion is wrong, and the new one stands alone.
+#: What the mask (or the box) carried from the frame before weighs against that of the new one: so a part of a mask that only
+#: one look sees does not show, and one that only one look misses stays. Two boxes have no such parts: with less than this IoU
+#: the new one waits for a second look that says it too.
 _WEIGHT, _SAME = 0.7, 0.5
 #: The share of a mask whose motion must be sure for it to be carried.
 _SURE = 0.9
@@ -146,12 +147,14 @@ class Steady:
         self._who: list[int] = []
         self._own = 0  # the first of them are its finds
         self._on: dict = {}  # object -> its shape, where it is now
+        self._doubt: dict = {}  # and the box, far from it, that the last look gave it
         self.motion: tuple | None = None  # the last one that was measured: the two pictures, and it
 
     def see(self, frame) -> None:
         """The next frame: what is on goes to where it is there."""
         before, self.picture = self.picture, gray_of(frame)
-        self._on = self._go(self._on, before)
+        shapes = self._go({(i, k): x for k, of in enumerate((self._on, self._doubt)) for i, x in of.items()}, before)
+        self._on, self._doubt = ({i: x for (i, k), x in shapes.items() if k == n} for n in (0, 1))
 
     def _go(self, shapes: dict, before: tuple | None) -> dict:
         """The shapes on a frame (a :attr:`picture`), where they are on the last one; none if it is of another size."""
@@ -170,10 +173,20 @@ class Steady:
         new = dict(zip(who, shapes))
         if then is not None:
             new = self._go(new, then)
-        on = {}
+        on, doubt = {}, {}
         for i in who:
             a, b = self._on.get(i), new.get(i)
-            on[i] = a if b is None else b if a is None else _mixed(a, b)
+            if a is None or b is None:
+                on[i] = a if b is None else b
+            elif isinstance(b, _Patch):
+                on[i] = _mixed(a, b)
+            elif _alike(a, b):
+                on[i] = _WEIGHT * a + (1 - _WEIGHT) * b
+            elif i in self._doubt and _alike(self._doubt[i], b):
+                on[i] = b
+            else:
+                on[i], doubt[i] = a, b
+        self._doubt = doubt
         self._said, self._who, self._own = said, who, len(shapes) if then is None else 0
         self._on = {i: x for i, x in on.items() if x is not None}
         return self._shown(self._own)
@@ -233,19 +246,18 @@ def _grid(hw: tuple[int, int]) -> tuple[int, int]:
     return max(1, round(hw[0] * k)), max(1, round(hw[1] * k))
 
 
-def _mixed(a, b):
-    """The shape ``b`` with the one carried to it, ``a``; ``b`` alone if they are not of the same thing."""
-    if isinstance(a, _Patch):
-        y0, x0 = min(a.y, b.y), min(a.x, b.x)
-        y1, x1 = (max(getattr(p, n) + p.soft.shape[k] for p in (a, b)) for k, n in enumerate(("y", "x")))
-        was, new = a.on(y0, y1, x0, x1), b.on(y0, y1, x0, x1)
-        one, two = was >= 0.5, new >= 0.5
-        if np.count_nonzero(one & two) < _SAME * max(np.count_nonzero(one | two), 1):
-            return b
-        return _Patch(_WEIGHT * was + (1 - _WEIGHT) * new, y0, x0).trim()
+def _mixed(a: _Patch, b: _Patch) -> _Patch:
+    """The mask ``b`` with the one carried to it, ``a``; ``b`` alone if nothing of either is left in that."""
+    y0, x0 = min(a.y, b.y), min(a.x, b.x)
+    y1, x1 = (max(getattr(p, n) + p.soft.shape[k] for p in (a, b)) for k, n in enumerate(("y", "x")))
+    soft = _WEIGHT * a.on(y0, y1, x0, x1) + (1 - _WEIGHT) * b.on(y0, y1, x0, x1)
+    return _Patch(soft, y0, x0).trim() if soft.max(initial=0) >= 0.5 else b
+
+
+def _alike(a: np.ndarray, b: np.ndarray) -> bool:
+    """Two boxes that may be the same one."""
     inter = np.prod(np.clip(np.minimum(a[2:], b[2:]) - np.maximum(a[:2], b[:2]), 0, None))
-    either = np.prod(a[2:] - a[:2]) + np.prod(b[2:] - b[:2]) - inter
-    return _WEIGHT * a + (1 - _WEIGHT) * b if inter >= _SAME * max(either, 1e-6) else b
+    return bool(inter >= _SAME * max(np.prod(a[2:] - a[:2]) + np.prod(b[2:] - b[:2]) - inter, 1e-6))
 
 
 def _drawn(patches: list[_Patch], hw: tuple[int, int]) -> tuple[torch.Tensor, np.ndarray]:

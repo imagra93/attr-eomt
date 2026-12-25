@@ -731,14 +731,20 @@ def test_what_is_shown_goes_with_the_picture(boxes):
         assert r["carried"].tolist() == [True] and r["scores"].tolist() == first["scores"].tolist()
         assert (r["boxes"] - torch.tensor([[40 + 4 * k, 30 + 2 * k, 80 + 4 * k, 60 + 2 * k]])).abs().max() <= 1.5, k
         assert boxes or r["masks"].shape == (1, 120, 160)
-    # the next look: its shape is mixed with the one that came along; one that is elsewhere stands alone
+    # the next look: its shape is mixed with the one that came along; one that is elsewhere waits for a second look
     r = look((60, 40, 100, 78))
-    assert (r["boxes"] - torch.tensor([[60, 40, 100, 70]])).abs().max() <= 4 and r["carried"].tolist() == [False]
-    assert look((110, 80, 150, 110))["boxes"].tolist() == [[110, 80, 150, 110]]
+    was = r["boxes"]
+    assert (was - torch.tensor([[60, 40, 100, 70]])).abs().max() <= 4 and r["carried"].tolist() == [False]
+    assert (look((110, 80, 150, 110))["boxes"] - was).abs().max() <= 1
+    assert (look((60, 40, 100, 70))["boxes"] - was).abs().max() <= 1  # it was nothing
+    look((110, 80, 150, 110))
+    assert (look((110, 80, 150, 110))["boxes"] - torch.tensor([[110, 80, 150, 110]])).abs().max() <= 1
+    assert (look((100, 60, 160, 118))["boxes"] - torch.tensor([[110, 80, 150, 110]])).abs().max() <= 1  # nor is one three times as large
     # what a look says of a picture of before comes from there
     then = s.picture
     for k in range(6, 9):
         s.see(_scene(4 * k, 2 * k))
+    look((10, 40, 50, 70), then=then)
     r = look((10, 40, 50, 70), then=then)
     assert (r["boxes"] - torch.tensor([[22, 46, 62, 76]])).abs().max() <= 1.5 and r["carried"].tolist() == [True]
     # another picture, or another size of it, lets go of it

@@ -690,8 +690,9 @@ for frame in camera:                                        # as many a second a
     show(frame, tracker(frame))
 ```
 
-The mask (or the box) of an object is mixed with the one it had, carried to this frame. One that a look misses stays on where
-it is (`result["carried"]`: the rows that are no find of this frame), unless the flow is not sure of the way. An object goes on
+The mask (or the box) of an object is mixed with the one it had, carried to this frame, so that a part that only one look sees
+does not show, and one that only one look misses stays; a box far from the one it had waits for a second look that says it too.
+One that a look misses stays on where it is (`result["carried"]`: the rows that are no find of this frame), unless the flow is not sure of the way. An object goes on
 sooner than by the mean of 8 looks, when that of its last 3 is clearly over `conf_thres` (1.2 of it), and off later, when that
 of 8 is under 0.8 of it.
 
@@ -703,6 +704,12 @@ one look to the next, with their place still in the picture:
 | each look alone | 14.0 % | 13.6 % | 2.0 % | 72.8 % | 31 |
 | `tracker()` | 4.6 % | 5.1 % | 0.0 % | 73.6 % | 8 |
 | `tracker(steady=True)` | 3.4 % | 4.2 % | 0.2 % | 75.6 % | 3 |
+
+How a mark is mixed matters for what the eye sees. A model that says a small scratch, then the whole dent, then the scratch makes
+the mark pulse, though it never goes off. On the same videos with another model of small marks, those whose size changes by 2.5
+times or more from a look to the next are 7.0 % when each look stands alone, 5.8 % if a new mask that is not like the old one
+stands alone, and 3.4 % mixing them always, as it does; those that go off, 11.3, 5.0 and 3.6 %. In the clips with their truth it
+costs 0.2 points of the marks found, and nothing with boxes.
 
 `tracker()` alone shows 17 % fewer marks than the looks do (it waits to be sure), and with `steady` 2 % fewer. It is about what
 an eye sees: in clips with their truth, the F1 of the marks is the same, and a mask that comes from several frames overlaps it

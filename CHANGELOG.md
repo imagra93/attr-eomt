@@ -27,6 +27,8 @@ less. Everything else computes what it did.
     frame that the model does not look at: what was shown, where it is now. Off by default. On ten
     phone videos at 8 looks a second, marks that go off with their place in the picture: 14.0 % when each look stands alone,
     4.6 % with a tracker, 3.4 % with this (and it shows 18 % more than the tracker); flashes of 1 or 2 looks: 31, 8 and 3.
+    What only one look says of a mask does not change it, nor does a box far from the one before until a second look says it:
+    marks that pulse (their size, 2.5 times or more, from a look to the next), 7.0 -> 3.4 %.
   - `tracker(live=8)`: no frame waits for the model, which looks 8 times a second in a thread of its own; what it says of a
     frame is brought to the one on the screen. A 720p frame comes back in 5 ms with one or two marks on it, and in 12 ms with 12
     to 15 large objects, also while the GPU is busy. It turns `steady` on.

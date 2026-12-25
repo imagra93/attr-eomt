@@ -551,7 +551,8 @@ class Tracker:
     which side, shows from afar, and up close better by the large thing followed since than by the mark itself.
 
     ``steady``: what is shown goes with the picture (its optical flow; it needs OpenCV). The mask of an object is mixed with the
-    one it had, carried to this frame, so that its contour does not dance; one that a frame misses stays on where it is while
+    one it had, carried to this frame, so that its contour does not dance, and what only one look sees of it or misses does not
+    change it (nor does a box far from the one it had, until a second look says it too); one that a frame misses stays on where it is while
     the mean of its scores says so (``carried`` ``(N,)``: which those are); and ``tracker(frame, look=False)`` gives a frame that
     the model does not look at, in a few ms: what was shown, where it is now. An object goes on sooner, when the mean of its
     last 3 scores is clearly over ``conf_thres`` (1.2 of it), and off later, when that of its ``window`` is under 0.8 of it
