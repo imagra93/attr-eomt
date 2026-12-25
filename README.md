@@ -634,6 +634,11 @@ from 13 to 10 with the places that move, for the same 35 things found (by eye, w
 of their boxes: with the boxes of those large objects it lost 5 points of recall by frame. `one_place=True` turns it on, and
 for small marks it gave as much as with masks.
 
+Turn it off where one thing lies on another and the labels give the place to both, as COCO does with a table and the food on it: only
+one of the two stays. With the public EoMT-L of COCO, on 40 clips of that kind made of photos of its validation, of 100 objects in
+view 84 are shown by each look alone, 84 with `one_place=False` and 82 with it on [-3.8, -0.8], tables more than anything else; and of 100
+that go on, 3.2, 2.4 and 0.4 change their class from a look to the next.
+
 **What is shown** is what the frames say together. The score of an object is the mean of its last 8 (`window`), a frame that
 missed it counts as 0 (unless it had left, for half a window or more), and it is shown while that reaches `conf_thres`. A dip
 no longer hides an object, and a mark that one frame hardly sees and the next ones do not, such as a reflection that slides
