@@ -637,7 +637,8 @@ for small marks it gave as much as with masks.
 Turn it off where one thing lies on another and the labels give the place to both, as COCO does with a table and the food on it: only
 one of the two stays. With the public EoMT-L of COCO, on 40 clips of that kind made of photos of its validation, of 100 objects in
 view 84 are shown by each look alone, 84 with `one_place=False` and 82 with it on [-3.8, -0.8], tables more than anything else; and of 100
-that go on, 3.2, 2.4 and 0.4 change their class from a look to the next.
+that go on, 3.2, 2.4 and 0.4 change their class from a look to the next. The same with things that cross and hide each other: of the arms
+and legs of people, 75 of 100 are shown by each look alone, 75 with `one_place=False` and 70 with it on.
 
 **What is shown** is what the frames say together. The score of an object is the mean of its last 8 (`window`), a frame that
 missed it counts as 0 (unless it had left, for half a window or more), and it is shown while that reaches `conf_thres`. A dip
@@ -804,6 +805,21 @@ The same 93 clips, with a model of small marks that takes several photos. Of 100
 (In brackets, the 95 % interval of the difference with the first row.) The marks on nothing stay at 0.3 a look. So it says better what
 it finds, and hardly finds more. On an RTX 3090 a look takes 51 ms instead of 50 (both photos anew: 96), and each photo kept 38 MB
 of the GPU at 644 px, up to 6 of them for each tracker. It runs in PyTorch, not by the TensorRT engines.
+
+The same with public data, where near is also where it is hard to tell: arms and legs, left or right, made of the keypoints and the
+masks of COCO's people. An S trained on 24,000 photos and then, for two epochs, on close-ups (2 to 6 times nearer) with their photo beside;
+2,996 close-ups of COCO's validation, at 0.3:
+
+| of 100 limbs | alone | with the photo it comes from | with a photo of something else |
+|---|---|---|---|
+| found with the right side, of those found | 84.2 | **88.7** [+3.7, +5.4] | 76.9 [-8.6, -6.0] |
+| the same, 4.5 to 6 times nearer | 77.8 | **85.4** [+5.7, +9.7] | 66.6 [-14.1, -8.1] |
+| found, and limb and side right, of all | 64.6 | **69.3** [+3.9, +5.4] | 58.1 [-7.5, -5.5] |
+
+So it has to be the right photo. In 60 clips of a camera that goes up to a limb (`steady`, `one_place=False`, at 0.5), of 100 limbs in view
+those shown with everything right are 62.7 for each look alone, 63.3 for the tracker and **65.1** [+0.8, +4.1] with `wide`; near, 55.2, 57.4
+and **60.7** [+3.0, +8.1]. `by_place` did not add to it there: limbs lie side by side and
+cross, and what was said of one is close to what was said of the other.
 
 **How fast**: with an L at 644 px, on 720p video and an RTX 3090, 39 ms a frame with a model that finds little and 63 ms with
 one of 14 objects a frame, everything included (reading the file apart). `model.compile()` ([TensorRT](#faster-inference))
