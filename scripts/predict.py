@@ -13,14 +13,16 @@ from __future__ import annotations
 import argparse
 
 from eomt import EoMT
+from eomt.config import SCORES
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("weights", help="Checkpoint .pt or a run/weights folder.")
     p.add_argument("source", help="Image file or folder (with --subject: one subject's photos, or a subfolder each).")
     p.add_argument("--out", default="runs/predict", help="Output folder of the rendered images.")
     p.add_argument("--conf", type=float, default=None, help="Confidence threshold (default: the checkpoint's).")
+    p.add_argument("--score", choices=SCORES, default=None, help="What --conf cuts (default: the checkpoint's).")
     p.add_argument("--imgsz", type=int, default=None, help="Input size (default: the trained size).")
     p.add_argument("--batch", type=int, default=8, help="Photos per forward pass.")
     p.add_argument("--device", default="auto")
@@ -29,10 +31,10 @@ def main() -> None:
     p.add_argument("--tiles", type=int, nargs="?", const=True, default=False, metavar="SIZE",
                    help="Overlapping tiles (SIZE px, default imgsz) plus the whole image, merged.")
     p.add_argument("--subject", action="store_true", help="Predict the photos of each subject together (cross-view).")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     model = EoMT(args.weights, device=args.device)
-    for _ in model.predict(args.source, plot=True, save=args.out, conf_thres=args.conf, imgsz=args.imgsz,
-                           batch=args.batch, amp=not args.fp32, augment=args.augment, tiles=args.tiles,
+    for _ in model.predict(args.source, plot=True, save=args.out, conf_thres=args.conf, score=args.score,
+                           imgsz=args.imgsz, batch=args.batch, amp=not args.fp32, augment=args.augment, tiles=args.tiles,
                            subject=args.subject, stream=True):
         pass
 

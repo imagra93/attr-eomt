@@ -71,7 +71,7 @@ def test_validate_group_by():
     assert validate_group_by(("class",), []) == ("class",)
 
     with pytest.raises(ValueError, match="Unknown group_by key"):
-        validate_group_by(("class", "frontalty"), specs)
+        validate_group_by(("class", "colour"), specs)
     with pytest.raises(ValueError, match="Duplicate"):
         validate_group_by(("class", "class"), specs)
     # A class-scoped head gated on without "class": every out-of-scope instance

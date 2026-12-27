@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The figures of the README</title>
+<!-- One figure at a time: figures.html?f=hero|what|why|views|how|social and &theme=dark. export.py takes the pictures. -->
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=block" rel="stylesheet">
+<script src="outlines.js"></script>
+<style>
+:root{--ink:#1f2328;--dim:#59636e;--line:#d1d9e0;--panel:#f6f8fa;--idle:#d5dbe1;--c0:#00897b;--c1:#d9560b;--c2:#2370cd;--page:#fff}
+:root.dark{--ink:#f0f6fc;--dim:#9aa3ad;--line:#3d444d;--panel:#151b23;--idle:#39424c;--c0:#10b394;--c1:#f0732f;--c2:#4a9bf5;--page:#0d1117}
+.film{--c0:#10b394;--c1:#f0732f;--c2:#4a9bf5}
+*{box-sizing:border-box;margin:0}
+html,body{background:transparent;overflow:hidden}
+body{font:20px/1.42 "IBM Plex Sans";color:var(--ink);width:1280px;-webkit-font-smoothing:antialiased}
+h1,h2,.g{font-family:"Space Grotesk";font-weight:600;letter-spacing:-.012em;line-height:1.15}
+code,.m{font-family:"IBM Plex Mono"}
+.abs{position:absolute} .dim{color:var(--dim)}
+svg{display:block;overflow:hidden} svg.over{position:absolute;left:0;top:0;overflow:visible}
+svg text{font-family:"IBM Plex Sans";font-size:19px}
+.fig{position:relative;width:1280px}
+.hero{background:#07090b;color:#f3f6f8;border-radius:16px;--dim:#98a2ab;--c0:#10b394;--c1:#f0732f;--c2:#4a9bf5;--line:#262c32}
+.chip{display:inline-block;font:500 19px/26px "IBM Plex Mono";padding:0 8px;border-radius:5px;color:#07090b}
+.rows{display:grid;grid-template-columns:auto 1fr;font-size:19px;line-height:27px;margin-top:8px}
+.rows>*{border-top:1px solid var(--line);padding:2px 0} .rows>:nth-child(odd){color:var(--dim);padding-right:14px} .rows>:nth-child(even){text-align:right}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const query = new URLSearchParams(location.search), ctx = document.createElement('canvas').getContext('2d');
+if (query.get('theme') === 'dark') document.documentElement.className = 'dark';
+
+// ---- the pieces. A finding is 0 (calcifications), 1 or 2 (masses), and has its colour in every figure
+const color = (i) => `var(--c${i})`;
+const middle = (v, i) => { const [a, b, c, d] = OUTLINES[v][i].box; return [(a + c) / 2, (b + d) / 2, (c - a) / 2, (d - b) / 2] };   // x, y, half width, half height
+const outline = (v, i, w) => {
+  const d = 'M' + OUTLINES[v][i].poly.map((p) => p.join(' ')).join('L') + 'Z', line = 'vector-effect="non-scaling-stroke"';
+  return `<path d="${d}" fill="${color(i)}" fill-opacity=".1" stroke="#07090b" stroke-opacity=".6" stroke-width="${w + 3}" ${line}/><path d="${d}" fill="none" stroke="${color(i)}" stroke-width="${w}" ${line}/>`;
+};
+// an X-ray: its part from x, y and w wide, drawn W x H, with the outlines of `ids`
+const film = (v, W, H, { x = 0, y = 0, w = 900, ids = [], r = 8, line = 2.5 } = {}) =>
+  `<svg class="film" width="${W}" height="${H}" viewBox="${x} ${y} ${w} ${w * H / W}" style="border-radius:${r}px;background:#07090b"><image href="../assets/${v}.webp" width="900" height="1200"/>${ids.map((i) => outline(v, i, line)).join('')}`
+  + `<rect x="${x}" y="${y}" width="${w}" height="${w * H / W}" rx="${r * w / W}" fill="none" stroke="#ffffff24" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
+// where a finding falls in the figure, for a film drawn at left, top and W wide
+const place = (left, top, W, part, v, i) => { const s = W / (part.w || 900), m = middle(v, i); return [left + (m[0] - (part.x || 0)) * s, top + (m[1] - (part.y || 0)) * s, m[2] * s, m[3] * s] };
+const pill = (x, y, text, { ink = '#f3f6f8', bg = '#07090bd9', anchor = 'start', size = 19, mono = false } = {}) => {
+  ctx.font = mono ? `500 ${size}px "IBM Plex Mono"` : `400 ${size}px "IBM Plex Sans"`;
+  const w = ctx.measureText(text).width + 16, left = anchor === 'middle' ? x - w / 2 : anchor === 'end' ? x - w : x;
+  return `<rect x="${left}" y="${y - size * .72 - 3.5}" width="${w}" height="${size + 9}" rx="5" fill="${bg}"/><text x="${left + w / 2}" y="${y + size * .17}" text-anchor="middle" fill="${ink}" style="font-size:${size}px;${mono ? 'font-family:IBM Plex Mono;font-weight:500' : ''}">${text}</text>`;
+};
+const tag = (x, y, i, size) => pill(x, y, '#' + i, { ink: '#07090b', bg: color(i), mono: true, size });
+const join = (a, b, i, w = 2.5) => {                       // the link between two places of a finding, from outline to outline
+  const d = Math.hypot(b[0] - a[0], b[1] - a[1]), u = [(b[0] - a[0]) / d, (b[1] - a[1]) / d], ra = Math.max(a[2], a[3]) + 3, rb = Math.max(b[2], b[3]) + 3;
+  const path = `M${a[0] + u[0] * ra} ${a[1] + u[1] * ra}L${b[0] - u[0] * rb} ${b[1] - u[1] * rb}`;
+  return `<path d="${path}" stroke="#07090b" stroke-opacity=".7" stroke-width="${w + 4}"/><path d="${path}" stroke="${color(i)}" stroke-width="${w}"/>`;
+};
+const same = (p, q, i, x, score, size, w) => join(p, q, i, w) + pill(x, p[1] + (q[1] - p[1]) * (x - p[0]) / (q[0] - p[0]), 'same ' + score, { anchor: 'middle', size, bg: '#07090b' });
+
+const VIEWS = ['R_CC', 'R_MLO', 'L_CC', 'L_MLO'], SHOWN = [[0], [0], [1, 2], [1, 2]], LINKS = [[0, 1, 0, '0.93'], [2, 3, 1, '0.97'], [2, 3, 2, '0.86']];
+const FINDINGS = [
+  ['calcifications', { morphology: 'fine pleomorphic', distribution: 'grouped', suspicion: 'moderate', size: '17 mm' }],
+  ['mass', { shape: 'irregular', margin: 'spiculated', density: 'high', suspicion: 'high', size: '16 mm' }],
+  ['mass', { shape: 'oval', margin: 'circumscribed', density: 'equal', suspicion: 'low', size: '12 mm' }]];
+
+const FIGURES = {
+hero() {                                                   // an exam: its four X-rays, and what match() says of it
+  const W = 286, top = 176, X = [42, 338, 656, 952], at = (k, i) => place(X[k], top, W, {}, VIEWS[k], i);
+  const card = (i, x, w) => `<div class="abs" style="left:${x}px;top:578px;width:${w}px"><span class="chip" style="background:${color(i)}">#${i}</span> <b style="font-weight:600;margin-left:6px;font-size:21px">${FINDINGS[i][0]}</b>
+    <div class="rows">${Object.entries(FINDINGS[i][1]).map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join('')}</div></div>`;
+  let over = '';
+  VIEWS.forEach((v, k) => SHOWN[k].forEach((i) => { const p = at(k, i); over += tag(p[0] - p[2] - 29, p[1] - p[3] - 13, i) }));
+  for (const [a, b, i, score] of LINKS) over += same(at(a, i), at(b, i), i, a ? 947 : 333, score, 18);
+  return `<div class="fig hero" style="height:806px"><div class="abs g" style="left:42px;top:30px;font-size:27px;font-weight:700;color:#fff">attr-eomt</div>
+  <h1 class="abs" style="left:42px;top:70px;font-size:38px;white-space:nowrap">Segment every object. Read its attributes. Link it across photos.</h1>
+  <div class="abs dim" style="left:42px;top:122px;font-size:21px">One model trained on your labels, not hundreds of combined classes or a chain of models.</div>
+  ${VIEWS.map((v, k) => `<div class="abs" style="left:${X[k]}px;top:${top}px">${film(v, W, 381, { ids: SHOWN[k] })}</div>
+  <div class="abs m dim" style="top:${top + 9}px;${k < 2 ? `left:${X[k] + 12}px` : `left:${X[k]}px;width:${W - 12}px;text-align:right`};font-size:18px">${v.replace('_', ' ')}</div>`).join('')}
+  <svg class="over" width="1280" height="806">${over}</svg>
+  <div class="abs" style="left:42px;top:580px;width:262px"><div class="g" style="font-size:25px;line-height:1.22">6 detections in 4 photos, 3 findings.</div><div class="m" style="font-size:18px;margin-top:14px;color:#c9d1d8">model.match("exam/")</div></div>
+  ${card(0, 338, W - 14)}${card(1, 656, W - 22)}${card(2, 960, W - 8)}
+  <div class="abs dim" style="left:42px;top:768px;font-size:17px">Synthetic images and invented values, for illustration. Not for clinical use.</div></div>`;
+},
+
+social() {                                                 // 1200 x 630, what a link to the page shows
+  const W = 262, top = 304, X = [56, 326, 612, 882], at = (k, i) => place(X[k], top, W, {}, VIEWS[k], i);
+  let over = '';
+  for (const [a, b, i, score] of LINKS) {
+    const p = at(a, i), q = at(b, i);
+    for (const e of [p, q]) over += tag(e[0] - e[2] - 31, e[1] - e[3] - 15, i, 22);
+    over += same(p, q, i, (X[a] + W + X[b]) / 2, score, 20, 3);
+  }
+  return `<div class="fig hero" style="width:1200px;height:630px;border-radius:0;overflow:hidden"><div class="abs g" style="left:56px;top:38px;font-size:30px;font-weight:700;color:#fff">attr-eomt</div>
+  <h1 class="abs" style="left:56px;top:85px;font-size:60px;line-height:1.08;letter-spacing:-.028em;white-space:nowrap">Segment every object.<br>Read its attributes.<br>Link it across photos.</h1>
+  ${VIEWS.map((v, k) => `<div class="abs" style="left:${X[k]}px;top:${top}px">${film(v, W, W * 4 / 3, { ids: SHOWN[k], line: 3 })}</div>`).join('')}<svg class="over" width="1200" height="630">${over}</svg></div>`;
+},
+
+what() {                                                   // the three things that it does, and what each one needs
+  const one = { y: 236 }, near = { x: 197, y: 222, w: 400 }, two = { x: 120, y: 200, w: 640 }, W = 196, next = 880 + W + 8;
+  const line = (x1, y1, x2, y2) => `<path d="M${x1} ${y1}L${x2} ${y2}" stroke="#f3f6f8" stroke-width="1.6"/>`;
+  const [e, g] = [1, 2].map((i) => place(0, 0, 400, one, 'L_CC', i)), [a, c] = [1, 2].map((i) => place(880, 0, W, two, 'L_CC', i)), [b, d] = [1, 2].map((i) => place(next, 0, W, two, 'L_MLO', i));
+  const column = (x, title, text, label) => `<div class="abs" style="left:${x}px;top:322px;width:396px"><h2 style="font-size:31px">${title}</h2><p class="dim" style="margin-top:8px;height:96px">${text}</p>
+  <p style="border-top:1px solid var(--line);padding-top:12px;font-size:19px;line-height:1.5"><span class="dim">You label</span><br>${label}</p></div>`;
+  return `<div class="fig" style="height:560px"><div class="abs" style="left:0">${film('L_CC', 400, 300, { ...one, ids: [1, 2], r: 10 })}</div><div class="abs" style="left:440px">${film('L_CC', 400, 300, { ...near, ids: [1], r: 10 })}</div>
+  <div class="abs" style="left:880px">${film('L_CC', W, 300, { ...two, ids: [1, 2], r: 10 })}</div><div class="abs" style="left:${next}px">${film('L_MLO', W, 300, { ...two, ids: [1, 2], r: 10 })}</div>
+  <svg class="over film" width="1280" height="300">${pill(e[0] + e[2] + 10, e[1], 'mass 0.96')}${pill(g[0] - g[2] - 10, g[1], 'mass 0.88', { anchor: 'end' })}
+  ${line(585, 118, 536, 86)}${line(688, 120, 734, 86)}${line(686, 170, 746, 262)}${pill(446, 72, 'irregular 0.91')}${pill(834, 72, 'spiculated 0.94', { anchor: 'end' })}${pill(834, 278, 'high density 0.88', { anchor: 'end' })}
+  <path d="M592 212H688M592 205V219M688 205V219" stroke="#f3f6f8" stroke-width="2.2"/>${pill(640, 238, '16.2 mm', { anchor: 'middle' })}
+  ${join(a, b, 1)}${join(c, d, 2)}${tag(a[0] - a[2] - 22, a[1] - a[3] - 10, 1)}${tag(b[0] + b[2] - 6, b[1] - b[3] - 10, 1)}${tag(c[0] - c[2] - 24, c[1] - c[3] - 8, 2)}${tag(d[0] + d[2] - 4, d[1] - d[3] - 8, 2)}</svg>
+  ${column(0, 'Segment', 'A mask and a class for every object. No NMS, so objects that overlap stay apart.', 'a mask or a box, and a class')}
+  ${column(440, 'Read attributes', 'Any number per object, categories or real numbers. Each one adds 0.3&nbsp;% to the L model’s parameters.', '<code>attributes</code>, on the objects that have them')}
+  ${column(880, 'Link across photos', 'Photos of one subject are read together, and each object keeps one identity across them.', '<code>subject_id</code> and <code>instance_id</code>')}</div>`;
+},
+
+why() {                                                    // classes multiply: 4^4 masses + 4·5·4 calcifications + 2·4 = 344. Attributes add: 4+4+4+4+4+4+5 = 29
+  const s = 20, step = 24, columns = 43, lit = 206, HEADS = [['class', 4, 0, 'mass'], ['shape', 4, 3, 'irregular'], ['margin', 4, 3, 'spiculated'], ['density', 4, 3, 'high'], ['suspicion', 4, 3, 'high'], ['morphology', 4, -1, 'calcifications only'], ['distribution', 5, -1, '']];
+  const square = (x, y, on) => `<rect x="${x}" y="${y}" width="${s}" height="${s}" rx="3" fill="${on ? 'var(--c1)' : 'var(--idle)'}"/>`;
+  let classes = '', heads = '', x = 0;
+  for (let i = 0; i < 344; i++) classes += square(i % columns * step, Math.floor(i / columns) * step, i === lit);
+  for (const [name, n, on, value] of HEADS) {
+    for (let i = 0; i < n; i++) heads += square(x + i * step, 0, i === on);
+    heads += `<text x="${x}" y="46" fill="var(--dim)">${name}</text><text x="${x}" y="71" fill="${on < 0 ? 'var(--dim)' : 'var(--ink)'}" style="font-weight:${on < 0 ? 400 : 500}">${value}</text>`; x += n * step + 26;
+  }
+  heads += `<path d="M${x} 10H${x + 92}" stroke="var(--idle)" stroke-width="6" stroke-linecap="round"/><circle cx="${x + 54}" cy="10" r="8" fill="var(--c1)" stroke="var(--page)" stroke-width="2"/><text x="${x - 3}" y="46" fill="var(--dim)">size</text><text x="${x - 3}" y="71" fill="var(--ink)" style="font-weight:500">16.2 mm</text>`;
+  const count = (y, n, text) => `<div class="abs" style="left:1074px;top:${y}px;width:206px"><div class="g" style="font-size:76px;line-height:.9">${n}</div><div class="dim" style="margin-top:10px">${text}</div></div>`;
+  return `<div class="fig" style="height:500px"><h2 class="abs" style="font-size:26px">One class per combination</h2><svg class="abs" style="top:46px" width="1032" height="190">${classes}</svg>
+  ${count(50, '344', 'classes to learn. 1,000 labelled findings leave about 3 for each.')}
+  <div class="abs" style="top:270px;left:0;right:0;border-top:1px solid var(--line)"></div>
+  <h2 class="abs" style="top:296px;font-size:26px">A class and independent attributes</h2><svg class="abs" style="top:346px;overflow:visible" width="1040" height="80">${heads}</svg>
+  ${count(300, '29', 'outputs, and the size. The same 1,000 findings leave about 160 for each.')}
+  <div class="abs" style="top:452px;display:flex;align-items:center;gap:10px;font-size:19px"><span style="width:20px;height:20px;border-radius:3px;background:var(--c1)"></span>The same finding in both: an irregular, spiculated, high-density mass.</div></div>`;
+},
+
+views() {                                                  // a mass that one view hides, read alone and with the other view
+  const W = 396, H = 436, part = { y: 150 }, X = [0, 472, 884], V = ['L_MLO', 'L_MLO', 'L_CC'], [lost, q, r] = X.map((x, k) => place(x, 0, W, part, V[k], 2)), clear = X.map((x, k) => place(x, 0, W, part, V[k], 1));
+  const rays = [[-22, .35], [-11, .6], [0, 1], [11, .6], [22, .35]].map(([dy, o]) => `<path d="M${r[0] - r[2] - 5} ${r[1] + dy * .5}C${r[0] - 130} ${r[1] + dy * 2.4} ${q[0] + 130} ${q[1] + dy * 2.4} ${q[0] + q[2] + 13} ${q[1] + dy * .3}" fill="none" stroke="var(--c2)" stroke-width="2.4" stroke-opacity="${o}"/>`).join('');
+  const caption = (x, w, title, text) => `<div class="abs" style="left:${x}px;top:${H + 18}px;width:${w}px"><h2 style="font-size:26px">${title}</h2><p class="dim" style="margin-top:6px">${text}</p></div>`, mid = { anchor: 'middle' };
+  return `<div class="fig" style="height:566px">${V.map((v, k) => `<div class="abs" style="left:${X[k]}px">${film(v, W, H, { ...part, ids: k ? [1, 2] : [1], r: 10 })}</div><div class="abs m" style="left:${X[k]}px;width:${W - 14}px;top:10px;text-align:right;font-size:18px;color:#98a2ab">${v.replace('_', ' ')}</div>`).join('')}
+  <div class="abs" style="left:433px;top:0;height:${H + 110}px;border-left:1px solid var(--line)"></div>
+  <svg class="over film" width="1280" height="${H}"><ellipse cx="${lost[0]}" cy="${lost[1]}" rx="${lost[2] + 7}" ry="${lost[3] + 7}" fill="none" stroke="#f3f6f8" stroke-width="2" stroke-dasharray="4 5"/>${pill(lost[0], lost[1] + lost[3] + 27, '0.21, not reported', mid)}
+  ${clear.map((p, k) => pill(p[0], p[1] - p[3] - 17, 'mass ' + ['0.91', '0.94', '0.96'][k], mid)).join('')}
+  ${rays}<path d="M${q[0] + q[2] + 6} ${q[1]}l13 -7v14z" fill="var(--c2)"/>${pill(q[0], q[1] + q[3] + 20, 'mass 0.79', mid)}${pill(r[0], r[1] + r[3] + 20, 'mass 0.88', mid)}</svg>
+  ${caption(0, 400, 'One photo at a time', 'A small mass is hidden in dense tissue, and is lost.')}${caption(472, 800, 'The two photos together', 'The same mass is clear in the other view. Its query reads that photo too, so the mass is found in both and gets one identity.')}</div>`;
+},
+
+how() {                                                    // a lane per photo, with every block of the L model: 20 of the ViT and 4 with queries
+  const y = [66, 270], h = 112, left = 186, block = 20, last = left + 20 * block + 22, every = 50, end = last + 4 * every + 48, box = end + 100, dim = 'var(--dim)', c2 = 'var(--c2)', one = y[0] + h / 2, match = y[1] + 26;
+  const text = (x, y, t, { anchor = 'start', weight = 400 } = {}) => `<text x="${x}" y="${y}" fill="var(--ink)" text-anchor="${anchor}" style="font-weight:${weight}">${t}</text>`;
+  const arrow = (x1, y, x2) => `<path d="M${x1} ${y}H${x2 - 9}" stroke="${dim}" stroke-width="2"/><path d="M${x2} ${y}l-11 -6v12z" fill="${dim}"/>`;
+  let o = '';
+  for (const Y of y) {
+    o += arrow(134, Y + h / 2, left - 8) + arrow(last + 4 * every - 2, Y + h / 2, end - 6);
+    for (let i = 0; i < 20; i++) o += `<rect x="${left + i * block}" y="${Y}" width="12" height="${h}" rx="3" fill="var(--idle)"/>`;
+    for (let i = 0; i < 4; i++) o += `<rect x="${last + i * every}" y="${Y}" width="18" height="${h}" rx="4" fill="${dim}"/>`;
+    for (let i = 0; i < 7; i++) o += `<circle cx="${end + 9}" cy="${Y + 8 + i * 16}" r="6.5" fill="${i === 3 ? c2 : 'var(--idle)'}"/>`;
+  }
+  for (let i = 0; i < 4; i++) {
+    const x = last + i * every + 34, a = one, b = y[1] + h / 2;
+    o += `<path d="M${x} ${a + 8}V${b - 8}" stroke="${c2}" stroke-width="3"/><path d="M${x} ${a}l-6.5 12h13zM${x} ${b}l-6.5 -12h13z" fill="${c2}"/>`;
+  }
+  o += text(left, y[0] - 20, 'DINOv2 ViT, 20 blocks') + text(last, y[0] - 20, '4 more, with queries') + text(last - 24, y[0] + h + 41, 'after each, the photos', { anchor: 'end' }) + text(last - 24, y[0] + h + 66, 'read each other', { anchor: 'end' }) + text(end + 9, y[1] + h + 30, 'one vector per object', { anchor: 'middle' });
+  [['class', 'mass'], ['mask', ''], ['shape', 'oval'], ['margin', 'circumscribed'], ['size', '12.3 mm']].forEach(([name, value], i) => {
+    const Y = i * 45 + 4, c = i < 2 ? dim : 'var(--c1)', ellipse = `cx="${box + 134}" cy="${Y + 17}" rx="19" ry="13" transform="rotate(-18 ${box + 134} ${Y + 17})"`;
+    o += `<path d="M${end + 20} ${one}C${end + 62} ${one} ${end + 52} ${Y + 17} ${box} ${Y + 17}" stroke="${c}" stroke-width="2.2" fill="none"/><rect x="${box}" y="${Y}" width="100" height="35" rx="6" fill="var(--panel)" stroke="${c}" stroke-width="1.8"/>` + text(box + 50, Y + 24, name, { anchor: 'middle' })
+      + (value ? text(box + 114, Y + 24, value, { weight: 500 }) : `<ellipse ${ellipse} fill="${c2}" fill-opacity=".2" stroke="${c2}" stroke-width="2.4"/>`);
+  });
+  o += `<path d="M${end + 13} ${one + 9}C${end + 26} ${one + 130} ${end + 40} ${match + 18} ${box} ${match + 18}M${end + 20} ${y[1] + h / 2}C${end + 56} ${y[1] + h / 2} ${end + 52} ${match + 36} ${box} ${match + 36}" stroke="${c2}" stroke-width="2.6" fill="none"/><rect x="${box}" y="${match}" width="132" height="54" rx="6" fill="var(--panel)" stroke="${c2}" stroke-width="1.8"/>`
+    + text(box + 66, match + 34, 'set matcher', { anchor: 'middle' }) + text(box + 146, match + 24, 'the same', { weight: 500 }) + text(box + 146, match + 48, 'finding, 0.86', { weight: 500 });
+  const key = (x, w, c, name, t) => `<div class="abs" style="left:${x}px;top:444px;width:${w}px;font-size:19px"><span style="display:inline-block;width:15px;height:15px;border-radius:3px;background:${c};margin-right:9px;vertical-align:-1px"></span><b style="font-weight:600">${name}</b><br><span class="dim">${t}</span></div>`;
+  return `<div class="fig" style="height:536px">${['L_CC', 'L_MLO'].map((v, k) => `<div class="abs" style="top:${y[k] - 20}px">${film(v, 126, 152, { y: 55, ids: [2], r: 6, line: 2 })}</div>`).join('')}
+  <svg class="over" width="1280" height="440">${o}</svg>
+  ${key(0, 380, dim, 'EoMT', 'A ViT that takes learned queries in its last blocks. No decoder and no NMS.')}${key(440, 380, 'var(--c1)', 'Attributes', 'A two-layer MLP each, on the vector the class is read from: +0.3&nbsp;% parameters in L.')}${key(880, 400, c2, 'Several photos', 'Optional, trained afterwards on sets of photos: +5.7&nbsp;% parameters in L.')}</div>`;
+} };
+
+Promise.all(['400 19px "IBM Plex Sans"', '500 19px "IBM Plex Mono"', '600 30px "Space Grotesk"'].map((f) => document.fonts.load(f)))
+  .then(() => document.getElementById('root').innerHTML = FIGURES[query.get('f') || 'hero']());
+</script>
+</body>
+</html>

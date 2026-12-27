@@ -18,6 +18,8 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
+from .loss import solve_assignments
+
 
 def box_cxcywh_to_xyxy(boxes: Tensor) -> Tensor:
     """``(..., 4)`` boxes from center form ``(cx, cy, w, h)`` to corner form ``(x1, y1, x2, y2)``."""
@@ -42,6 +44,13 @@ def box_iou(boxes1: Tensor, boxes2: Tensor) -> tuple[Tensor, Tensor]:
     return iou, union
 
 
+def paired_box_iou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
+    """The IoU of each pair of two lists of ``xyxy`` boxes ``(N, 4)``."""
+    wh = (torch.min(boxes1[:, 2:], boxes2[:, 2:]) - torch.max(boxes1[:, :2], boxes2[:, :2])).clamp(min=0)
+    inter = wh[:, 0] * wh[:, 1]
+    return inter / (_box_area(boxes1) + _box_area(boxes2) - inter).clamp(min=1e-9)
+
+
 def generalized_box_iou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     """Pairwise GIoU between two sets of ``xyxy`` boxes (DETR's enclosing-box variant)."""
     iou, union = box_iou(boxes1, boxes2)
@@ -50,6 +59,17 @@ def generalized_box_iou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     wh = (rb - lt).clamp(min=0)
     area = wh[..., 0] * wh[..., 1]
     return iou - (area - union) / area.clamp(min=1e-6)
+
+
+def share_inside(boxes: Tensor, region: Tensor) -> Tensor:
+    """The share of the area of each of ``boxes`` ``(N, 4)`` (``xyxy``, in pixels of ``region``) that lies in ``region``
+    ``(H, W)`` (1: in it), read at the nearest pixel edges; 0 for a box without area."""
+    h, w = region.shape
+    total = F.pad(region.double().cumsum(0).cumsum(1), (1, 0, 1, 0))  # [y, x]: what is above and to the left of an edge
+    x0, y0, x1, y1 = boxes.round().long().unbind(-1)
+    (x0, x1), (y0, y1) = (e.clamp(0, w) for e in (x0, x1)), (e.clamp(0, h) for e in (y0, y1))
+    inside = total[y1, x1] - total[y0, x1] - total[y1, x0] + total[y0, x0]
+    return (inside / ((x1 - x0) * (y1 - y0)).clamp(min=1)).float()
 
 
 def masks_to_norm_boxes(masks: Tensor, thresh: float = 0.1) -> Tensor:
@@ -94,15 +114,9 @@ class DetectionHungarianMatcher(nn.Module):
         self.cost_giou = cost_giou
 
     @torch.no_grad()
-    def forward(
-        self,
-        pred_boxes: Tensor,
-        class_queries_logits: Tensor,
-        box_labels: list[Tensor],
-        class_labels: list[Tensor],
-    ) -> list[tuple[Tensor, Tensor]]:
-        from .loss import solve_assignments
-
+    def costs(self, pred_boxes: Tensor, class_queries_logits: Tensor, box_labels: list[Tensor],
+              class_labels: list[Tensor]) -> list[Tensor]:
+        """Each photo's cost matrix ``(Q, num_tgt)``."""
         costs = []
         for i in range(pred_boxes.shape[0]):
             # Cost math in fp32: cdist/GIoU are not implemented for fp16 on CUDA, and the matcher is called both inside
@@ -117,7 +131,11 @@ class DetectionHungarianMatcher(nn.Module):
             cost_bbox = torch.cdist(out_boxes, tgt_boxes, p=1)  # [Q, num_tgt]
             cost_giou = -generalized_box_iou(box_cxcywh_to_xyxy(out_boxes), box_cxcywh_to_xyxy(tgt_boxes))
             costs.append(self.cost_bbox * cost_bbox + self.cost_class * cost_class + self.cost_giou * cost_giou)
-        return solve_assignments(costs)
+        return costs
+
+    def forward(self, pred_boxes: Tensor, class_queries_logits: Tensor, box_labels: list[Tensor],
+                class_labels: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
+        return solve_assignments(self.costs(pred_boxes, class_queries_logits, box_labels, class_labels))
 
 
 class DetectionLoss(nn.Module):
@@ -148,10 +166,28 @@ class DetectionLoss(nn.Module):
         predictions_indices = torch.cat([src for (src, _) in indices])
         return batch_indices, predictions_indices
 
-    def loss_labels(self, class_queries_logits, class_labels, indices) -> dict[str, Tensor]:
+    @torch.no_grad()
+    def negative_weights(self, pred_boxes: Tensor, ignore_masks: list[Tensor | None] | None, neg_weight: Tensor | None,
+                         inside: float = 0.5) -> Tensor | None:
+        """As :meth:`eomt.loss.EoMTLoss.negative_weights`: ``(B, Q)`` weights of the "no object" term of every query, 0
+        for one whose predicted box has at least ``inside`` of its area in the photo's ignore region."""
+        if ignore_masks is None and neg_weight is None:
+            return None
+        w = torch.ones(pred_boxes.shape[:2], device=pred_boxes.device)
+        if neg_weight is not None:
+            w = w * neg_weight.to(w).view(-1, 1)
+        for i, region in enumerate(ignore_masks or ()):
+            if region is not None:
+                side = pred_boxes.new_tensor(region.shape[::-1], dtype=torch.float32).repeat(2)
+                boxes = box_cxcywh_to_xyxy(pred_boxes[i].float()) * side
+                w[i] = w[i] * (share_inside(boxes, region.to(w)) < inside).to(w)
+        return w
+
+    def loss_labels(self, class_queries_logits, class_labels, indices, negatives: Tensor | None = None) -> dict[str, Tensor]:
+        """Class CE. ``negatives`` ``(B, Q)`` scales the "no object" term of each unmatched query
+        (:meth:`negative_weights`); the normalisation stays that of the full loss."""
         pred_logits = class_queries_logits
         batch_size, num_queries, _ = pred_logits.shape
-        criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
         idx = self._get_predictions_permutation_indices(indices)
         target_classes_o = torch.cat(
             [target[j] for target, (_, j) in zip(class_labels, indices)]
@@ -161,8 +197,13 @@ class DetectionLoss(nn.Module):
             device=pred_logits.device,
         )
         target_classes[idx] = target_classes_o
-        loss_ce = criterion(pred_logits.transpose(1, 2), target_classes)
-        return {"loss_cross_entropy": loss_ce}
+        if negatives is None:
+            criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
+            return {"loss_cross_entropy": criterion(pred_logits.transpose(1, 2), target_classes)}
+        weight, kept = self.empty_weight[target_classes], negatives.to(pred_logits.device, torch.float32).clone()
+        kept[idx] = 1.0  # the matched ones
+        loss = F.cross_entropy(pred_logits.float().transpose(1, 2), target_classes, reduction="none")
+        return {"loss_cross_entropy": (weight * kept * loss).sum() / weight.sum()}
 
     def loss_boxes(self, pred_boxes, box_labels, indices, num_boxes) -> dict[str, Tensor]:
         idx = self._get_predictions_permutation_indices(indices)
@@ -181,6 +222,28 @@ class DetectionLoss(nn.Module):
         loss_giou = (1 - giou).sum() / num_boxes
         return {"loss_bbox": loss_bbox, "loss_giou": loss_giou}
 
+    def loss_maps(self, maps: Tensor, box_labels, indices, num_boxes) -> dict[str, Tensor]:
+        """What each matched query marks on its map ``(B, Q, h, w)`` (logits), from its box alone (BoxInst's projection
+        loss): the highest logit of every column is on where the box spans it and off elsewhere (BCE and dice), the
+        rows alike, and every cell outside the box is off."""
+        idx = self._get_predictions_permutation_indices(indices)
+        m = maps[idx].float()
+        if m.numel() == 0:
+            return {"loss_map": maps.sum() * 0.0}
+        (x0, y0, x1, y1), (h, w) = box_cxcywh_to_xyxy(
+            torch.cat([t[j] for t, (_, j) in zip(box_labels, indices)]).to(m)).unbind(-1), m.shape[-2:]
+        loss, on = 0.0, []
+        for lo, hi, n, line in ((x0, x1, w, m.amax(1)), (y0, y1, h, m.amax(2))):
+            cell = torch.arange(n, device=m.device, dtype=m.dtype)
+            target = (torch.minimum(hi[:, None] * n, cell + 1) - torch.maximum(lo[:, None] * n, cell)).clamp(0, 1)
+            p = line.sigmoid()
+            loss = loss + 0.5 * F.binary_cross_entropy_with_logits(line, target, reduction="none").mean(1)
+            loss = loss + 0.5 * (1 - (2 * (p * target).sum(1) + 1) / (p.sum(1) + target.sum(1) + 1))
+            on.append(target > 0)
+        outside = ~(on[0][:, None, :] & on[1][:, :, None])
+        loss = loss + (F.softplus(m) * outside).flatten(1).mean(1)
+        return {"loss_map": loss.sum() / num_boxes}
+
     def get_num_boxes(self, class_labels, device) -> Tensor:
         num = sum(len(c) for c in class_labels)
         return torch.clamp(torch.as_tensor(num, dtype=torch.float, device=device), min=1)
@@ -191,11 +254,30 @@ class DetectionLoss(nn.Module):
         class_queries_logits: Tensor,
         mask_labels: list[Tensor],  # actually box_labels (cxcywh) for the detect family
         class_labels: list[Tensor],
+        indices: list[tuple[Tensor, Tensor]] | None = None,  # the matching, already made (loss.match_predictions)
+        pred_quality: Tensor | None = None,  # (B, Q) box-quality logits: adds loss_quality, as EoMTLoss's
+        maps: Tensor | None = None,  # (B, Q, h, w) logits the boxes come from: adds loss_map (:meth:`loss_maps`)
+        ignore_masks: list[Tensor | None] | None = None,  # partial labels (:meth:`negative_weights`)
+        neg_weight: Tensor | None = None,
     ) -> tuple[dict[str, Tensor], list]:
         pred_boxes, box_labels = masks_queries_logits, mask_labels
-        indices = self.matcher(pred_boxes, class_queries_logits, box_labels, class_labels)
+        if indices is None:
+            indices = self.matcher(pred_boxes, class_queries_logits, box_labels, class_labels)
         num_boxes = self.get_num_boxes(class_labels, device=class_queries_logits.device)
-        return {
+        losses = {
             **self.loss_boxes(pred_boxes, box_labels, indices, num_boxes),
-            **self.loss_labels(class_queries_logits, class_labels, indices),
-        }, indices
+            **self.loss_labels(class_queries_logits, class_labels, indices,
+                               self.negative_weights(pred_boxes, ignore_masks, neg_weight)),
+        }
+        if maps is not None:
+            losses.update(self.loss_maps(maps, box_labels, indices, num_boxes))
+        if pred_quality is not None:
+            idx = self._get_predictions_permutation_indices(indices)
+            pred = pred_quality[idx].float()
+            if pred.numel():
+                gt = torch.cat([t[j] for t, (_, j) in zip(box_labels, indices)]).to(pred)
+                iou = paired_box_iou(box_cxcywh_to_xyxy(pred_boxes[idx].detach().float()), box_cxcywh_to_xyxy(gt))
+                losses["loss_quality"] = F.binary_cross_entropy_with_logits(pred, iou, reduction="sum") / num_boxes
+            else:
+                losses["loss_quality"] = pred_quality.sum() * 0.0
+        return losses, indices

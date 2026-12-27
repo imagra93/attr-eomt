@@ -39,6 +39,7 @@ from pathlib import Path
 import torch
 
 from .._log import LOG
+from ..preprocess import rect_canvas
 
 #: An engine whose class logits stray from PyTorch float16's on a seeded probe by more than this share of their
 #: largest magnitude is refused. Right engines measured 0.004-0.035; engines the compiler built wrong 0.46-0.54 or NaN.
@@ -52,7 +53,7 @@ MAX_MASK_GAP = 0.02
 #: Right engines measured 0.007-0.013 (models with four attribute heads, single-photo and multiview).
 MAX_OTHER_GAP = 0.05
 #: The outputs an engine must give finite values for.
-_CHECKED = ("class_queries_logits", "masks_queries_logits")
+_CHECKED = ("class_queries_logits", "masks_queries_logits", "pred_boxes")
 #: Keyword arguments a set engine understands; any other keyword sends the call to PyTorch.
 _SET_KWARGS = {"set_ids", "one_set"}
 #: The environment variable that compiles every checkpoint :class:`eomt.EoMT` loads (read by :func:`setting`).
@@ -162,17 +163,22 @@ def report(model: torch.nn.Module) -> dict | None:
 
 @dataclass(frozen=True)
 class EngineShape:
-    """The inputs one engine takes: ``side`` x ``side`` images, ``min_batch`` to ``max_batch`` of them, its kernels
-    picked for ``opt_batch`` (default ``max_batch``); or, with ``set_size``, exactly that many photos of one multiview
-    set (cross-view sublayers on)."""
+    """The inputs one engine takes: ``side`` x ``side`` images (or, a pair, ``(height, width)``: a model of rectangular
+    inputs), ``min_batch`` to ``max_batch`` of them, its kernels picked for ``opt_batch`` (default ``max_batch``); or,
+    with ``set_size``, exactly that many photos of one multiview set (cross-view sublayers on). ``trunk``: of the ViT
+    blocks before the queries only, one photo at a time: what the photos of a set take when each has its own shape, the
+    rest of their pass in PyTorch."""
 
-    side: int
+    side: int | tuple[int, int]
     max_batch: int = 1
     min_batch: int = 1
     opt_batch: int | None = None
     set_size: int | None = None
+    trunk: bool = False
 
     def __post_init__(self) -> None:
+        if self.trunk and (self.min_batch, self.max_batch, self.opt_batch, self.set_size) != (1, 1, None, None):
+            raise ValueError("a trunk engine takes one photo at a time: leave the batch fields and set_size out")
         if self.set_size is not None:
             if self.set_size < 2:
                 raise ValueError(f"set_size {self.set_size}: a multiview set has 2 photos or more")
@@ -184,6 +190,11 @@ class EngineShape:
         if self.min_batch < self.max_batch and self.opt == 1:
             # torch.export always specializes a dimension of size 1: a dynamic batch needs an example above 1
             raise ValueError("a dynamic batch needs opt_batch >= 2; build a separate 1-photo engine")
+
+    @property
+    def hw(self) -> tuple[int, int]:
+        """The height and width of the images."""
+        return (self.side, self.side) if isinstance(self.side, int) else self.side
 
     @property
     def opt(self) -> int:
@@ -198,17 +209,20 @@ class EngineShape:
     def takes(self, x: torch.Tensor, kw: dict) -> bool:
         """Whether this engine runs a call with input ``x`` and keyword arguments ``kw``."""
         n, _, h, w = x.shape
-        if h != self.side or w != self.side:
+        if self.trunk or (h, w) != self.hw:
             return False
         if self.set_size is None:
             return not kw and self.min_batch <= n <= self.max_batch
         return n == self.set_size and _one_set(kw, n)
 
     def __str__(self) -> str:
+        side = self.side if isinstance(self.side, int) else f"{self.side[1]}x{self.side[0]}"  # width x height
         if self.set_size:
-            return f"{self.side}px set of {self.set_size}"
+            return f"{side}px set of {self.set_size}"
+        if self.trunk:
+            return f"{side}px in a set"
         span = f"{self.min_batch}-{self.max_batch}" if self.max_batch > self.min_batch else f"{self.min_batch}"
-        return f"{self.side}px x{span}"
+        return f"{side}px x{span}"
 
 
 def _one_set(kw: dict, n: int) -> bool:
@@ -352,9 +366,10 @@ def engine_gap(ref: dict, out: dict) -> float:
 
 
 def mask_gap(ref: dict, out: dict) -> float:
-    """How far an engine's mask logits are from the reference's: the mean absolute difference as a share of the
-    reference's mean magnitude; NaN when any of them is not finite."""
-    a, b = ref["masks_queries_logits"].float(), out["masks_queries_logits"].float()
+    """How far an engine's mask logits (the detect family's boxes) are from the reference's: the mean absolute difference as
+    a share of the reference's mean magnitude; NaN when any of them is not finite."""
+    key = "pred_boxes" if "pred_boxes" in ref else "masks_queries_logits"
+    a, b = ref[key].float(), out[key].float()
     if not torch.isfinite(b).all():
         return float("nan")
     return float((a - b).abs().mean() / a.abs().mean().clamp(min=1e-6))
@@ -422,20 +437,22 @@ def build(model: torch.nn.Module, shape: EngineShape, *, cache_dir, workspace_gb
     """A float16 engine of ``model`` for the inputs ``shape`` describes, its gaps to PyTorch float16 (the same float16
     copy) on a seeded probe of the optimal shape (``{"gap"``: :func:`engine_gap`, ``"mask_gap"``: :func:`mask_gap`}),
     and whether it was loaded from ``cache_dir`` (``key``: the model's :func:`fingerprint`; None = neither load nor
-    keep it; kept only within ``max_gap`` and ``max_mask_gap``). ``model`` itself is left as it was."""
+    keep it; kept only within ``max_gap`` and ``max_mask_gap``). A trunk's gaps are of the whole pass, the rest of it in
+    PyTorch. ``model`` itself is left as it was."""
     low = copy.deepcopy(model).half().eval()
-    net = _OneSet(low) if shape.set_size else low
+    net = _Trunk(copy.deepcopy(low)) if shape.trunk else _OneSet(low) if shape.set_size else low
     device = next(low.parameters()).device
-    (lo, hi), opt, s = shape.batches, shape.opt, shape.side
+    (lo, hi), opt = shape.batches, shape.opt
     seed = torch.Generator(device=device).manual_seed(0)
-    probe = torch.randn(opt, 3, s, s, generator=seed, device=device).half()
+    probe = torch.randn(opt, 3, *shape.hw, generator=seed, device=device).half()
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    specs, path = [_spec(lo, opt, hi, 3, s, s)], _file(cache_dir, key, f"{shape}".replace(" ", "_") + f"_opt{opt}")
+    specs, path = [_spec(lo, opt, hi, 3, *shape.hw)], _file(cache_dir, key, f"{shape}".replace(" ", "_") + f"_opt{opt}")
     with torch.no_grad():
-        ref = net(probe)  # before the build: offload_module_to_cpu moves the module off the GPU
+        # before the build: offload_module_to_cpu moves the module off the GPU
+        ref = low(probe) if shape.trunk else net(probe)
         engine, loaded = _compile(net, specs, cache_dir, workspace_gb, path)
-        gaps = _gaps(ref, engine(probe))
+        gaps = _gaps(ref, low(probe, trunk=engine(probe)) if shape.trunk else engine(probe))
     if _within(gaps, max_gap, max_mask_gap) and not loaded:
         _keep(engine, specs, path)
     return engine, gaps, loaded
@@ -637,7 +654,7 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
         free_gb = torch.cuda.mem_get_info(device)[0] / 2**30
         if free_gb < workspace_gb + 2:
             LOG.warning(f"[tensorrt] {free_gb:.1f} GB free on {device}: the build may run short, and so may other jobs")
-    started, engines, splits = time.perf_counter(), [], []
+    started, engines, splits, trunks = time.perf_counter(), [], [], {}
     key = fingerprint(model) if keep else None
     for shape in dict.fromkeys(shapes):
         t = time.perf_counter()
@@ -660,7 +677,10 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
                 entry = {"shape": str(shape), **_rounded(gaps), "build_s": round(time.perf_counter() - t, 1),
                          "loaded": got}
                 if _within(gaps, max_gap, max_mask_gap):
-                    engines.append((shape, engine))
+                    if shape.trunk:
+                        trunks[shape.hw] = engine
+                    else:
+                        engines.append((shape, engine))
                     report["engines"].append(entry)
                 else:  # NaN too
                     report["refused"].append(entry)
@@ -672,7 +692,7 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
             LOG.warning(f"[tensorrt] engine {shape} not built ({_why(e)}): its calls run in PyTorch")
         if device.type == "cuda":
             torch.cuda.empty_cache()
-    if engines or splits:
+    if engines or splits or trunks:
         # the class's forward and a weak reference: no cycle through the model, which frees its engines when dropped
         plain, net_ref, told = type(model).forward, weakref.ref(model), set()
         passes = report["passes"] = {"tensorrt": 0, "pytorch": 0}  # the inference passes since, by where they ran
@@ -699,6 +719,18 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
                             with torch.autocast(x.device.type, enabled=False), _on(x.device):
                                 xh = x.half()
                                 return head(xh, split["trunk"](xh))
+                own = [] if rest.get("trunk") is not None else rest.get("canvas") or []
+                if any(tuple(hw) in trunks for hw in own):  # a set's photos, each in its shape: the ViT below the queries
+
+                    def trunk(photos):
+                        engine = trunks.get(tuple(photos.shape[-2:]))
+                        if engine is None:
+                            return net.eomt.encode_trunk(photos)
+                        with torch.autocast(x.device.type, enabled=False), _on(x.device):
+                            return torch.cat([engine(photo) for photo in photos.half().split(1)]).to(photos.dtype)
+
+                    passes["tensorrt"] += 1
+                    return plain(net, x, **{**rest, "trunk": net.eomt.encode_trunk(x, own, trunk)})
                 passes["pytorch"] += 1
                 call = (n, h, w, _one_set(rest, n), tuple(sorted(rest)))
                 if call not in told:  # once per kind of call: a use the engines were not built for
@@ -711,6 +743,8 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
 
         model.forward = forward
         model._tensorrt_report = report
+        #: the inputs a model of rectangular ones has an engine for: its photos go to these (eomt.preprocess.rect_inputs)
+        model._engine_canvases = tuple(dict.fromkeys(shape.hw for shape, _ in engines if not shape.set_size))
     used = ", ".join(e["shape"] + (" (from disk)" if e["loaded"] else "") for e in report["engines"]) or "none"
     failed = f"; failed: {len(report['failed'])}" if report["failed"] else ""
     LOG.info(f"[tensorrt] engines in use: {used}; refused: {len(report['refused'])}{failed}; "
@@ -720,7 +754,7 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
 
 def uninstall(model: torch.nn.Module) -> None:
     """Back to PyTorch for every pass: the dispatcher and its engines go."""
-    for key in ("forward", "_tensorrt_report"):
+    for key in ("forward", "_tensorrt_report", "_engine_canvases"):
         model.__dict__.pop(key, None)
 
 
@@ -730,12 +764,24 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
     photos; with ``tta`` (an :class:`eomt.tta.TTAConfig`), for each view size of an image up to ``max_image_side``
     (default ``imgsz``) one photo and 2 to its views in one pass (at most ``tta.batch``); with ``set_sizes``, split
     engines at ``imgsz`` (a :class:`SplitShape`: one trunk engine, a head engine per set size, and a head for the
-    batches it takes over from the whole-model batch engine). An engine whose batches another one takes is left out."""
+    batches it takes over from the whole-model batch engine). An engine whose batches another one takes is left out.
+
+    A model of rectangular inputs (``model.rect``) takes an engine of each instead at every size of the whole photo: 4:3,
+    16:9, 3:4 and the square, where any other photo goes, or in the smallest that holds it. The photos of its sets mix
+    shapes: with ``set_sizes``, a trunk engine of each shape, for the sets of any size (``EngineShape(trunk=True)``)."""
     ps = int(getattr(model, "patch_size", 14))
     side = max(ps, (int(imgsz) // ps) * ps)
-    shapes = [EngineShape(side)]
+
+    def whole(size: int) -> list:
+        """The inputs a whole photo is predicted on at ``size``."""
+        if not getattr(model, "rect", False):
+            return [size]
+        rects = dict.fromkeys(rect_canvas(h, w, size, ps) for h, w in ((3, 4), (9, 16), (4, 3)))
+        return [*(hw for hw in rects if hw != (size, size)), size]
+
+    shapes = [EngineShape(s) for s in whole(side)]
     if batch > 1:
-        shapes.append(EngineShape(side, max_batch=batch, min_batch=2, opt_batch=batch))
+        shapes += [EngineShape(s, max_batch=batch, min_batch=2, opt_batch=batch) for s in whole(side)]
     if tta is not None:
         from ..tta import make_views
 
@@ -743,10 +789,12 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
         for size, n in collections.Counter(v.size for v in make_views(big, big, side, tta, ps)).items():
             n = min(n, tta.batch)
             if size != side:
-                shapes.append(EngineShape(size))
+                shapes += [EngineShape(s) for s in whole(size)]
             if n > 1:
                 shapes.append(EngineShape(size, max_batch=n, min_batch=2, opt_batch=n))
-    if set_sizes:
+    if set_sizes and getattr(model, "rect", False):
+        shapes += [EngineShape(s, trunk=True) for s in whole(side)]
+    elif set_sizes:
         sizes = tuple(sorted(set(set_sizes)))
         batched = [x for x in shapes if x.side == side and x.max_batch > 1]
         shapes = [x for x in shapes if x not in batched]
@@ -762,4 +810,4 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
 def _covers(y, x) -> bool:
     """Whether engine ``y`` takes every batch engine ``x`` takes (both of whole-model batches, of one size)."""
     return (isinstance(x, EngineShape) and isinstance(y, EngineShape) and x.set_size is None and y.set_size is None
-            and x.side == y.side and y.min_batch <= x.min_batch and x.max_batch <= y.max_batch)
+            and x.trunk == y.trunk and x.side == y.side and y.min_batch <= x.min_batch and x.max_batch <= y.max_batch)

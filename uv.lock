@@ -63,7 +63,7 @@ wheels = [
 
 [[package]]
 name = "attr-eomt"
-version = "3.2.0"
+version = "3.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
@@ -76,6 +76,7 @@ dependencies = [
     { name = "pycocotools" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "safetensors" },
     { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -117,6 +118,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "requests", specifier = ">=2.25.0" },
+    { name = "safetensors", specifier = ">=0.4.3" },
     { name = "scipy", specifier = ">=1.7.0" },
     { name = "supervision", marker = "extra == 'track'", specifier = ">=0.22.0,<0.30" },
     { name = "tensorboard", marker = "extra == 'logging'", specifier = ">=2.10" },

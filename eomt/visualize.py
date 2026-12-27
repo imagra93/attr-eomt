@@ -63,6 +63,61 @@ def _aux_label(
     return "\n".join(rows) if multiline else "  ".join(rows)
 
 
+def _overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Area that every rectangle of ``a`` ``(M, 4)`` shares with every one of ``b`` ``(N, 4)``: ``(M, N)``."""
+    w = np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0])
+    h = np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1])
+    return np.maximum(w, 0) * np.maximum(h, 0)
+
+
+def _place_labels(boxes: np.ndarray, sizes: list[tuple[int, int]], bounds: tuple[float, float, float, float],
+                  gap: int = 1) -> np.ndarray:
+    """The rectangle ``(N, 4)`` of each label, of ``sizes`` ``(width, height)``, within ``bounds``: beside its object
+    (above it, else below, else at a side), where it hides the least of any object and no other label. What it hides of
+    an object counts by the share of it: nothing over a large one, all of it over a small one. The labels are placed in
+    order, so the first ones (the best scores) have the best places."""
+    left, top, right, bottom = bounds
+    area = np.maximum((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]), 1.0)
+    placed = np.zeros((len(boxes), 4))
+    for i, ((x1, y1, x2, y2), (w, h)) in enumerate(zip(boxes.tolist(), sizes)):
+        above, below, after, before = y1 - gap - h, y2 + gap, x2 + gap, x1 - gap - w
+        beside = [(x1, above), (x2 - w, above), (x1, below), (x2 - w, below), (after, y1), (after, y2 - h),
+                  (before, y1), (before, y2 - h), (x1, y1)]
+        further = [(x, y + k * (h + gap)) for k in (-1, 1, -2, 2, -3, 3, -4, 4)
+                   for x, y in ((x1, above), (x1, below), (after, y1), (before, y1))]
+        best = np.inf
+        for extra, spots in enumerate((beside, further)):  # further away only when there is no good place beside it
+            xy = np.array(spots)
+            xy = np.maximum(np.minimum(xy, (right - w, bottom - h)), (left, top))
+            rects = np.concatenate((xy, xy + (w, h)), axis=1)
+            cost = ((_overlap(rects, boxes) / area).sum(1) + 4 * _overlap(rects, placed[:i]).sum(1) / (w * h)
+                    + 0.5 * extra + 0.01 * np.arange(len(spots)))
+            if cost.min() < best:
+                best, placed[i] = cost.min(), rects[cost.argmin()]
+            if best <= 0.5:
+                break
+    return placed
+
+
+def _draw_labels(draw: ImageDraw.ImageDraw, labels: list[tuple[str, tuple, list[float]]], font, line_w: int,
+                 bounds: tuple[float, float, float, float], origin: tuple[int, int] = (0, 0)) -> None:
+    """Draw ``labels`` (``(text, color, box)``, the boxes from ``origin``) where :func:`_place_labels` puts them. One that
+    is not beside its object is joined to it by a line."""
+    if not labels:
+        return
+    pad = 2
+    boxes = np.array([box for _, _, box in labels], dtype=float) + (*origin, *origin)
+    texts = [draw.multiline_textbbox((0, 0), text, font=font) for text, _, _ in labels]
+    rects = _place_labels(boxes, [(t[2] - t[0] + 2 * pad, t[3] - t[1] + 2 * pad) for t in texts], bounds)
+    for (_, color, _), (x1, y1, x2, y2), (lx1, ly1, lx2, ly2) in zip(labels, boxes, rects):
+        if max(lx1 - x2, x1 - lx2, ly1 - y2, y1 - ly2) > 3:
+            at = min(max((x1 + x2) / 2, lx1), lx2), min(max((y1 + y2) / 2, ly1), ly2)
+            draw.line([at, (min(max(at[0], x1), x2), min(max(at[1], y1), y2))], fill=color, width=max(1, line_w // 2))
+    for (text, color, _), t, (lx1, ly1, lx2, ly2) in zip(labels, texts, rects):
+        draw.rectangle([lx1, ly1, lx2, ly2], fill=color)
+        draw.multiline_text((lx1 + pad - t[0], ly1 + pad - t[1]), text, fill=(0, 0, 0), font=font)
+
+
 def draw_instances(
     image: Image.Image,
     result: dict,
@@ -100,7 +155,20 @@ def draw_instances(
             rather than what class it is (see :func:`draw_identity_grid`).
         label_prefix: optional per-instance string prepended to the first label row,
             e.g. ``"#3"`` for an identity id.
+
+    Each label is drawn beside its object, where it hides the least of the others (:func:`_place_labels`).
     """
+    out, labels, font, line_w = _draw_objects(
+        image, result, names, aux_names=aux_names, alpha=alpha, draw_boxes=draw_boxes, aux_multiline=aux_multiline,
+        show_scores=show_scores, color_by=color_by, color_ids=color_ids, label_prefix=label_prefix)
+    _draw_labels(ImageDraw.Draw(out), labels, font, line_w, (0, 0, *out.size))
+    return out
+
+
+def _draw_objects(image: Image.Image, result: dict, names, *, aux_names, alpha: float, draw_boxes: bool,
+                  aux_multiline: bool, show_scores: bool, color_by: str = "class", color_ids=None, label_prefix=None):
+    """:func:`draw_instances` without its labels: the image with the masks and boxes, and the labels to draw on it, their
+    font and the boxes' line width (:func:`_draw_labels`)."""
     def _color(i: int, cls: int) -> tuple[int, int, int]:
         if color_ids is not None:
             return class_color(int(color_ids[i]))
@@ -127,28 +195,7 @@ def draw_instances(
     line_w = max(2, int(round(max(out.size) / 320)))
     font = _font(max(11, int(round(max(out.size) / 80))))
 
-    W, H = out.size
-    placed: list[tuple[float, float, float, float]] = []  # (x, y, w, h) of drawn labels
-
-    def _place(x: float, y: float, w: float, h: float) -> tuple[float, float]:
-        """Clamp a label box into the image and push it below any it overlaps."""
-        x = max(0.0, min(x, W - w))
-        y = max(0.0, min(y, H - h))
-        for _ in range(2 * max(1, n)):  # bounded; resolves the few real collisions
-            hit = next(
-                (p for p in placed if x < p[0] + p[2] and x + w > p[0]
-                 and y < p[1] + p[3] and y + h > p[1]),
-                None,
-            )
-            if hit is None:
-                break
-            y = hit[1] + hit[3]
-            if y + h > H:
-                y = max(0.0, H - h)
-                break
-        placed.append((x, y, w, h))
-        return x, y
-
+    labels: list[tuple[str, tuple, list[float]]] = []
     for i in range(n):
         cls = int(classes[i])
         color = _color(i, cls)
@@ -165,15 +212,11 @@ def draw_instances(
         if aux:
             text += "\n" + aux
         if draw_boxes:
-            x1, y1, x2, y2 = [float(v) for v in boxes[i].tolist()]
-            draw.rectangle([x1, y1, x2, y2], outline=color, width=line_w)
-            tb = draw.multiline_textbbox((0, 0), text, font=font)
-            tw, th = tb[2] - tb[0], tb[3] - tb[1]
-            lx, ly = _place(x1, y1, tw, th)
-            draw.rectangle([lx, ly, lx + tw, ly + th], fill=color)
-            draw.multiline_text((lx - tb[0], ly - tb[1]), text, fill=(0, 0, 0), font=font)
+            box = [float(v) for v in boxes[i].tolist()]
+            draw.rectangle(box, outline=color, width=line_w)
+            labels.append((text, color, box))
 
-    return out
+    return out, labels, font, line_w
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +235,15 @@ def _centroid(result: dict, i: int) -> tuple[float, float] | None:
         x1, y1, x2, y2 = (float(v) for v in boxes[i].tolist())
         return (x1 + x2) / 2, (y1 + y2) / 2
     return None
+
+
+def _link_end(p: tuple[float, float], to: tuple[float, float], box, reach: float) -> tuple[float, float]:
+    """Where a link from ``p``, inside ``box``, to ``to`` starts: the edge of the box when it is at most ``reach`` away (a
+    small object, that the link would hide), else ``p``."""
+    dx, dy = to[0] - p[0], to[1] - p[1]
+    x1, y1, x2, y2 = box
+    t = min(((x2 if dx > 0 else x1) - p[0]) / dx if dx else math.inf, ((y2 if dy > 0 else y1) - p[1]) / dy if dy else math.inf)
+    return (p[0] + dx * t, p[1] + dy * t) if 0 < t < 1 and t * math.hypot(dx, dy) <= reach else p
 
 
 #: Absolute link stroke band in pixels, mapped from ``sim_range``. Deliberately a
@@ -318,6 +370,7 @@ def draw_identity_grid(
 
     # --- panels -----------------------------------------------------------
     origins: list[tuple[int, int]] = []
+    texts = []  # the labels of each panel, drawn last: a link never crosses them
     for k, panel in enumerate(panels):
         r, c = divmod(k, cols)
         ox = pad + c * (panel_size + pad)
@@ -329,8 +382,8 @@ def draw_identity_grid(
             # here means "no attribute rows", so drop the key outright.
             result = {k: v for k, v in result.items() if k != "aux"}
         ids = [int(v) for v in panel.get("identity_ids", [])]
-        rendered = draw_instances(
-            image, result, names=names, aux_names=aux_names,
+        rendered, *labels = _draw_objects(
+            image, result, names, aux_names=aux_names,
             alpha=alpha, draw_boxes=draw_boxes, aux_multiline=aux_multiline,
             show_scores=show_scores,
             color_ids=ids or None,
@@ -341,6 +394,7 @@ def draw_identity_grid(
         py = oy + (panel_size - rendered.height) // 2
         canvas.paste(rendered, (px, py))
         origins.append((px, py))
+        texts.append((*labels, (ox, oy, ox + panel_size, oy + panel_size), (px, py)))
         caption = str(panel.get("caption", ""))
         if caption:
             draw.text((ox + 2, oy + panel_size + 2), caption, fill=fg, font=cap_font)
@@ -374,11 +428,18 @@ def draw_identity_grid(
                 continue
             p0 = (origins[ia][0] + ca[0], origins[ia][1] + ca[1])
             p1 = (origins[ib][0] + cb[0], origins[ib][1] + cb[1])
+            (xa, ya), (xb, yb), reach = origins[ia], origins[ib], panel_size / 10
+            box_a, box_b = (panels[q]["result"]["boxes"][int(a[d])].tolist() for q, d in ((ia, "a_det"), (ib, "b_det")))
+            p0, p1 = (_link_end(p0, p1, (box_a[0] + xa, box_a[1] + ya, box_a[2] + xa, box_a[3] + ya), reach),
+                      _link_end(p1, p0, (box_b[0] + xb, box_b[1] + yb, box_b[2] + xb, box_b[3] + yb), reach))
             norm = min(1.0, max(0.0, (float(a.get("similarity", 0.0)) - lo) / span))
             color = (*class_color(int(a.get("identity_id", 0))), int(255 * link_alpha))
             _connector(odraw, p0, p1, color, max(1, round(w_min + (w_max - w_min) * norm)))
         canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
         draw = ImageDraw.Draw(canvas)
+
+    for labels in texts:
+        _draw_labels(draw, *labels)
 
     # --- legend -----------------------------------------------------------
     if shown:

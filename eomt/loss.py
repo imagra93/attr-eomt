@@ -21,16 +21,21 @@ A reimplementation of ``transformers.models.eomt.modeling_eomt``'s loss stack (`
 The matcher is exposed as ``EoMTLoss.matcher`` with the ``(masks_queries_logits, class_queries_logits, mask_labels,
 class_labels)`` -> list-of-(src, tgt) signature that :func:`eomt.aux_cls.match_queries` calls; the loss also returns the
 matching it used.
+
+A training step supervises several predictions (deep supervision: one per query block and the final one) against the
+same targets: :class:`MaskTargets` prepares the GT once for all of them, and :func:`match_predictions` solves all their
+assignments with one wait for the GPU.
 """
 
 from __future__ import annotations
+
+from functools import cached_property
 
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
 from scipy.optimize import linear_sum_assignment
 from torch import Tensor, nn
-
 
 
 def upsample_logits(logits: Tensor, size) -> Tensor:
@@ -46,21 +51,31 @@ def sample_point(features: Tensor, coords: Tensor) -> Tensor:
 
 
 @torch.no_grad()
-def uncertain_points(logits: Tensor, num_points: int = 12544, oversample: float = 3.0, importance: float = 0.75) -> Tensor:
+def uncertain_points(logits: Tensor, num_points: int = 12544, oversample: float = 3.0, importance: float = 0.75,
+                     boxes: Tensor | None = None, near: float = 0.0) -> Tensor:
     """PointRend importance sampling: ``importance`` of the points where ``|logit|`` is smallest among ``oversample`` x
-    as many random candidates, the rest uniform. ``logits`` ``(N, 1, h, w)`` -> coords ``(N, num_points, 2)``."""
+    as many random candidates, the rest uniform. ``logits`` ``(N, 1, h, w)`` -> coords ``(N, num_points, 2)``. With
+    ``boxes`` ``(N, 4)`` (xyxy in [0, 1]), the share ``near`` of the candidates and of the rest is drawn in each one's."""
     n = logits.shape[0]
-    cand = torch.rand(n, int(num_points * oversample), 2, device=logits.device)
     k = int(importance * num_points)
+
+    def draw(m: int) -> Tensor:
+        points = torch.rand(n, m, 2, device=logits.device)
+        if boxes is not None and near > 0:
+            first = points[:, :int(near * m)]
+            first.mul_(boxes[:, None, 2:] - boxes[:, None, :2]).add_(boxes[:, None, :2])
+        return points
+
+    cand = draw(int(num_points * oversample))
     idx = (-sample_point(logits, cand)[:, 0].abs()).topk(k, dim=1).indices
     picked = torch.gather(cand, 1, idx[..., None].expand(-1, -1, 2))
-    return torch.cat([picked, torch.rand(n, num_points - k, 2, device=logits.device)], dim=1)
+    return torch.cat([picked, draw(num_points - k)], dim=1)
 
 
 def grid_targets(masks: Tensor, size) -> Tensor:
     """GT masks ``(N, H, W)`` area-averaged onto the ``size`` mask-logit grid: the share of each cell an instance covers.
 
-    Every instance keeps its whole mass however small (a 15 px chip at a 644 px input is ~1.2 cells of a 184 x 184 grid).
+    Every instance keeps its whole mass however small (one of 15 px, of 644, takes ~1.2 cells of a 184 x 184 grid).
     """
     size = tuple(size)
     if masks.shape[0] == 0:
@@ -68,27 +83,104 @@ def grid_targets(masks: Tensor, size) -> Tensor:
     return F.interpolate(masks[:, None].float(), size=size, mode="area")[:, 0]
 
 
-def pair_wise_dice_loss(inputs: Tensor, labels: Tensor) -> Tensor:
-    inputs = inputs.sigmoid().flatten(1)
+class GtMasks:
+    """GT masks ``(N, H, W)`` and what the mask losses read of them, each made once."""
+
+    def __init__(self, masks: Tensor):
+        self.masks = masks.float()
+        self.flat = self.masks.flatten(1)  # (N, H * W)
+
+    def __len__(self) -> int:
+        return self.masks.shape[0]
+
+    @cached_property
+    def mass(self) -> Tensor:
+        """The sum of each (soft) mask."""
+        return self.flat.sum(-1)
+
+    @cached_property
+    def binary(self) -> Tensor:
+        """``(N, H * W)`` bool: a soft GT binarised at half its peak, as the attribute gate does."""
+        return self.flat >= (0.5 * self.flat.amax(1)).clamp(min=1e-6)[:, None]
+
+    @cached_property
+    def area(self) -> Tensor:
+        """The pixels of each binary mask."""
+        return self.binary.sum(1)
+
+    @cached_property
+    def around(self) -> Tensor:
+        """``(N, 4)`` xyxy in [0, 1]: the box of each mask at twice its size, and 4 px or more past it."""
+        h, w = self.masks.shape[-2:]
+        sides = []
+        for axis, size in ((1, w), (2, h)):
+            at, here = torch.arange(size, device=self.masks.device), (self.masks > 0).any(axis)
+            lo = torch.where(here, at, size).amin(1)
+            hi = torch.where(here, at + 1, 0).amax(1)
+            margin = ((hi - lo) / 2).clamp(min=4)
+            sides.append(((lo - margin).clamp(min=0) / size, (hi + margin).clamp(max=size) / size))
+        (x0, x1), (y0, y1) = sides
+        return torch.stack([x0, y0, x1, y1], 1)
+
+    @torch.no_grad()
+    def iou(self, pred: Tensor) -> Tensor:
+        """IoU of each prediction (mask logits at the GT resolution, ``(N, H * W)``; inside: > 0) with its GT."""
+        pred = pred > 0
+        inter = (pred & self.binary).sum(1)
+        return inter.float() / (pred.sum(1) + self.area - inter).float().clamp(min=1)
+
+
+class MaskTargets:
+    """The GT masks of a batch, one ``(G, H, W)`` tensor per photo, prepared once for all the predictions a step
+    supervises: on each mask-logit grid for the matching (:meth:`cells`), and as :class:`GtMasks` for the losses."""
+
+    def __init__(self, mask_labels: list[Tensor]):
+        self.labels = list(mask_labels)
+        self._cells: dict[tuple, list[tuple[Tensor, Tensor]]] = {}
+
+    @classmethod
+    def of(cls, mask_labels) -> MaskTargets:
+        return mask_labels if isinstance(mask_labels, cls) else cls(mask_labels)
+
+    def __len__(self) -> int:
+        return sum(len(m) for m in self.labels)
+
+    def cells(self, grid, device) -> list[tuple[Tensor, Tensor]]:
+        """Per photo, its GT on the ``grid`` (:func:`grid_targets`), ``(G, cells)``, and the sum of each ``(G,)``."""
+        grid = tuple(grid)
+        if grid not in self._cells:
+            flat = [grid_targets(m, grid).flatten(1).to(device) for m in self.labels]
+            self._cells[grid] = [(c, c.sum(-1)) for c in flat]
+        return self._cells[grid]
+
+    @cached_property
+    def all(self) -> GtMasks:
+        return GtMasks(torch.cat(self.labels))
+
+    def matched(self, indices) -> GtMasks:
+        """The GT of the matched pairs ``indices`` (``(src, tgt)`` per photo), in their order."""
+        return GtMasks(torch.cat([m[j.to(m.device)] for m, (_, j) in zip(self.labels, indices)]))
+
+
+def pair_wise_dice_loss(inputs: Tensor, labels: Tensor, labels_mass: Tensor) -> Tensor:
+    """Dice loss of every (mask logits, GT) pair, ``(Q, cells)`` x ``(G, cells)`` -> ``(Q, G)``; ``labels_mass``: the
+    sum of each GT."""
+    inputs = inputs.sigmoid()
     numerator = 2 * torch.matmul(inputs, labels.T)
-    denominator = inputs.sum(-1)[:, None] + labels.sum(-1)[None, :]
+    denominator = inputs.sum(-1)[:, None] + labels_mass[None, :]
     return 1 - (numerator + 1) / (denominator + 1)
 
 
 def pair_wise_sigmoid_cross_entropy_loss(inputs: Tensor, labels: Tensor) -> Tensor:
-    height_and_width = inputs.shape[1]
-    criterion = nn.BCEWithLogitsLoss(reduction="none")
-    ce_pos = criterion(inputs, torch.ones_like(inputs))
-    ce_neg = criterion(inputs, torch.zeros_like(inputs))
-    loss_pos = torch.matmul(ce_pos / height_and_width, labels.T)
-    loss_neg = torch.matmul(ce_neg / height_and_width, (1 - labels).T)
-    return loss_pos + loss_neg
+    """Mean BCE of every (mask logits, GT) pair, as :func:`pair_wise_dice_loss`. With logits ``x`` and a target ``y``
+    the BCE is ``softplus(x) - x y``: a sum per query and one product, not a product for each sign."""
+    return (F.softplus(inputs).sum(1)[:, None] - torch.matmul(inputs, labels.T)) / inputs.shape[1]
 
 
-def dice_loss(inputs: Tensor, labels: Tensor, num_masks) -> Tensor:
-    probs = inputs.sigmoid().flatten(1)
+def dice_loss(inputs: Tensor, labels: Tensor, labels_mass: Tensor, num_masks) -> Tensor:
+    probs = inputs.sigmoid()
     numerator = 2 * (probs * labels).sum(-1)
-    denominator = probs.sum(-1) + labels.sum(-1)
+    denominator = probs.sum(-1) + labels_mass
     return (1 - (numerator + 1) / (denominator + 1)).sum() / num_masks
 
 
@@ -97,15 +189,17 @@ def sigmoid_cross_entropy_loss(inputs: Tensor, labels: Tensor, num_masks) -> Ten
 
 
 def solve_assignments(costs: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
-    """Hungarian assignment of each cost matrix, on the costs' device, with ONE device-to-host copy for all of them (one
-    per image would wait for the GPU once per image) and one non-blocking copy of all the indices back: indices on the
-    CPU would make every CUDA tensor they index wait for the GPU."""
+    """Hungarian assignment of each cost matrix ``(queries, targets)``: its ``(src, tgt)`` pairs, in the order of the
+    targets. On the costs' device, with ONE device-to-host copy for all of them (one per image would wait for the GPU
+    once per image) and one non-blocking copy of all the indices back: indices on the CPU would make every CUDA tensor
+    they index wait for the GPU."""
     costs = [torch.nan_to_num(c.float().clamp(-1e10, 1e10), 0) for c in costs]
     flat = torch.cat([c.flatten() for c in costs]).cpu().numpy() if costs else np.zeros(0)
     pairs, at = [], 0
     for c in costs:
         n = c.numel()
-        pairs.append(linear_sum_assignment(flat[at:at + n].reshape(c.shape)))
+        tgt, src = linear_sum_assignment(flat[at:at + n].reshape(c.shape).T)  # sorted by its rows: the targets
+        pairs.append((src, tgt))
         at += n
     dev = costs[0].device if costs else torch.device("cpu")
     if dev.type != "cuda":
@@ -122,11 +216,19 @@ def solve_assignments(costs: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
     return out
 
 
+def match_predictions(matcher, predictions, targets, class_labels) -> list[list[tuple[Tensor, Tensor]]]:
+    """The assignment of every ``(masks or boxes, class logits)`` prediction of a step to the same ``targets``: what
+    ``matcher`` gives for each, with one wait for the GPU for all of them."""
+    costs = [c for geometry, classes in predictions for c in matcher.costs(geometry, classes, targets, class_labels)]
+    pairs, b = solve_assignments(costs), len(class_labels)
+    return [pairs[i:i + b] for i in range(0, len(pairs), b)]
+
+
 class HungarianMatcher(nn.Module):
     """1-to-1 assignment between queries and GT masks via class + mask + dice cost (dense, on the logit grid).
 
-    ponytail: an instance smaller than a grid cell has a near-flat mask cost on the grid, so its class cost picks its
-    query. Scoring the masks at the GT resolution fixes that but nearly doubles the step (all queries x every pixel).
+    An instance smaller than a grid cell has a near-flat mask cost on the grid, so its class cost picks its query. Scoring
+    the masks at the GT's resolution would fix that but nearly doubles the step (all queries x every pixel).
     """
 
     def __init__(self, cost_class: float = 1.0, cost_mask: float = 1.0, cost_dice: float = 1.0):
@@ -138,27 +240,27 @@ class HungarianMatcher(nn.Module):
         self.cost_dice = cost_dice
 
     @torch.no_grad()
-    def forward(
-        self,
-        masks_queries_logits: Tensor,
-        class_queries_logits: Tensor,
-        mask_labels: list[Tensor],
-        class_labels: list[Tensor],
-    ) -> list[tuple[Tensor, Tensor]]:
-        grid = masks_queries_logits.shape[-2:]
+    def costs(self, masks_queries_logits: Tensor, class_queries_logits: Tensor, mask_labels: list[Tensor] | MaskTargets,
+              class_labels: list[Tensor]) -> list[Tensor]:
+        """Each photo's cost matrix ``(Q, G)``."""
+        dev = masks_queries_logits.device
         costs = []
         # fp32 costs: under the training autocast the matmuls of the pairwise losses would otherwise run in bf16 and
         # flip near-tied assignments (as Mask2Former's matcher, autocast is off here)
-        with torch.autocast(masks_queries_logits.device.type, enabled=False):
-            for i in range(masks_queries_logits.shape[0]):
+        with torch.autocast(dev.type, enabled=False):
+            targets = MaskTargets.of(mask_labels).cells(masks_queries_logits.shape[-2:], dev)
+            for i, (target_mask, mass) in enumerate(targets):  # [G, cells], [G]
                 pred_probs = class_queries_logits[i].float().softmax(-1)
                 cost_class = -pred_probs[:, class_labels[i]]
                 pred_mask = masks_queries_logits[i].flatten(1).float()  # [Q, cells]
-                target_mask = grid_targets(mask_labels[i], grid).flatten(1).to(pred_mask)  # [G, cells]
                 cost_mask = pair_wise_sigmoid_cross_entropy_loss(pred_mask, target_mask)
-                cost_dice = pair_wise_dice_loss(pred_mask, target_mask)
+                cost_dice = pair_wise_dice_loss(pred_mask, target_mask, mass)
                 costs.append(self.cost_mask * cost_mask + self.cost_class * cost_class + self.cost_dice * cost_dice)
-        return solve_assignments(costs)
+        return costs
+
+    def forward(self, masks_queries_logits: Tensor, class_queries_logits: Tensor,
+                mask_labels: list[Tensor] | MaskTargets, class_labels: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
+        return solve_assignments(self.costs(masks_queries_logits, class_queries_logits, mask_labels, class_labels))
 
 
 class EoMTLoss(nn.Module):
@@ -177,6 +279,10 @@ class EoMTLoss(nn.Module):
         # IoU-aware class targets: a matched query's class target is (1 + IoU) / 2 of its mask instead of 1, so the score
         # ranks masks by quality; above 0.5, so a matched query stays classified as its GT class (the attribute gate).
         self.iou_aware_cls = bool(getattr(config, "iou_aware_cls", False))
+        # MAL (DEIM) on the softmax: with gamma > 0 the matched target is IoU**gamma and each unmatched query's
+        # "no object" term is weighted by its objectness**gamma (:meth:`loss_labels`)
+        self.mal_gamma = float(getattr(config, "mal_gamma", 0.0)) if self.iou_aware_cls else 0.0
+        self.near_points = float(getattr(config, "near_points", 0.0))  # the share of the BCE's points around each object
 
     def loss_labels(self, class_queries_logits, class_labels, indices, quality: Tensor | None = None,
                     negatives: Tensor | None = None) -> dict[str, Tensor]:
@@ -184,7 +290,14 @@ class EoMTLoss(nn.Module):
         ``(1 + IoU) / 2`` for the GT class and the rest for "no object"; every query keeps its weight (1 matched,
         ``no_object_weight`` unmatched), so hard targets give exactly the weighted CE. ``negatives`` ``(B, Q)`` scales
         the "no object" term of each unmatched query (:meth:`negative_weights`); the normalisation stays that of the
-        full loss, so a left-out query only removes its term."""
+        full loss, so a left-out query only removes its term.
+
+        With ``mal_gamma`` > 0 (MAL, DEIM's matchability-aware loss, on the softmax with "no object"): the matched
+        target is ``IoU ** gamma`` (the rest "no object"), and an unmatched query's term is also weighted by its
+        objectness ``(1 - p(no object)) ** gamma``: an easy negative adds almost nothing, a confident false detection
+        weighs as before. An adaptation, not DEIM's criterion: that one is a BCE on the sigmoid scores whose negatives
+        are weighted by the detached score alone; here it is the softmax CE, the weight keeps its gradient and it
+        multiplies ``no_object_weight``."""
         pred_logits = class_queries_logits
         batch_size, num_queries, _ = pred_logits.shape
         idx = self._get_predictions_permutation_indices(indices)
@@ -197,17 +310,25 @@ class EoMTLoss(nn.Module):
             criterion = nn.CrossEntropyLoss(weight=self.empty_weight)
             return {"loss_cross_entropy": criterion(pred_logits.transpose(1, 2), target_classes)}
         target = F.one_hot(target_classes, self.num_labels + 1).float()
+        log_p = F.log_softmax(pred_logits.float(), -1)
         if quality is not None:
-            q = 0.5 + 0.5 * quality.to(device=pred_logits.device, dtype=torch.float32)
+            iou = quality.to(device=pred_logits.device, dtype=torch.float32)
+            q = iou.clamp(min=0) ** self.mal_gamma if self.mal_gamma > 0 else 0.5 + 0.5 * iou
             target[idx] = target[idx] * q[:, None]
             target[idx[0], idx[1], -1] = 1 - q
         weight = self.empty_weight[target_classes]
         kept = weight
-        if negatives is not None:
+        unmatched = None
+        if negatives is not None or self.mal_gamma > 0:
             unmatched = torch.ones_like(weight, dtype=torch.bool)
             unmatched[idx] = False
+        if negatives is not None:
             kept = torch.where(unmatched, weight * negatives.to(weight), weight)
-        loss = -(target * F.log_softmax(pred_logits.float(), -1)).sum(-1)
+        if self.mal_gamma > 0:  # the negatives weighted by their objectness, with its gradient (DEIM detaches it)
+            # not down to 0, where p("no object") rounds to 1: the slope of a power under 1 is infinite there
+            objectness = (1 - log_p[..., -1].exp()).clamp(min=1e-6) ** self.mal_gamma
+            kept = torch.where(unmatched, kept * objectness, kept)
+        loss = -(target * log_p).sum(-1)
         return {"loss_cross_entropy": (kept * loss).sum() / weight.sum()}
 
     @torch.no_grad()
@@ -233,38 +354,38 @@ class EoMTLoss(nn.Module):
                 w[i] = w[i] * (share < inside).to(w)
         return w
 
+    def _matched_masks(self, masks_queries_logits, gt: GtMasks, indices) -> tuple[Tensor, Tensor]:
+        """The matched queries' mask logits: on their grid ``(N, h, w)``, and at the GT resolution ``(N, H * W)``."""
+        logits = masks_queries_logits[self._get_predictions_permutation_indices(indices)].float()
+        return logits, upsample_logits(logits, gt.masks.shape[-2:]).flatten(1) if len(gt) else gt.flat
+
     @torch.no_grad()
     def matched_iou(self, masks_queries_logits, mask_labels, indices) -> Tensor:
         """Mask IoU of each matched query with its GT at the GT resolution, in permutation order (prediction > 0 after
         :func:`upsample_logits`; a soft GT binarised at half its peak, as the attribute gate does)."""
-        targets = [t[j.to(t.device)] for t, (_, j) in zip(mask_labels, indices) if len(j)]
-        if not targets:
-            return masks_queries_logits.new_zeros(0, dtype=torch.float32)
-        gt = torch.cat(targets).float()
-        gt = gt >= (0.5 * gt.flatten(1).amax(1)).clamp(min=1e-6)[:, None, None]
-        logits = masks_queries_logits[self._get_predictions_permutation_indices(indices)].float()
-        pred = upsample_logits(logits, gt.shape[-2:]) > 0
-        inter = (pred & gt).flatten(1).sum(1).float()
-        return inter / (pred | gt).flatten(1).sum(1).float().clamp(min=1)
+        gt = MaskTargets.of(mask_labels).matched(indices)
+        return gt.iou(self._matched_masks(masks_queries_logits, gt, indices)[1])
 
     def loss_masks(self, masks_queries_logits, mask_labels, indices, num_masks) -> dict[str, Tensor]:
         """Mask loss of the matched queries: dice on every GT pixel (see :func:`upsample_logits`), so every instance is
         supervised however small; BCE on 12,544 points, three quarters of them where the prediction is least certain
         (:func:`uncertain_points`), which concentrates it on the boundaries."""
-        targets = [t[j.to(t.device)] for t, (_, j) in zip(mask_labels, indices) if len(j)]
-        if not targets:  # no matched query this batch: keep the graph alive
+        gt = MaskTargets.of(mask_labels).matched(indices)
+        logits, pred = self._matched_masks(masks_queries_logits, gt, indices)
+        return self._mask_losses(masks_queries_logits, logits, pred, gt, num_masks)
+
+    def _mask_losses(self, masks_queries_logits, logits: Tensor, pred: Tensor, gt: GtMasks,
+                     num_masks) -> dict[str, Tensor]:
+        """:meth:`loss_masks` of the matched ``logits`` (``pred`` at the GT resolution) against their ``gt``."""
+        if not len(gt):  # no matched query this batch: keep the graph alive
             zero = masks_queries_logits.sum() * 0.0
             return {"loss_mask": zero, "loss_dice": zero}
-        src_idx = self._get_predictions_permutation_indices(indices)
-        target_masks = torch.cat(targets).float()
-        logits = masks_queries_logits[src_idx].float()
-        pred_masks = upsample_logits(logits, target_masks.shape[-2:]).flatten(1)
-        coords = uncertain_points(logits[:, None])
-        point_labels = sample_point(target_masks[:, None], coords)[:, 0]
+        coords = uncertain_points(logits[:, None], boxes=gt.around if self.near_points > 0 else None, near=self.near_points)
+        point_labels = sample_point(gt.masks[:, None], coords)[:, 0]
         point_logits = sample_point(logits[:, None], coords)[:, 0]
         return {
             "loss_mask": sigmoid_cross_entropy_loss(point_logits, point_labels, num_masks),
-            "loss_dice": dice_loss(pred_masks, target_masks.flatten(1).to(pred_masks), num_masks),
+            "loss_dice": dice_loss(pred, gt.flat, gt.mass, num_masks),
         }
 
     def _get_predictions_permutation_indices(self, indices):
@@ -276,27 +397,36 @@ class EoMTLoss(nn.Module):
         self,
         masks_queries_logits: Tensor,
         class_queries_logits: Tensor,
-        mask_labels: list[Tensor],
+        mask_labels: list[Tensor] | MaskTargets,
         class_labels: list[Tensor],
         pred_quality: Tensor | None = None,
         ignore_masks: list[Tensor | None] | None = None,
         neg_weight: Tensor | None = None,
+        indices: list[tuple[Tensor, Tensor]] | None = None,
     ) -> tuple[dict[str, Tensor], list[tuple[Tensor, Tensor]]]:
         """``(losses, indices)``: the unweighted loss terms and the query->target matching they used.
         ``pred_quality`` ``(B, Q)`` (mask-quality logits) adds ``loss_quality``: BCE of the matched queries' predicted
         against their measured mask IoU (Mask Scoring R-CNN); it does not enter the matching. ``ignore_masks`` and
         ``neg_weight`` leave unannotated regions and partly annotated photos out of the "no object" loss (see the module
-        docstring)."""
-        indices = self.matcher(masks_queries_logits, class_queries_logits, mask_labels, class_labels)
+        docstring). ``indices``: this prediction's matching, already made (:func:`match_predictions`), each photo's
+        pairs in the order of its targets."""
+        targets = MaskTargets.of(mask_labels)
+        if indices is None:
+            indices = self.matcher(masks_queries_logits, class_queries_logits, targets, class_labels)
         num_masks = self.get_num_masks(class_labels, device=class_labels[0].device)
-        quality = self.matched_iou(masks_queries_logits, mask_labels, indices) if self.iou_aware_cls else None
+        # The matcher lists the pairs in the order of the targets: with every target matched (always, unless a photo has
+        # more instances than queries) their GT is the batch's as it is, the same tensors for every prediction
+        every = sum(len(j) for _, j in indices) == len(targets)
+        gt = targets.all if every else targets.matched(indices)
+        logits, pred = self._matched_masks(masks_queries_logits, gt, indices)
+        iou = gt.iou(pred) if self.iou_aware_cls or pred_quality is not None else None
+        quality = iou if self.iou_aware_cls else None
         negatives = self.negative_weights(masks_queries_logits, ignore_masks, neg_weight)
         losses: dict[str, Tensor] = {
-            **self.loss_masks(masks_queries_logits, mask_labels, indices, num_masks),
+            **self._mask_losses(masks_queries_logits, logits, pred, gt, num_masks),
             **self.loss_labels(class_queries_logits, class_labels, indices, quality, negatives),
         }
         if pred_quality is not None:
-            iou = quality if quality is not None else self.matched_iou(masks_queries_logits, mask_labels, indices)
             pred = pred_quality[self._get_predictions_permutation_indices(indices)].float()
             losses["loss_quality"] = (
                 F.binary_cross_entropy_with_logits(pred, iou.to(pred), reduction="sum") / num_masks

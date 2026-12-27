@@ -11,12 +11,12 @@ repo (the loader reads the attribute heads automatically).
 
 ```bash
 python3 tools/attr_tagger/tag.py \
-    --coco   tools/attr_tagger/sample/coco.json \
-    --images tools/attr_tagger/sample/images
+    --coco   path/to/annotations/instances_train.json \
+    --images path/to/images/train
 ```
 
-Open <http://127.0.0.1:7860>. The included sample (8 COCO images, no attributes
-yet) starts on the **define** screen so you can see the whole flow.
+Open <http://127.0.0.1:7860>. A dataset without attributes starts on the
+**define** screen.
 
 ## How it works
 

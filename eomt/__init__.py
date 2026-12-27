@@ -1,7 +1,7 @@
 """attr-eomt: EoMT instance segmentation with per-instance attributes, multi-view prediction and instance matching.
 
     >>> from eomt import EoMT
-    >>> model = EoMT("l")                          # a new model (DINOv2 backbone)
+    >>> model = EoMT("l")                          # a new model (from EoMT trained on COCO)
     >>> model.train(data="run.yaml")               # the run config: data, attribute heads, settings
     >>> model = EoMT("runs/train/eomt-l")          # a trained run (everything read from its checkpoint)
     >>> results = model.predict("images/", plot=True)
@@ -18,8 +18,9 @@ from .config import EOMT_CONFIGS, SIZES, AuxHeadSpec
 from .data.subjects import SubjectSetConfig
 from .data.transforms import AugConfig
 from .engine.train import AuxConfig, ModelConfig, MultiviewConfig, OptimConfig, ValConfig
-from .model import EoMTEncoder, EoMTModel, build_model, load_dinov2_backbone
-from .serialization import get_version, load_model, migrate_checkpoint, save_checkpoint, summarize_checkpoint
+from .model import EoMTEncoder, EoMTModel, build_model, load_dinov2_backbone, load_pretrained
+from .serialization import (average_checkpoints, get_version, load_model, migrate_checkpoint, save_checkpoint,
+                            summarize_checkpoint)
 
 __all__ = [
     "EoMT",
@@ -38,7 +39,9 @@ __all__ = [
     "EoMTEncoder",
     "build_model",
     "load_dinov2_backbone",
+    "load_pretrained",
     "load_model",
+    "average_checkpoints",
     "migrate_checkpoint",
     "save_checkpoint",
     "summarize_checkpoint",

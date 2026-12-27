@@ -60,3 +60,13 @@ def _log_once(dev: torch.device) -> None:
             LOG.info(f"[eomt] using cuda:{idx}")
     else:
         LOG.info(f"[eomt] using {dev}")
+
+
+def compile_error(dev: torch.device) -> str | None:
+    """Why ``torch.compile`` cannot build on this machine (a Python it does not support, no Triton, no folder for its
+    cache...), found on a function of one line; ``None`` when it can."""
+    try:
+        torch.compile(lambda x: x * 2 + 1)(torch.ones(8, device=dev))
+    except Exception as e:  # noqa: BLE001 - whatever it is, the model runs without the compilation
+        return f"{type(e).__name__}: {(str(e).splitlines() or [''])[0][:200]}"
+    return None

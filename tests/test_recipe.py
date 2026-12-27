@@ -162,10 +162,11 @@ def test_validation_follows_the_annealing_and_best_waits_until_mask_free(tmp_pat
     monkeypatch.setattr(sys.modules["eomt.engine.train"], "evaluate",  # the package re-exports train() under that name
                         lambda model, *a, **k: seen.append(list(model.eomt.mask_probs)) or {"segm/mAP": 0.5})
     img_dir, jf = _mini_coco(tmp_path)
-    kw = dict(train_images=str(img_dir), train_json=str(jf), val_images=str(img_dir), val_json=str(jf), size="s", imgsz=112,
+    kw = dict(train_images=img_dir, train_json=jf, val_images=img_dir, val_json=jf, size="s", imgsz=112,  # Path objects
               epochs=2, val={"interval": 1}, batch=1, nominal_batch=1, workers=0, device="cpu", amp=False,
-              pretrained=False, optim={"warmup_steps": (1, 1)}, seed=0, project=str(tmp_path / "runs"), name="v")
+              pretrained=False, optim={"warmup_steps": (1, 1)}, seed=0, project=tmp_path / "runs", name="v")
     res = train(stop_after_epochs=1, **kw)
+    assert yaml.safe_load((tmp_path / "runs" / "v" / "args.yaml").read_text())["train_json"] == str(jf)
     assert seen == [[0.0, 0.0, 1.0, 1.0]] and res["best"] is None    # half-way: the last two blocks still mask
     ck = torch.load(res["last"], weights_only=True)
     assert "eomt.attn_mask_probs" not in ck["model"]   # no buffer: checkpoints are mask-free by construction

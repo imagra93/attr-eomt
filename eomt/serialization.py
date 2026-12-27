@@ -8,6 +8,7 @@ metadata (size / task / nc / names / imgsz) to rebuild the model with
 from __future__ import annotations
 
 import functools
+import os
 import re
 import subprocess
 import warnings
@@ -17,7 +18,7 @@ from typing import Any
 
 import torch
 
-from .config import HIDDEN_TO_SIZE, aux_specs_from_meta, aux_specs_to_meta
+from .config import HIDDEN_TO_SIZE, PATCH_SIZE, aux_specs_from_meta, aux_specs_to_meta
 from .device import resolve_device
 from .lora import has_lora, merge_state
 from .model import EoMTModel, build_model
@@ -30,9 +31,9 @@ SCHEMA_VERSION = "2.0"
 #: Checkpoint metadata about where the weights come from, kept on a loaded model (``model.meta``) so that a re-save
 #: (:meth:`eomt.EoMT.save`) carries it over: the run that made them, the epoch and the metrics row it was saved at, and
 #: the key ``best.pt`` was chosen on, how these weights were chosen (``selection``), what they are (``weights``: ``ema``
-#: or ``raw``) and the EMA's memory then.
+#: or ``raw``) and the EMA's memory then; of an average (:func:`average_checkpoints`), whose it is.
 CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric", "dtype", "selection", "weights",
-                "ema_memory")
+                "ema_memory", "averaged")
 
 
 def module_counts(keys) -> str:
@@ -155,21 +156,25 @@ def wrap_checkpoint(
 
 
 def save_checkpoint(checkpoint: dict[str, Any], path: str | Path) -> None:
-    """Atomically write a checkpoint to ``path``."""
+    """Atomically write a checkpoint to ``path``: whatever stops the process or the machine leaves the old file or the
+    new one, whole."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(checkpoint, tmp)
+    with tmp.open("wb") as f:
+        torch.save(checkpoint, f)
+        f.flush()
+        os.fsync(f.fileno())  # on the disk before it takes the old one's place
     tmp.replace(path)  # replace, not rename: rename fails on Windows when the target exists
 
 
-def load_raw(path: str | Path, *, map_location: Any = "cpu") -> dict[str, Any]:
+def load_raw(path: str | Path, *, map_location: Any = "cpu", mmap: bool = False) -> dict[str, Any]:
     """Load a checkpoint dict from disk, as plain data: tensors and Python containers only (``weights_only``), so a
     checkpoint can never run code when it is loaded. Refused on torch < 2.6, whose ``weights_only`` a crafted file can
-    escape (CVE-2025-32434)."""
+    escape (CVE-2025-32434). ``mmap``: its tensors stay on the disk until they are read (for its metadata alone)."""
     if torch.__version__ < "2.6":
         raise RuntimeError(f"torch {torch.__version__} cannot load checkpoints safely (CVE-2025-32434): install torch>=2.6")
-    return torch.load(path, map_location=map_location, weights_only=True)
+    return torch.load(path, map_location=map_location, weights_only=True, mmap=mmap)
 
 
 #: Default checkpoint filename used for Hugging Face Hub repos when none is given.
@@ -247,6 +252,7 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     * the masked-attention probability buffer (``eomt.attn_mask_probs``) is dropped: checkpoints are saved mask-free;
     * the auxiliary box head is dropped with a warning (it only added boxes to the outputs);
     * link records of older versions (``reid_thres``, ``link_embed``, ``link_f1``) are dropped;
+    * a set matcher from before its relative positions (3.2.0) is one without them;
     * multi-view post-trainings before 3.1 (cross-view sublayers with a null token, an embedding matching head) and
       int8-compressed and pixel-detail checkpoints are refused.
     """
@@ -275,6 +281,13 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     if ck.get("schema_version") != SCHEMA_VERSION and ck["task"] != "detect":
         # the IoU-aware class targets and the quality head became defaults in schema 2.0: off where not recorded
         ck["loss_weights"] = {"iou_aware_cls": False, "quality_weight": 0.0, **(ck.get("loss_weights") or {})}
+    if ck["task"] != "detect" and isinstance(ck.get("loss_weights"), dict):
+        ck["loss_weights"].setdefault("iou_aware_cls", True)  # the default until 3.2, where a file does not say
+        ck["loss_weights"].setdefault("mal_gamma", 0.0)  # the MAL class loss is an option added after 3.2.0: off before
+    if ck["task"] == "detect":  # the box-quality head came with 3.3.0
+        ck["loss_weights"] = {"quality_weight": 0.0, **(ck.get("loss_weights") or {})}
+    if ck.get("matcher"):  # so are the set matcher's relative positions: it links as it was trained
+        ck["matcher"] = {"rel_pos": False, **ck["matcher"]}
     state.pop("eomt.attn_mask_probs", None)
     if ck.get("xview") and any(k.startswith("eomt.xview.") and k.endswith(".null_logit") for k in state) or \
             ck.get("match_dim") or any(k.startswith(("match_head.", "match_skip.")) for k in state):
@@ -289,6 +302,66 @@ def migrate_checkpoint(ckpt: dict[str, Any]) -> dict[str, Any]:
     ck["model"] = state
     ck["schema_version"] = SCHEMA_VERSION
     return ck
+
+
+#: What a multi-view model has for the photos of a set: no part of these plays in a photo predicted alone.
+_MULTIVIEW_WEIGHTS = ("eomt.xview.", "eomt.xview_trunk.", "matcher.")
+_MULTIVIEW_KEYS = ("xview", "matcher", "match_thres", "link_group_by")
+
+
+def _run_as(ck: dict) -> dict[str, bool]:
+    """What two models of one architecture may differ in, that changes how each is run: the shape of its inputs and what
+    its class probabilities mean."""
+    return {"rect": bool(ck.get("rect")), "iou_aware_cls": bool((ck.get("loss_weights") or {}).get("iou_aware_cls"))}
+
+
+def average_checkpoints(paths, shares=None, *, alone: bool = False) -> dict[str, Any]:
+    """One checkpoint with the average of the weights of several, each with its share (``shares``; default: alike): a
+    fine-tuned model and the one it started from (WiSE-FT), or several trainings from one start (a model soup). It costs
+    no more to run than one of them. Models that do not come from one start have nothing to average.
+
+    ``paths``: checkpoints or run folders, of one size, input size and classes. The last one gives all a checkpoint
+    records but the weights (the inference settings, the links' calibration, the run), without its metrics, which are not
+    of these weights. What only it has stays as it is: an attribute head, or the cross-view attention and the set matcher
+    of a multi-view post-training.
+    The links' threshold is of that model too: :meth:`eomt.EoMT.val` with ``multiview=True`` gives the one of the average
+    (``scripts/average.py --calibrate``). With ``alone``, the average predicts each photo by itself: it has none of the
+    multi-view parts of any of them, and a multi-view post-training need not go last."""
+    paths = [resolve_checkpoint(p) for p in paths]
+    shares = [1 / len(paths)] * len(paths) if shares is None else [float(x) for x in shares]
+    if len(paths) < 2 or len(shares) != len(paths) or min(shares) < 0 or abs(sum(shares) - 1) > 1e-6:
+        raise ValueError(f"average_checkpoints: two checkpoints or more, with shares that sum to 1 (got {shares})")
+    cks = [migrate_checkpoint(load_raw(p, mmap=True)) for p in paths]
+    if alone:
+        cks = [{**{k: v for k, v in ck.items() if k not in _MULTIVIEW_KEYS},
+                "model": {k: v for k, v in ck["model"].items() if not k.startswith(_MULTIVIEW_WEIGHTS)}} for ck in cks]
+    last, state = cks[-1], {}
+    heads = aux_specs_from_meta(last.get("aux_heads"))
+    for path, ck in zip(paths, cks):
+        if "optimizer" in ck:
+            raise ValueError(f"{path} is a trainer state: average best.pt or final.pt")
+        other = [h.name for h in aux_specs_from_meta(ck.get("aux_heads")) if h not in heads]
+        if other:
+            raise ValueError(f"{path} and {paths[-1]} differ in the attribute heads {other}: the last checkpoint has "
+                             "every one of the others'")
+        for key in ("size", "task", "imgsz", "patch_size", "names"):
+            if ck.get(key) != last.get(key):
+                raise ValueError(f"{path} and {paths[-1]} differ in {key}: {ck.get(key)} / {last.get(key)}")
+        other = {k: v for k, v in _run_as(ck).items() if v != _run_as(last)[k]}
+        if other:
+            warnings.warn(f"{path} was trained with {other}, unlike {paths[-1]}: the average runs as this one", stacklevel=2)
+        for name, v in ck["model"].items():
+            if name not in last["model"] or last["model"][name].shape != v.shape:
+                raise ValueError(f"{name} of {path} is not in {paths[-1]} with that shape: the last one has every weight "
+                                 "of the others (a multi-view post-training goes last, or alone=True leaves out what "
+                                 "it has for sets of photos)")
+    for name, v in last["model"].items():
+        have = [(ck["model"][name], x) for ck, x in zip(cks, shares) if name in ck["model"]]
+        whole = len(have) == len(cks) and v.is_floating_point()
+        state[name] = sum(t.double() * x for t, x in have).to(v.dtype) if whole else v.clone()
+    drop = ("epoch", "metrics", "best_metric", "best_key", "selection", "weights", "ema_memory")
+    return {**{k: v for k, v in last.items() if k not in drop}, "model": state,
+            "averaged": [[str(p), x] for p, x in zip(paths, shares)]}
 
 
 def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> EoMTModel:
@@ -316,6 +389,8 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
         xview=ckpt.get("xview"),
         matcher=ckpt.get("matcher"),
         detail_branch=ckpt.get("detail_branch"),
+        patch_size=int(ckpt.get("patch_size") or PATCH_SIZE),
+        box_maps=bool(ckpt.get("box_maps")),
     )
     state = ckpt["model"]
     if ema:
@@ -334,6 +409,7 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
     if ema:
         model.meta["weights"] = "ema"
     model.preprocess_letterbox = bool(ckpt["letterbox"])
+    model.rect = bool(ckpt.get("rect"))
     model.pixel_mean = tuple(float(x) for x in ckpt["norm_mean"])
     model.pixel_std = tuple(float(x) for x in ckpt["norm_std"])
     # How the model is meant to be run (the run config's `inference`: conf_thres, ...): the defaults of predict().
@@ -418,6 +494,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "imgsz": ckpt["imgsz"],
         "patch_size": ckpt.get("patch_size", 14),
         "letterbox": ckpt.get("letterbox"),
+        "rect": bool(ckpt.get("rect")),
         "norm_mean": ckpt.get("norm_mean", list(IMAGENET_MEAN)),
         "norm_std": ckpt.get("norm_std", list(IMAGENET_STD)),
         "names": ckpt.get("names"),
@@ -438,6 +515,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "selection": ckpt.get("selection"),
         "weights": ckpt.get("weights"),
         "ema_memory": ckpt.get("ema_memory"),
+        "averaged": ckpt.get("averaged"),
         "metrics": ckpt.get("metrics"),
         "provenance": (ckpt.get("run_config") or {}).get("provenance"),
         "has_optimizer": "optimizer" in ckpt,
@@ -508,6 +586,8 @@ def format_summary(summary: dict[str, Any]) -> str:
     shown = [k for k in _HEADLINE if isinstance(metrics.get(k), (int, float)) and metrics[k] == metrics[k]]
     if shown:
         lines.append("  metrics  : " + ", ".join(f"{k[4:] if k.startswith('val/') else k}={metrics[k]:.4f}" for k in shown))
+    if summary.get("averaged"):
+        lines.append("  averaged : " + ", ".join(f"{x:.3g} x {path}" for path, x in summary["averaged"]))
     prov = summary.get("provenance") or {}
     if prov.get("init_weights"):
         lines.append(f"  started  : {prov['init_weights']} (sha256 {str(prov.get('init_sha256'))[:12]})")
@@ -517,5 +597,5 @@ def format_summary(summary: dict[str, Any]) -> str:
 
 
 #: The metrics :func:`format_summary` shows of a checkpoint's metrics row, when it has them.
-_HEADLINE = ("val/segm/mAP", "val/bbox/mAP", "val/sets/segm/mAP_alone", "val/sets/segm/mAP_set",
-             "val/sets/segm/mAP_linked_set", "val/sets/match/f1", "val/sets/match/cluster_f1")
+_HEADLINE = ("val/segm/mAP", "val/bbox/mAP", *(f"val/sets/{t}/{k}" for t in ("segm", "bbox") for k in (
+    "mAP_alone", "mAP_set", "mAP_linked_set")), "val/sets/match/f1", "val/sets/match/cluster_f1")

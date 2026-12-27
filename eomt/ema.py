@@ -55,9 +55,11 @@ class ModelEMA:
         self.updates += 1
         d = self.decay_at(self.updates)
         src = _unwrap(model)
-        for ema_p, p in zip(self.module.parameters(), src.parameters()):
-            if p.requires_grad:  # a frozen parameter never moves: averaging it would only add rounding drift
-                ema_p.mul_(d).add_(p.detach().to(ema_p.dtype), alpha=1.0 - d)
+        # a frozen parameter never moves: averaging it would only add rounding drift
+        trained = [(ema_p, p.detach().to(ema_p.dtype))
+                   for ema_p, p in zip(self.module.parameters(), src.parameters()) if p.requires_grad]
+        if trained:  # all of them in a few GPU launches, not two per parameter
+            torch._foreach_lerp_(*map(list, zip(*trained)), 1.0 - d)
         for ema_b, b in zip(self.module.buffers(), src.buffers()):
             ema_b.copy_(b)
 

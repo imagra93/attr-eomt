@@ -21,6 +21,7 @@ import torch
 from PIL import Image
 
 from .._log import LOG
+from ..config import check_score
 from ..preprocess import open_image
 from ..serialization import load_model
 from ..visualize import draw_identity_grid
@@ -80,6 +81,7 @@ def match(
     conf_thres: float = 0.3,
     max_det: int = 30,
     mask_thresh: float = 0.5,
+    score: str = "quality",
     device: str = "auto",
     imgsz: int | None = None,
     amp: bool | str = "auto",
@@ -99,6 +101,7 @@ def match(
 
     Args:
         source: a folder of photos (non-recursive) or a single image; any number of photos.
+        score: what ``conf_thres`` cuts and the detections are ranked by (:data:`eomt.config.SCORES`).
         device: only consulted when ``model`` is a path to load.
         groups: photo indices predicted together by a cross-view model (each group up to its ``max_views``; by default
             consecutive photos; e.g. :func:`eomt.engine.predict.similar_groups`); a photo in several groups is
@@ -121,6 +124,7 @@ def match(
         "plot_path", "summary_path"}`` (the last three ``None`` when not produced). Each per-photo dict gains
         ``identity_ids`` ``(n,)`` and ``embed`` ``(n, d)``.
     """
+    check_score(score)
     if isinstance(model, (str, Path)):
         model = load_model(model, device=device)
     thres, gate = link_defaults(model)
@@ -145,7 +149,8 @@ def match(
         images = [open_image(paths[i]) for i in group]  # upright, as a viewer shows it
         it0 = time.perf_counter()
         res = predict_set(model, images, device=dev, imgsz=imgsz, conf_thres=conf_thres, max_det=max_det,
-                          mask_thresh=mask_thresh, letterbox=bool(getattr(model, "preprocess_letterbox", True)), amp=amp)
+                          mask_thresh=mask_thresh, letterbox=bool(getattr(model, "preprocess_letterbox", True)), amp=amp,
+                          score=score)
         ms = (time.perf_counter() - it0) * 1e3 / len(group)
         for i, image, r in zip(group, images, res):
             if results[i] is not None:  # already predicted in an earlier group: here it was context for the others
@@ -168,7 +173,7 @@ def match(
     if not accepted and len(paths) > 1:
         LOG.info("[match] 0 accepted matches — try lowering sim_thres or relaxing group_by")
     config = {"size": model.size, "nc": model.nc, "imgsz": imgsz, "conf_thres": conf_thres, "max_det": max_det,
-              "mask_thresh": mask_thresh, "groups": sets, **linked["config"]}
+              "mask_thresh": mask_thresh, "score": score, "groups": sets, **linked["config"]}
     result = {"source": str(source), "images": results, "identities": identities, "matches": linked["matches"],
               "num_identities": len(identities), "num_images": len(paths), "config": config,
               "diagnostics": diagnostics, "plot": None, "plot_path": None, "summary_path": None}

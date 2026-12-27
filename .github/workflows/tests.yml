@@ -34,3 +34,27 @@ jobs:
 
       - name: Run tests
         run: uv run --no-sync pytest -q
+
+  wheel:  # the package as pip installs it: the tests in a folder without its source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Build the wheel and install it (CPU torch)
+        env:
+          UV_TORCH_BACKEND: cpu
+        run: |
+          uv build --wheel
+          uv venv --python 3.12
+          uv pip install "$(ls "$PWD"/dist/*.whl)[dev]"
+
+      - name: Run tests
+        run: |
+          mkdir "$RUNNER_TEMP/tests"
+          git ls-files | grep -v ^eomt/ | xargs cp --parents -t "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP/tests" && PYTHONPATH=. "$GITHUB_WORKSPACE/.venv/bin/pytest" -q

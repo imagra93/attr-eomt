@@ -69,7 +69,7 @@ def track(
 
     Args:
         tracker_kwargs: forwarded to ``supervision.ByteTrack`` (e.g.
-            ``{"lost_track_buffer": 90}`` to keep an id longer when a part leaves view).
+            ``{"lost_track_buffer": 90}`` to keep an id longer when an object leaves view).
         min_hits: a track must be seen this many *consecutive* frames before it is
             emitted or drawn — suppresses one-frame false-positive specks. Once a track
             clears the bar it stays confirmed for the rest of the video. Set ``1`` to

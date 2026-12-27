@@ -31,6 +31,7 @@ import argparse
 import yaml
 
 from eomt import EoMT, check_train
+from eomt.config import read_numbers
 
 _SECTIONS = ("model", "optim", "aux", "aug", "val", "multiview", "inference", "attributes")
 
@@ -46,22 +47,24 @@ def parse_sets(items: list[str]) -> dict:
         if dot:
             if section not in _SECTIONS:
                 raise SystemExit(f"--set {key}: unknown section {section!r} (one of {', '.join(_SECTIONS)})")
-            out.setdefault(section, {})[field] = yaml.safe_load(value)
+            out.setdefault(section, {})[field] = read_numbers(yaml.safe_load(value))
         else:
-            out[section] = yaml.safe_load(value)
+            out[section] = read_numbers(yaml.safe_load(value))
     return out
 
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", default="coco", help="Run config YAML, or 'coco' (downloaded if missing into $EOMT_DATASETS/coco, else ./datasets/coco).")
+    p.add_argument("--data", default=None, help="Run config YAML, or 'coco' (the default of a new run: downloaded if "
+                                                "missing into $EOMT_DATASETS/coco, else ./datasets/coco).")
     p.add_argument("--size", default="l", choices=["s", "b", "l"], help="Model size of a new model.")
     p.add_argument("--task", default=None, choices=["instance", "detect"], help="Masks (default) or boxes only.")
     p.add_argument("--weights", default=None, help="Warm-start from a checkpoint or run (weights only, a new run).")
     p.add_argument("--resume", default=None, help="Continue a run (its folder or last.pt).")
     p.add_argument("--device", default="auto", help="auto (GPU 0), cpu, N, or GPU indices such as 0,1 (one process each).")
     for flag, kind, what in (("--epochs", int, "Epochs the schedule spans (12)."), ("--batch", int, "Micro-batch per GPU (4)."),
-                             ("--imgsz", int, "Input size, a multiple of 14 (644)."), ("--workers", int, "Data-loader workers per GPU (8)."),
+                             ("--imgsz", int, "Input size, a multiple of model.patch_size, 14 (644)."),
+                             ("--workers", int, "Data-loader workers per GPU (8)."),
                              ("--seed", int, "Seed (ignored when resuming)."), ("--name", str, "Run name (eomt-<size>).")):
         p.add_argument(flag, type=kind, default=None, help=what)
     p.add_argument("--set", action="append", default=[], metavar="[SECTION.]KEY=VALUE",
@@ -77,12 +80,11 @@ def main(argv: list[str] | None = None) -> None:
                                  "name": args.name}.items() if v is not None})
     if args.check:
         try:
-            settings = check_train(args.data, model=args.weights or args.resume or args.size, resume=bool(args.resume),
-                                   **kw)
+            settings = check_train(args.data, args.weights or args.resume or args.size, resume=bool(args.resume), **kw)
         except Exception as e:  # noqa: BLE001  (any problem of the run: say it, exit 1)
-            raise SystemExit(f"[check] {args.data}: {type(e).__name__}: {e}") from None
+            raise SystemExit(f"[check] {args.data or 'coco'}: {type(e).__name__}: {e}") from None
         print(yaml.safe_dump(settings, sort_keys=False), end="")
-        print(f"[check] {args.data}: ok")
+        print(f"[check] {args.data or 'coco'}: ok")
         return
     model = EoMT(args.weights or args.resume or args.size, device=args.device, tensorrt=False)
     result = model.train(data=args.data, resume=bool(args.resume), **kw)

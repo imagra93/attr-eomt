@@ -22,11 +22,12 @@ LINE_EVERY_S = 300.0
 
 
 def progress(iterable, *, desc: str = "", unit: str = "it", total: int | None = None, disable: bool = False,
-             leave: bool = True):
-    """``tqdm(iterable, ...)`` on a terminal, else a :class:`LineProgress` over it."""
+             leave: bool = True, initial: int = 0):
+    """``tqdm(iterable, ...)`` on a terminal, else a :class:`LineProgress` over it. ``initial``: the loop goes on from
+    there (``iterable`` gives the rest, its length is the whole)."""
     if disable or sys.stderr.isatty():
-        return tqdm(iterable, desc=desc, unit=unit, total=total, disable=disable, leave=leave)
-    return LineProgress(iterable, desc=desc, unit=unit, total=total)
+        return tqdm(iterable, desc=desc, unit=unit, total=total, disable=disable, leave=leave, initial=initial)
+    return LineProgress(iterable, desc=desc, unit=unit, total=total, initial=initial)
 
 
 def _clock(seconds: float) -> str:
@@ -39,8 +40,8 @@ class LineProgress:
     """Iterates over ``iterable`` like a tqdm bar (with ``set_postfix``) and prints a plain line to stdout every
     :data:`LINE_EVERY_PCT` % or :data:`LINE_EVERY_S` seconds."""
 
-    def __init__(self, iterable, *, desc: str = "", unit: str = "it", total: int | None = None):
-        self.iterable, self.desc, self.unit = iterable, desc, unit
+    def __init__(self, iterable, *, desc: str = "", unit: str = "it", total: int | None = None, initial: int = 0):
+        self.iterable, self.desc, self.unit, self.initial = iterable, desc, unit, initial
         self.total = total if total is not None else (len(iterable) if hasattr(iterable, "__len__") else None)
         self.postfix = ""
 
@@ -53,8 +54,8 @@ class LineProgress:
 
     def __iter__(self):
         t0 = last = time.monotonic()
-        next_pct = LINE_EVERY_PCT
-        for n, item in enumerate(self.iterable, start=1):
+        next_pct = (100 * self.initial // self.total // LINE_EVERY_PCT + 1) * LINE_EVERY_PCT if self.total else 0
+        for n, item in enumerate(self.iterable, start=self.initial + 1):
             yield item
             now = time.monotonic()
             pct = 100.0 * n / self.total if self.total else None
@@ -66,7 +67,8 @@ class LineProgress:
 
     def _line(self, n: int, pct: float | None, elapsed: float) -> None:
         done = f"{n}/{self.total} ({pct:.0f}%)" if pct is not None else f"{n} {self.unit}"
-        eta = f", {_clock(elapsed * (self.total - n) / n)} left" if pct is not None and n < self.total else ""
-        rate = f", {n / elapsed:.2f} {self.unit}/s" if elapsed > 0 else ""
+        here = n - self.initial
+        eta = f", {_clock(elapsed * (self.total - n) / here)} left" if pct is not None and n < self.total else ""
+        rate = f", {here / elapsed:.2f} {self.unit}/s" if elapsed > 0 else ""
         post = f", {self.postfix}" if self.postfix else ""
         LOG.info(f"{self.desc}: {done}, {_clock(elapsed)} elapsed{eta}{rate}{post}")

@@ -135,7 +135,7 @@ def test_match_rejects_unknown_group_by(tmp_path):
     # Must raise on the typo before any forward runs (this model has no aux heads,
     # which doubles as the "group_by on an aux-less checkpoint" case).
     with pytest.raises(ValueError, match="Unknown group_by key"):
-        model.match(src, plot=False, save=None, group_by=("class", "frontalty"))
+        model.match(src, plot=False, save=None, group_by=("class", "colour"))
     # "class" alone is always valid.
     model.match(src, plot=False, save=None, conf_thres=0.0, max_det=2)
 
@@ -209,3 +209,46 @@ def test_save_in_bf16_halves_the_weights_and_keeps_what_the_checkpoint_records(t
     w = loaded.model.state_dict()["eomt.class_predictor.weight"]
     assert back.state_dict()["eomt.class_predictor.weight"].dtype == torch.float32
     assert torch.allclose(back.state_dict()["eomt.class_predictor.weight"], w, rtol=1e-2, atol=1e-3)
+
+
+def test_compile_with_torch_builds_the_passes_a_use_makes_and_uncompile_takes_it_back(tmp_path, monkeypatch, capsys):
+    """``compile("torch")``: the same predictions through torch.compile (here its CPU graph capture alone), a warm-up on
+    the inputs asked for, plain PyTorch again after ``uncompile`` and where nothing can be compiled."""
+    from eomt import api
+
+    torch.manual_seed(0)
+    m = EoMT("s", pretrained=False, nc=3, imgsz=112, device="cpu", fpn_scales=(2.0, 1.0, 0.5),
+             detail_branch={"width": 16, "fine": True, "upscale": True, "deform": True})
+    m.model.rect = True
+    x = torch.randn(3, 3, 84, 112)
+    built = []
+    real = torch.compile
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: built.append(fn) or real(fn, **{**kw, "backend": "eager"}))
+    with torch.no_grad():
+        before = m.model(x)
+        report = m.compile("torch", batch=4)
+        compiled = m.model(x)
+        n = len(built)
+        assert n > len(m.model.eomt.layers) and all(b._compiled_call_impl is not None for b in m.model.eomt.layers)
+        # the graphs are those of a photo as predict gives it, in every shape: the first ones build none (the blocks that
+        # read the pixels, those of the detail branch, have the strides of their input in their graphs)
+        graphs = torch._dynamo.utils.counters["stats"]
+        ready = graphs["unique_graphs"]
+        photos = [np.zeros((*hw, 3), dtype=np.uint8) for hw in ((90, 120), (120, 90), (100, 100))]
+        for photo in photos:
+            m.predict(photo)
+        m.predict([photos[0]] * 4)
+        assert graphs["unique_graphs"] == ready > 0
+        # one photo, and the largest and smallest batch, in each shape of a model of rectangular inputs
+        assert report["passes"] == [(b, *hw) for bs in ((1,), (4, 2)) for hw in ((84, 112), (112, 84), (112, 112)) for b in bs]
+        m.uncompile()
+        assert all(b._compiled_call_impl is None for b in m.model.modules())
+        after = m.model(x)
+    for k in ("class_queries_logits", "masks_queries_logits"):
+        torch.testing.assert_close(compiled[k], before[k])
+        assert torch.equal(after[k], before[k])
+    monkeypatch.setattr(api, "compile_error", lambda dev: "RuntimeError: no Triton here")
+    assert m.compile("torch") == {"passes": [], "build_s": 0.0} and "no Triton here" in capsys.readouterr().out
+    assert len(built) == n and all(b._compiled_call_impl is None for b in m.model.modules())
+    with pytest.raises(ValueError, match="backend"):
+        m.compile("onnx")
