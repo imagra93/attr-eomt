@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.3.0 (unreleased)
+## 3.3.0 (2026-12-27)
 
 New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as
 it did), and the `detect` family (boxes only) up to date with the masks': [its own list](#boxes-only-the-detect-family).
@@ -12,7 +12,7 @@ theirs that 3.3.0 saved again. Upgrade first where the models are served.
   `check_train()`): the ViT, the queries, the mask head and its upscaling, from the weights its authors publish on the
   Hugging Face Hub (MIT licence; instance segmentation for L, panoptic for S and B, the only ones of them), downloaded on
   first use. It was the DINOv2 backbone alone, which `pretrained: true` still is, so a run config that says it does not
-  change. S, 16,000 photos, 8 epochs, one seed: mask mAP 0.18 -> 0.43. A longer training should gain less (not measured).
+  change. S, 8 epochs, one seed: mask mAP 0.18 -> 0.43. A longer training should gain less (not measured).
   - The classes and what that model has not (the pyramid, the pixel-detail branch, the attribute heads) start fresh. Its
     16 px patch embedding is converted to this model's 14 px: each patch gives the token it gave enlarged to 16 px.
   - Or from any EoMT in Hugging Face's format: `pretrained` takes a repository or a folder.
