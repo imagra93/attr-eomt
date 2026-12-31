@@ -634,12 +634,14 @@ class MultiScaleBank(nn.Module):
         self.level_embed = nn.Embedding(num_levels, config.hidden_size)
 
     def forward(self, levels: list[torch.Tensor]):
-        feats, poss = [], []
-        for lvl, x in enumerate(levels):
-            c, h, w = x.shape[1:]
-            feats.append(x.flatten(2).transpose(1, 2))  # [B, h*w, c]
-            poss.append(_sincos_2d(h, w, c, x.device, x.dtype)[None] + self.level_embed.weight[lvl][None, None])
-        return torch.cat(feats, dim=1), torch.cat(poss, dim=1)
+        feats = torch.cat([x.flatten(2).transpose(1, 2) for x in levels], dim=1)  # [B, sum(h*w), c]
+        return feats, self.positions(tuple(tuple(x.shape[-2:]) for x in levels), levels[0].dtype)
+
+    def positions(self, grids: tuple[tuple[int, int], ...], dtype: torch.dtype) -> torch.Tensor:
+        """The positions of levels of ``grids`` (rows, columns)."""
+        table = self.level_embed.weight
+        return torch.cat([_sincos_2d(h, w, table.shape[1], table.device, dtype)[None] + table[i][None, None]
+                          for i, (h, w) in enumerate(grids)], dim=1)
 
 
 class QueryCrossAttention(nn.Module):
@@ -1567,11 +1569,6 @@ class EoMTModel(nn.Module):
                     break
         for m in parts:
             m.compile(dynamic=dynamic)
-
-    def uncompile_blocks(self) -> None:
-        """Take :meth:`compile_blocks` back."""
-        for m in self.modules():
-            m.__dict__.pop("_compiled_call_impl", None)
 
     @torch.no_grad()
     def init_xview(self, loaded=()) -> None:

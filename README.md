@@ -634,15 +634,16 @@ number for an application that lists what a subject has (`best_key: subject/f1`)
 
 ## Faster inference
 
-**`torch.compile`** needs nothing else installed.
+**`compile("torch")`** needs nothing else installed.
 
 ```python
-m.compile("torch")     # the blocks through torch.compile; one photo and batches of 2-8 warmed up
+m.compile("torch")     # a float16 copy of the model through torch.compile; one photo and batches of 2-8 warmed up
 ```
 
-About 15 % less time per photo for EoMT-L and 25 % for EoMT-S (batches of 8 at 644 px, bf16, RTX 3090), in the precision
-of before and with nothing to install. The compilation takes from 10 seconds to a minute, at the call and again in each
-process, so it is for a service or a large folder. TensorRT, next, gains more.
+About 27 % less time per photo, for EoMT-L and for EoMT-S (22 % and 26 % in batches of 8; 644 px, RTX 3090), with outputs
+as close to float32's as those of bf16, which is what runs without it. The compilation takes from 20 seconds to a minute, at
+the call and again in each process, so it is for a service or a large folder. The copy sits on the GPU beside the model
+(EoMT-L: 2.2 GB against 1.4). TensorRT, next, gains more.
 
 **TensorRT** is the fastest, with `pip install "attr-eomt[tensorrt]"` (its 2.N goes with torch 2.N).
 

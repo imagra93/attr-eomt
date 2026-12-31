@@ -211,25 +211,32 @@ def test_save_in_bf16_halves_the_weights_and_keeps_what_the_checkpoint_records(t
     assert torch.allclose(back.state_dict()["eomt.class_predictor.weight"], w, rtol=1e-2, atol=1e-3)
 
 
-def test_compile_with_torch_builds_the_passes_a_use_makes_and_uncompile_takes_it_back(tmp_path, monkeypatch, capsys):
-    """``compile("torch")``: the same predictions through torch.compile (here its CPU graph capture alone), a warm-up on
-    the inputs asked for, plain PyTorch again after ``uncompile`` and where nothing can be compiled."""
-    from eomt import api
+def test_compile_with_torch_runs_a_lighter_copy_and_uncompile_takes_it_back(tmp_path, monkeypatch, capsys):
+    """``compile("torch")``: the same predictions from a copy with fewer operations, through torch.compile (here its CPU graph
+    capture alone), a warm-up on the inputs asked for; the model itself untouched, and plain PyTorch again after
+    ``uncompile`` or where the copy strays."""
+    from eomt.engine import fast
 
     torch.manual_seed(0)
-    m = EoMT("s", pretrained=False, nc=3, imgsz=112, device="cpu", fpn_scales=(2.0, 1.0, 0.5),
+    m = EoMT("s", pretrained=False, nc=3, imgsz=112, device="cpu", fpn_scales=(2.0, 1.0, 0.5), xview={"max_views": 3},
              detail_branch={"width": 16, "fine": True, "upscale": True, "deform": True})
     m.model.rect = True
-    x = torch.randn(3, 3, 84, 112)
-    built = []
+    for p in m.model.parameters():  # no module left at the zeros it starts from: each one counts
+        p.data += 0.02 * torch.randn_like(p)
+    x, sets = torch.randn(3, 3, 84, 112), {"set_ids": torch.tensor([0, 0, 1])}
+    built, state = [], {k: v.clone() for k, v in m.model.state_dict().items()}
     real = torch.compile
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: built.append(fn) or real(fn, **{**kw, "backend": "eager"}))
+
+    def close(a, b):
+        for k in ("class_queries_logits", "masks_queries_logits", "query_embed", "photo_embed"):
+            torch.testing.assert_close(a[k], b[k], atol=1e-3, rtol=1e-3)
+
     with torch.no_grad():
-        before = m.model(x)
+        before, together = m.model(x), m.model(x, **sets)
         report = m.compile("torch", batch=4)
-        compiled = m.model(x)
         n = len(built)
-        assert n > len(m.model.eomt.layers) and all(b._compiled_call_impl is not None for b in m.model.eomt.layers)
+        assert n > len(m.model.eomt.layers) and report["gap"] < 1e-3
         # the graphs are those of a photo as predict gives it, in every shape: the first ones build none (the blocks that
         # read the pixels, those of the detail branch, have the strides of their input in their graphs)
         graphs = torch._dynamo.utils.counters["stats"]
@@ -241,14 +248,20 @@ def test_compile_with_torch_builds_the_passes_a_use_makes_and_uncompile_takes_it
         assert graphs["unique_graphs"] == ready > 0
         # one photo, and the largest and smallest batch, in each shape of a model of rectangular inputs
         assert report["passes"] == [(b, *hw) for bs in ((1,), (4, 2)) for hw in ((84, 112), (112, 84), (112, 112)) for b in bs]
-        m.uncompile()
+        close(m.model(x), before)
+        close(m.model(x, trunk=m.model.eomt.encode_trunk(x), **sets), together)
         assert all(b._compiled_call_impl is None for b in m.model.modules())
-        after = m.model(x)
-    for k in ("class_queries_logits", "masks_queries_logits"):
-        torch.testing.assert_close(compiled[k], before[k])
-        assert torch.equal(after[k], before[k])
-    monkeypatch.setattr(api, "compile_error", lambda dev: "RuntimeError: no Triton here")
-    assert m.compile("torch") == {"passes": [], "build_s": 0.0} and "no Triton here" in capsys.readouterr().out
-    assert len(built) == n and all(b._compiled_call_impl is None for b in m.model.modules())
+        assert all(torch.equal(v, state[k]) for k, v in m.model.state_dict().items())  # what is saved is the model
+    assert m.model.train()(x)["class_queries_logits"].requires_grad  # and what trains
+    m.model.eval()
+    monkeypatch.setattr(fast, "compile_error", lambda dev: "RuntimeError: no Triton here")
+    with torch.no_grad():
+        m.uncompile()
+        assert torch.equal(m.model(x)["masks_queries_logits"], before["masks_queries_logits"])
+        assert m.compile("torch")["passes"] and "no Triton here" in capsys.readouterr().out
+        close(m.model(x), before)
+        assert len(built) == n and "forward" in m.model.__dict__
+        monkeypatch.setattr(fast, "MAX_GAP", -1.0)
+        assert m.compile("torch")["passes"] == [] and "forward" not in m.model.__dict__  # it strays: as before
     with pytest.raises(ValueError, match="backend"):
         m.compile("onnx")

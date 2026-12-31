@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.4.0 (unreleased)
+
+Faster inference, from the checkpoints there are.
+
+- **`EoMT.compile("torch")` gains twice as much**: a copy of the model for inference, whole in float16 on a GPU, in place of
+  autocast's bf16 (which casts the weights again at every pass and leaves the norms and the sums in float32), with the layer scales
+  inside the layers before them, the three projections of each attention in one product and the positions computed once per input
+  shape; then `torch.compile`, as before. L 27 % less time per photo and 22 % in batches of 8, S 26 % and 26 % (644 px,
+  RTX 3090; about 15 % for L before).
+  - Its outputs are as far from float32's as those of bf16. The copy is checked on a seeded probe first, as a TensorRT engine is,
+    and not used if it strays; `compile` returns the gaps.
+  - The model itself stays as it was, beside the copy: more GPU memory (L: 2.2 GB against 1.4).
+
 ## 3.3.0 (2026-12-27)
 
 New training defaults and options (each with its switch; a checkpoint from before them loads, predicts and resumes as
