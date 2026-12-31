@@ -9,7 +9,7 @@ import pytest
 import torch
 
 pytest.importorskip("onnxscript")
-pytest.importorskip("onnxruntime")
+ort = pytest.importorskip("onnxruntime")
 import onnx  # noqa: E402
 
 from eomt import build_model  # noqa: E402
@@ -29,6 +29,10 @@ def _model(**kw):
         p.data += 0.02 * torch.randn_like(p)
     m.rect = True
     return m
+
+
+def _ops(path) -> set[str]:
+    return {n.op_type for n in onnx.load(path, load_external_data=False).graph.node}
 
 
 def test_a_slimmed_model_in_two_shapes_that_share_their_weights(tmp_path):
@@ -61,8 +65,12 @@ def test_boxes_and_a_graph_that_strays(tmp_path):
     m = _model(family="detect", box_maps=True)
     rep = export(m, tmp_path / "boxes", shapes=[(112, 112)], max_det=10)
     assert len(rep["graphs"]) == 1 and set(rep["graphs"][0]["gaps"]) == {"query", "scores", "boxes", "attr_grade", "attr_size"}
-    ops = {n.op_type for n in onnx.load(rep["graphs"][0]["path"], load_external_data=False).graph.node}
-    assert not ops & {"ArgMax", "GatherElements"}  # a phone's GPU leaves the arithmetic of their indices to the CPU
+    # a phone's GPU leaves the arithmetic of the first two's indices to the CPU, and takes four times as long for the third
+    assert not _ops(rep["graphs"][0]["path"]) & {"ArgMax", "GatherElements", "Einsum"}
+    run = ort.SessionOptions()
+    run.optimized_model_filepath = str(tmp_path / "run.onnx")
+    ort.InferenceSession(rep["graphs"][0]["path"], run)
+    assert "Erf" not in _ops(run.optimized_model_filepath)  # each GELU runs as one operation
     rep = export(m, tmp_path / "none", shapes=[(112, 112)], max_det=10, dtype="fp16", max_gap=1e-9)
     assert not rep["graphs"] and len(rep["refused"]) == 1 and not list((tmp_path / "none").iterdir())  # nothing is left
 

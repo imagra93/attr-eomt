@@ -17,6 +17,7 @@ PyTorch. What a program needs besides (classes, attributes, normalisation, thres
 from __future__ import annotations
 
 import json
+import math
 import warnings
 from pathlib import Path
 
@@ -110,6 +111,14 @@ class Graph(torch.nn.Module):
             on = (inside > 0.5).float()
             return prob * ((inside * on).sum((1, 2)) / (on.sum((1, 2)) + 1e-6))[:, None]
         return prob
+
+
+def _gelu(x, approximate: str = "none"):
+    """GELU with its products in the order in which ONNX Runtime runs the five operations as one."""
+    from onnxscript import opset18 as op
+
+    root, one, half = (op.CastLike(v, x) for v in (math.sqrt(2), 1.0, 0.5))
+    return op.Mul(op.Mul(x, op.Add(op.Erf(op.Div(x, root)), one)), half)
 
 
 def gaps(ref: dict, out: dict) -> dict[str, float]:
@@ -235,7 +244,8 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             program = torch.onnx.export(graph, (probe,), dynamo=True, opset_version=opset, input_names=["image"],
-                                        output_names=graph.names, verbose=False)
+                                        output_names=graph.names, verbose=False,
+                                        custom_translation_table={torch.ops.aten.gelu.default: _gelu})
         program.model.metadata_props["eomt"] = json.dumps(metadata(model, hw, top=top, score=score, dtype=dtype))
         weights.take(program.model.graph)
         path = folder / f"{hw[1]}x{hw[0]}.onnx"

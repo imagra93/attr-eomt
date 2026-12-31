@@ -390,6 +390,12 @@ def _resize(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
     return F.interpolate(x, size=tuple(size), mode="bilinear", align_corners=False)
 
 
+def _maps(queries: torch.Tensor, feats: torch.Tensor) -> torch.Tensor:
+    """Each query's product with the features ``(B, C, h, w)`` of every cell: ``(B, Q, h, w)``. Of matrices, and not an einsum,
+    which gives the same bits: a browser takes four times as long for one."""
+    return (queries @ feats.flatten(2)).unflatten(-1, feats.shape[-2:])
+
+
 class DetailBranch(nn.Module):
     """Pixels the ViT only sees through its patches: a small CNN on the normalized image, at stride 2 and 4.
 
@@ -461,11 +467,11 @@ class DetailBranch(nn.Module):
         """Mask logits ``(B, Q, h, w)`` plus each query's readout of the stride-4 features; for the ``final`` mask
         with ``upscale``, one more step: x2 bilinear plus the readout of the stride-2 features."""
         feats = _resize(detail["mask"], mask_logits.shape[-2:])
-        mask_logits = mask_logits + torch.einsum("bqc, bchw -> bqhw", self.q4(mask_embed), feats)
+        mask_logits = mask_logits + _maps(self.q4(mask_embed), feats)
         if final and self.q2 is not None:
             fine = detail["mask2"]
             mask_logits = _resize(mask_logits, fine.shape[-2:])
-            mask_logits = mask_logits + torch.einsum("bqc, bchw -> bqhw", self.q2(mask_embed), fine)
+            mask_logits = mask_logits + _maps(self.q2(mask_embed), fine)
         return mask_logits
 
 
@@ -1081,7 +1087,7 @@ class EoMTEncoder(nn.Module):
 
         query_tokens = self.mask_head(query_tokens)
         prefix_tokens = self.upscale_block(prefix_tokens, steps=upscale_steps)
-        mask_logits = torch.einsum("bqc, bchw -> bqhw", query_tokens, prefix_tokens)
+        mask_logits = _maps(query_tokens, prefix_tokens)
         if detail is not None and self.detail_branch is not None:
             mask_logits = self.detail_branch.refine(mask_logits, query_tokens, detail, final=upscale_steps is None)
         return mask_logits
