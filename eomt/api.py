@@ -477,7 +477,8 @@ class EoMT:
         Each engine is checked against PyTorch first, its class logits within ``max_gap`` of their largest magnitude
         and its masks within ``max_mask_gap`` of their mean one (:data:`eomt.engine.tensorrt.MAX_GAP` and
         ``MAX_MASK_GAP`` by default, with which a detector's boxes may stray 0.6 px of 644); one that strays is not
-        used. Anything no engine takes runs in PyTorch as before, with a warning the first time. Engines are kept on
+        used. One in INT8 is checked against a copy with the same rounding, and how far that copy is from the model is in the
+        report (``"int8"``). Anything no engine takes runs in PyTorch as before, with a warning the first time. Engines are kept on
         disk (``cache_dir``, default ``$EOMT_TENSORRT_CACHE`` or ``~/.cache/attr-eomt/tensorrt``, about the float16
         weights' size each): compiling the same model again loads them in seconds. Needs a CUDA device and ``pip install
         "attr-eomt[tensorrt]"`` (torch-tensorrt matching your torch). Returns the report of
@@ -537,10 +538,11 @@ class EoMT:
         it adds, in a minute: the same model, with nothing out."""
         from .engine.slim import slim
 
-        less = slim(self.model, self._photos(data), faster=faster, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed,
-                    **cuts)
-        save_checkpoint(checkpoint_of(less), save)
-        LOG.info(f"[slim] {save}")
+        if Path(save).is_dir():
+            raise ValueError(f"save={save}: a folder; the file to write, such as {Path(save) / 'fast.pt'}")
+        Path(save).parent.mkdir(parents=True, exist_ok=True)  # now, not after the healing
+        slim(self.model, self._photos(data), faster=faster, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed, save=save,
+             **cuts)
         return EoMT(save, device=self.device, tensorrt=False)
 
     def _photos(self, data):

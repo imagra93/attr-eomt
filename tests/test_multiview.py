@@ -360,6 +360,9 @@ def test_trunk_cross_view_starts_as_the_identity_and_the_trunk_splits_below_it(t
     plain = build_model("s", nc=2, imgsz=112, xview={"max_views": 3}, matcher={}).eval()
     assert plain.eomt.xview_trunk is None and plain.eomt.trunk_split == 8
     plain.load_state_dict({k: v for k, v in m.state_dict().items() if not k.startswith("eomt.xview_trunk.")})
+    slim = build_model("s", nc=2, imgsz=112, xview={"trunk": 2}, arch={"layers": [1536] * 6 + [0] + [1536] * 4})
+    slim.init_xview()  # a bridge right below the queries, which has no attention: that of the block before it
+    assert torch.equal(slim.eomt.xview_trunk["6"].attention.q_proj.weight, slim.eomt.layers[5].attention.q_proj.weight)
     x = torch.randn(3, 3, 112, 112)
     one_set = torch.zeros(3, dtype=torch.long)
     with torch.no_grad():

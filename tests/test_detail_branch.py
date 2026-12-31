@@ -15,7 +15,8 @@ from PIL import Image
 from eomt import EoMT, build_model
 from eomt.data import CocoInstanceSeg
 from eomt.data.transforms import AugConfig, TrainAugment
-from eomt.serialization import load_model, save_checkpoint, wrap_checkpoint
+from eomt.engine.slim import cut
+from eomt.serialization import checkpoint_of, load_model, save_checkpoint, wrap_checkpoint
 
 IMGSZ, NC = 112, 3
 FPN = (2.0, 1.0, 0.5)
@@ -211,6 +212,11 @@ def test_the_branch_is_on_by_default_where_it_fits_and_a_warm_start_keeps_a_chec
     assert kept.detail_cfg == {**full, "width": 16}
     _warm(tmp_path, img_dir, jf, added, "dropped", detail_width=0)
     assert load_model(tmp_path / "runs" / "dropped" / "weights" / "last.pt", device="cpu").detail_cfg is None
+    slim = tmp_path / "slim.pt"  # one that slimming took the branch out of stays without it
+    save_checkpoint(checkpoint_of(cut(load_model(added, device="cpu"), detail_branch=False)), slim)
+    _warm(tmp_path, img_dir, jf, slim, "slim")
+    slim = load_model(tmp_path / "runs" / "slim" / "weights" / "last.pt", device="cpu")
+    assert slim.detail_cfg is None and slim.arch == {"detail_branch": False}
 
 
 # ----------------------------------------------------------------------------------------- close-ups of small ones

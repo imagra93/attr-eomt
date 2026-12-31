@@ -36,10 +36,12 @@ def test_freeze_blocks_never_moves_the_frozen_blocks(tmp_path):
 
 def test_freeze_blocks_default():
     """Unset: 8 on a ViT-L, none on S / B or for a multi-view post-training; a resume keeps its run's (none for a run
-    from before the option), so its optimizer state still fits."""
+    from before the option), so its optimizer state still fits. A slimmed model, the same share of the blocks it has left."""
     from eomt.engine.train import _default_freeze_blocks as default
 
     assert [default(s, False, None) for s in ("l", "b", "s")] == [8, 0, 0]
     assert default("l", True, None) == 0
     assert default("l", False, {"run_config": {"optim": {"lr0": 1e-4}}}) == 0
     assert default("l", False, {"run_config": {"optim": {"freeze_blocks": 12}}}) == 12
+    assert [default("l", False, None, {"layers": [4096] * n}) for n in (24, 21, 11)] == [8, 6, 2]
+    assert default("l", False, None, {"fpn_blocks": [0, 3]}) == 8

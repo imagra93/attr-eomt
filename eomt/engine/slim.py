@@ -27,7 +27,7 @@ from ..config import INFERENCE_DEFAULTS
 from ..data.coco import init_worker
 from ..model import DEFORM_HEADS, Bridge, _resize
 from ..preprocess import open_image, preprocess_numpy, rect_canvas
-from ..serialization import checkpoint_of, model_of
+from ..serialization import checkpoint_of, model_of, save_checkpoint
 from .batches import Batches
 from .fast import fused
 from .int8 import measure
@@ -90,9 +90,19 @@ class Photos(Dataset):
             part.files, part.canvas = ([x for i, x in enumerate(xs) if (i in some) == inside] for xs in (self.files, self.canvas))
         return parts
 
+    def image(self, file: Path) -> Image.Image:
+        """The photo; or a blank one, from which nothing is learned, if the file is cut short: one in thousands ends nothing."""
+        try:
+            return open_image(file)
+        except OSError as e:
+            if e.errno:  # the disk's error, not the file's
+                raise
+            LOG.warning(f"[slim] a photo cannot be read ({type(e).__name__}): a blank one in its place")
+            return Image.new("RGB", (self.imgsz, self.imgsz))
+
     def __getitem__(self, key: tuple[int, int, int]) -> torch.Tensor:
         i, (mean, std) = key[1], self.norm
-        x, _ = preprocess_numpy(open_image(self.files[i]), self.imgsz, letterbox=self.letterbox, mean=mean, std=std)
+        x, _ = preprocess_numpy(self.image(self.files[i]), self.imgsz, letterbox=self.letterbox, mean=mean, std=std)
         h, w = self.canvas[i]
         return torch.from_numpy(x[:, :h, :w].copy())
 
@@ -134,7 +144,7 @@ class _Fit:
         self.n = 0
 
     def add(self, z: torch.Tensor, y: torch.Tensor) -> None:
-        z, y = z.float().flatten(0, -2), y.float().flatten(0, -2)
+        z, y = (t.float().flatten(0, -2) for t in ((z.cpu(), y.cpu()) if z.is_mps else (z, y)))  # no float64 on an Apple GPU
         if not self.n:
             self.z0, self.scale, self.y0 = z.mean(0), z.std(0).clamp(min=1e-6), y.mean(0)
             self.zz = self.yz = self.z = self.y = 0.0
@@ -316,6 +326,8 @@ def cut(model: torch.nn.Module, photos=None, *, blocks=(), mlp: float = 1.0, fpn
         arch["fpn_blocks"] = sorted(set(fpn_blocks))
     if detail_branch is not None and model.detail_cfg:
         ckpt["detail_branch"] = {**model.detail_cfg, **(detail_branch or {})} if detail_branch is not False else None
+        if detail_branch is False:
+            arch["detail_branch"] = False
     if fpn_scales is not None:
         _levels(ckpt, fpn_scales)
     for key in ("metrics", "best_metric", "best_key", "epoch", "selection", "int8"):  # those of the whole model
@@ -341,6 +353,8 @@ def _ms(model, photos: Photos) -> float:
         fast(x)
         if gpu:
             torch.cuda.synchronize(dev)
+        elif dev.type == "mps":
+            torch.mps.synchronize()
         times.append(1e3 * (time.perf_counter() - started))
     return min(times) / len(x)
 
@@ -361,7 +375,7 @@ def scan(model: torch.nn.Module, photos, *, sample: int = 48, workers: int = 8, 
     options += [{"fpn_scales": sorted(model.fpn_scales, reverse=True)[1:]}] if len(model.fpn_scales or ()) > 1 else []
     options += [{"mlp": 0.75}, {"mlp": 0.5}]
     if not (model.xview_cfg or {}).get("trunk"):
-        options += [{"blocks": 1}, {"blocks": 2}, {"blocks": 4}]
+        options += [{"blocks": n} for n in (1, 2, 4) if n < model.config.num_hidden_layers - model.config.num_blocks]
     parts = []
     for kw in options:
         less = cut(model, photos, workers=workers, seed=seed, **kw)
@@ -448,7 +462,7 @@ def healing_loss(teacher, model, t: dict, s: dict) -> dict[str, torch.Tensor]:
     out = {"class": (_kl(t["class_queries_logits"], s["class_queries_logits"]) * (there + 0.1)).sum() / (there + 0.1).sum()}
     if "masks_queries_logits" in t:  # a detect model's maps too
         tm, sm = (x["masks_queries_logits"][b, q].float() for x in (t, s))
-        sm = _resize(sm[None], tm.shape[-2:])[0]  # half the teacher's side without the detail branch's last step
+        sm = _resize(sm[:, None], tm.shape[-2:])[:, 0]  # half the teacher's side without the detail branch's last step
         out["mask"] = (_bce(tm, sm).mean((1, 2)) * w).sum() / n
         on, own = tm > 0, sm > 0
         alike = (on & own).sum((1, 2)) > 0.5 * (on | own).sum((1, 2))
@@ -546,7 +560,7 @@ def agreement(whole: torch.nn.Module, model: torch.nn.Module, photos: Photos) ->
     dev, seen, by = next(model.parameters()).device, collections.Counter(), collections.defaultdict(list)
     kw = {"device": dev, "imgsz": whole.image_size, **INFERENCE_DEFAULTS, **(getattr(whole, "inference", None) or {})}
     for file in photos.files:
-        image = open_image(file)
+        image = photos.image(file)
         size = tuple(max(1, round(side * whole.image_size / max(image.size))) for side in image.size)
         a, b = (predict_batch(m, [image], sizes=[size], **kw)[0] for m in (whole, model))
         iou = _shape_iou(*(r.get("masks", r["boxes"]) for r in (a, b)))
@@ -564,9 +578,10 @@ def agreement(whole: torch.nn.Module, model: torch.nn.Module, photos: Photos) ->
 
 
 def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: int = 1500, batch: int = 4, lr: float = 1e-5,
-         workers: int = 8, seed: int = 0, **cuts) -> torch.nn.Module:
+         workers: int = 8, seed: int = 0, save=None, **cuts) -> torch.nn.Module:
     """:meth:`eomt.EoMT.slim` on a built model: :func:`scan` and :func:`choose`, or what ``cuts`` say; :func:`cut`;
-    :func:`heal`; and :func:`agreement` on 200 photos (or a fifth of them, of fewer than 1,000) that the healing did not see."""
+    :func:`heal`; the checkpoint, written to ``save``; and :func:`agreement` on 200 photos (or a fifth of them, of fewer than
+    1,000) that the healing did not see."""
     if faster is not None and cuts:
         raise ValueError(f"slim: how much faster (faster={faster}) or what goes ({', '.join(cuts)}), not both")
     if not 0 <= (faster or 0) < 1:
@@ -586,6 +601,9 @@ def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: 
         heal(less, model, photos, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed)
     dev = next(less.parameters()).device
     less.meta["int8"] = measure(less, photos.sample(240, "cpu", seed=seed, workers=workers), _amp(dev))
+    if save:
+        save_checkpoint(checkpoint_of(less), save)
+        LOG.info(f"[slim] {save}")
     if len(held):
         same = agreement(model, less, held)
         LOG.info(f"[slim] {len(held)} other photos: it finds {100 * same.pop('found'):.1f} % of the objects that the whole model "

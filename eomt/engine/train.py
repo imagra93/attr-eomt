@@ -439,12 +439,19 @@ def _llrd_scale(name: str, num_layers: int, llrd: float) -> float:
     return 1.0
 
 
-def _default_freeze_blocks(size: str, multiview: bool, resume_ckpt: dict | None) -> int:
+def _blocks_below(size: str, arch: dict | None = None) -> int:
+    """The ViT blocks (and bridges) below the queries of a model of ``size`` (``arch``: slimmed)."""
+    full, layers = EOMT_CONFIGS[size], (arch or {}).get("layers")
+    return (len(layers) if layers else full.num_hidden_layers) - full.num_blocks
+
+
+def _default_freeze_blocks(size: str, multiview: bool, resume_ckpt: dict | None, arch: dict | None = None) -> int:
     """``optim.freeze_blocks`` left unset: a resume keeps its run's (its optimizer state holds exactly the parameters
-    that trained; a run from before the option froze none), a multi-view post-training 0, else the size's default."""
+    that trained; a run from before the option froze none), a multi-view post-training 0, else the size's default, or
+    the same share of the blocks of a slimmed model."""
     if resume_ckpt is not None:
         return int(((resume_ckpt.get("run_config") or {}).get("optim") or {}).get("freeze_blocks") or 0)
-    return 0 if multiview else DEFAULT_FREEZE_BLOCKS.get(size, 0)
+    return 0 if multiview else DEFAULT_FREEZE_BLOCKS.get(size, 0) * _blocks_below(size, arch) // _blocks_below(size)
 
 
 def _adamw(groups: list[dict], lr: float, weight_decay: float) -> torch.optim.AdamW:
@@ -964,8 +971,7 @@ def _check_sizes(patch: int, imgsz: int, val_imgsz: int | None, imgsz_mix: dict 
 def _check_freeze_blocks(n: int | None, size: str, multiview: bool, arch: dict | None = None) -> None:
     """Raise unless a model of ``size`` (``arch``: slimmed) can train with its first ``n`` blocks frozen
     (``optim.freeze_blocks``)."""
-    full, layers = EOMT_CONFIGS[size], (arch or {}).get("layers")
-    below = (len(layers) if layers else full.num_hidden_layers) - full.num_blocks
+    below = _blocks_below(size, arch)
     if n and (multiview or not 0 < n <= below):
         raise ValueError(f"optim.freeze_blocks={n}: 1 to {below} (the blocks below the queries), and not with multiview "
                          "(its `trainable` groups choose what trains)")
@@ -1303,8 +1309,9 @@ def train(
         if not (warm and mcfg.num_upscale_blocks is not None):
             num_upscale_blocks = src.get("num_upscale_blocks")
         # the checkpoint's detail branch stays, except on a warm start from one without it (the model section's is
-        # added) or with the branch set off (0): a resume and a multi-view post-training keep their checkpoint's
-        if not warm or (src.get("detail_branch") and mcfg.detail_width):
+        # added, unless slimming took it out) or with the branch set off (0): a resume and a multi-view post-training keep
+        # their checkpoint's
+        if not warm or (src.get("detail_branch") and mcfg.detail_width) or (arch or {}).get("detail_branch") is False:
             detail_branch, own_branch = src.get("detail_branch"), True
         box_maps = is_detect and (mcfg.box_maps if src["task"] == "instance" else bool(src.get("box_maps")))
         own_branch = own_branch or is_detect and not box_maps  # regressed boxes, as up to 3.2.0: no branch
@@ -1438,7 +1445,7 @@ def train(
             matcher_cfg = _matcher_config(src.get("matcher"), mv.match_rel_pos)
 
     if ocfg.freeze_blocks is None:
-        ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt)
+        ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt, arch)
     _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None, arch)
 
     # --- the run, as args.yaml and every checkpoint's run_config record it

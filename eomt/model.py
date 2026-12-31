@@ -883,11 +883,12 @@ DEFAULT_XVIEW: dict = {"mode": "blocks", "patches": True, "pool": 2, "max_views"
 def check_arch(arch: dict | None, size: str) -> dict | None:
     """``arch``, what a slimmed model (:func:`eomt.engine.slim.cut`) has less of than its ``size``'s preset, saved in the
     checkpoint: ``layers``, the neurons of the MLP of each ViT block, 0 for a :class:`Bridge` in place of blocks;
-    ``fpn_blocks``, the query blocks that read the multi-scale bank. ``None``, or a key left out: all of them."""
+    ``fpn_blocks``, the query blocks that read the multi-scale bank; ``detail_branch``, ``False`` where the branch was taken out,
+    so that no training puts another in. ``None``, or a key left out: all of them."""
     if not arch:
         return None
-    full, arch = EOMT_CONFIGS[size], {k: list(v) for k, v in arch.items() if v is not None}
-    unknown = sorted(set(arch) - {"layers", "fpn_blocks"})
+    full, arch = EOMT_CONFIGS[size], {k: v and list(v) for k, v in arch.items() if v is not None}
+    unknown = sorted(set(arch) - {"layers", "fpn_blocks", "detail_branch"})
     if unknown:
         raise ValueError(f"arch: unknown key(s) {unknown} (written by a newer attr-eomt?)")
     layers, most = arch.get("layers"), 4 * full.hidden_size  # every size's MLP is 4 times as wide as its tokens
@@ -1640,9 +1641,10 @@ class EoMTModel(nn.Module):
             subs += [(f"eomt.xview.{i}.", sub, first + i) for i, sub in enumerate(enc.xview)]
         if enc.xview_trunk is not None:
             subs += [(f"eomt.xview_trunk.{i}.", sub, int(i)) for i, sub in enc.xview_trunk.items()]
+        blocks = [i for i, layer in enumerate(enc.layers) if not isinstance(layer, Bridge)]
         for prefix, sub, block in subs:
-            if not any(k.startswith(prefix) for k in loaded):
-                sub.init_from(enc.layers[block])
+            if not any(k.startswith(prefix) for k in loaded):  # after a bridge, which has no attention: the nearest block's
+                sub.init_from(enc.layers[min(blocks, key=lambda i: abs(i - block))])
 
     def forward(
         self,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -225,8 +227,10 @@ def test_compile_with_torch_runs_a_lighter_copy_and_uncompile_takes_it_back(tmp_
         p.data += 0.02 * torch.randn_like(p)
     x, sets = torch.randn(3, 3, 84, 112), {"set_ids": torch.tensor([0, 0, 1])}
     built, state = [], {k: v.clone() for k, v in m.model.state_dict().items()}
+    copies, fused = [], fast.fused
+    monkeypatch.setattr(fast, "fused", lambda net: (copies.append(weakref.ref((got := fused(net)).eomt.layers[0])), got)[1])
     real = torch.compile
-    monkeypatch.setattr(torch, "compile", lambda fn, **kw: built.append(fn) or real(fn, **{**kw, "backend": "eager"}))
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: built.append(1) or real(fn, **{**kw, "backend": "eager"}))
 
     def close(a, b):
         for k in ("class_queries_logits", "masks_queries_logits", "query_embed", "photo_embed"):
@@ -255,8 +259,11 @@ def test_compile_with_torch_runs_a_lighter_copy_and_uncompile_takes_it_back(tmp_
     assert m.model.train()(x)["class_queries_logits"].requires_grad  # and what trains
     m.model.eval()
     monkeypatch.setattr(fast, "compile_error", lambda dev: "RuntimeError: no Triton here")
+    gc.disable()
+    m.uncompile()
+    gc.enable()
+    assert copies[0]() is None  # the copy goes at once, with its memory
     with torch.no_grad():
-        m.uncompile()
         assert torch.equal(m.model(x)["masks_queries_logits"], before["masks_queries_logits"])
         assert m.compile("torch")["passes"] and "no Triton here" in capsys.readouterr().out
         close(m.model(x), before)

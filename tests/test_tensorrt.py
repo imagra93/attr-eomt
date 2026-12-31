@@ -277,7 +277,7 @@ def test_an_int8_engine_is_built_once_the_float16_one_is_right(fake, tmp_path, m
     net, rounded = Tiny(), Tiny()
     net.meta = {"int8": {"0.qkv": (torch.ones(trt.INT8_FROM),)}}
     rounded.forward = lambda x, **kw: {**Tiny.forward(rounded, x),
-                                       "class_queries_logits": torch.full((len(x), 4, 3), 15.0, dtype=x.dtype)}
+                                       "class_queries_logits": torch.full((len(x), 4, 3), 14.0, dtype=x.dtype)}
     monkeypatch.setattr(trt, "_low", lambda model, int8: rounded if int8 else copy.deepcopy(model).half())
     state["shift"] = 2.0  # wrong, but nearer to the INT8 copy than INT8 is to the model
     report = install(net, [EngineShape(64)], cache_dir=tmp_path)
@@ -285,10 +285,17 @@ def test_an_int8_engine_is_built_once_the_float16_one_is_right(fake, tmp_path, m
     assert not list(tmp_path.rglob("*.pt2"))
     state["shift"] = 0.05
     report = install(net, [EngineShape(64)], cache_dir=tmp_path)
-    assert report["engines"][0]["int8"]["gap"] == pytest.approx(0.5) and not report["refused"] and len(calls) == 3
+    assert report["engines"][0]["int8"]["gap"] == pytest.approx(0.4) and not report["refused"] and len(calls) == 3
     assert ["_int8" in f.name for f in tmp_path.rglob("*.pt2")] == [True]  # the other was only to check
     assert install(net, [EngineShape(64)], cache_dir=tmp_path)["engines"][0]["loaded"] and len(calls) == 3
     assert not install(net, [EngineShape(64)], cache_dir=tmp_path, int8=False)["engines"][0]["int8"] and len(calls) == 4
+    monkeypatch.setitem(trt.MAX_INT8_GAPS, "gap", 0.3)  # INT8 itself strays too much: in float16, and the next start knows
+    for loaded in (False, True):
+        report = install(net, [EngineShape(64)], cache_dir=tmp_path / "far")
+        assert [bool(e["int8"]) for e in report["refused"] + report["engines"]] == [True, False] and len(calls) == 7
+        assert report["engines"][0]["loaded"] is loaded and net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
+    monkeypatch.setitem(trt.MAX_INT8_GAPS, "gap", 0.5)  # with another limit, it is built
+    assert install(net, [EngineShape(64)], cache_dir=tmp_path / "far")["engines"][0]["int8"] and len(calls) == 9
 
 
 def test_the_dispatcher_takes_the_input_by_keyword_and_lets_the_model_go(fake, tmp_path):
@@ -382,6 +389,36 @@ def test_split_engines_serve_sets_of_any_size_through_one_trunk(monkeypatch, tmp
         assert net(torch.zeros(n, 3, 64, 64), set_ids=torch.zeros(n))["by"] == "split"
     assert net(torch.zeros(3, 3, 64, 64))["by"] == "split"  # three independent photos (a TTA pass)
     assert net(torch.zeros(5, 3, 64, 64), set_ids=torch.zeros(5))["by"] == "pytorch"
+
+
+def test_sets_run_in_float16_whole_where_one_of_their_int8_engines_strays(monkeypatch, tmp_path):
+    net, rounded, built = TinySplit(), TinySplit(), []
+    net.meta, rounded.low = {"int8": {"0.qkv": (torch.ones(trt.INT8_FROM),)}}, True
+
+    def compile(module, **kw):  # noqa: A001
+        kind = "INT8" if getattr(module.model, "low", False) else "float16"
+        built.append(kind)
+        if isinstance(module, trt._Trunk):
+            return lambda x: torch.zeros(x.shape[0], 5, 8, dtype=x.dtype)
+        off = 1.3 if kind == "INT8" and kw["inputs"][0]["max_shape"][0] == 4 else 1.0  # the sets of 4
+
+        def head(x, hidden):
+            out = Tiny().forward(x)
+            return {**out, "class_queries_logits": off * out["class_queries_logits"], "by": kind}
+        return head
+
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(
+        compile=compile, Input=lambda **kw: kw, __version__=torch.__version__))
+    monkeypatch.setattr(trt, "available", lambda device: (True, ""))
+    monkeypatch.setattr(trt, "_low", lambda model, int8: rounded if int8 else copy.deepcopy(model).half())
+    for int8 in (3, 0):  # a trunk and two heads; the next start knows
+        built.clear()
+        report = install(net, [trt.SplitShape(64, max_batch=4, opt_batch=4, set_sizes=(2, 4))], cache_dir=tmp_path)
+        assert [(e["shape"], bool(e["int8"])) for e in report["refused"]] == [("64px set of 4", True)]
+        assert [(e["shape"], bool(e["int8"])) for e in report["engines"]] == [("64px set of 2", False), ("64px set of 4", False)]
+        assert built.count("INT8") == int8
+        for n in (2, 4):
+            assert net(torch.zeros(n, 3, 64, 64), set_ids=torch.zeros(n))["by"] == "float16"
 
 
 def test_shapes_that_cannot_export_are_refused_early():

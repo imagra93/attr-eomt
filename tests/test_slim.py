@@ -14,7 +14,7 @@ from PIL import Image
 from eomt import EoMT, average_checkpoints, build_model, load_model, save_checkpoint
 from eomt.config import AuxHeadSpec
 from eomt.engine import slim as slimming
-from eomt.engine.slim import WEIGHTS, Photos, _alike, _answers, _far, _Fit, agreement, choose, cut, heal, scan
+from eomt.engine.slim import WEIGHTS, Photos, _alike, _answers, _far, _Fit, agreement, choose, cut, heal, healing_loss, scan
 from eomt.model import Bridge
 from eomt.serialization import checkpoint_of, format_summary, summarize_checkpoint
 
@@ -160,6 +160,43 @@ def test_blocks_and_neurons_out_and_the_rest_fitted(model, folder):
     assert again.arch["layers"] == [0, *slim.arch["layers"][1:]]
 
 
+def test_a_model_with_few_blocks_left_is_scanned(model, folder, clock):
+    few = cut(model, folder, blocks=[0, 1, 2, 3, 4], sample=8, workers=0)  # a bridge and three blocks below the queries
+    cuts = [p["cut"] for p in scan(few, folder, sample=4, workers=0)["parts"]]
+    assert [c for c in cuts if "blocks" in c] == [{"blocks": 1}, {"blocks": 2}]
+
+
+def test_photos_in_which_the_teacher_sees_nothing(model, photo):
+    less = cut(model, detail_branch=False)  # its masks are half the size
+    with torch.no_grad():
+        t, s = _answers(model, photo), _answers(less, photo)
+    assert t["masks_queries_logits"].shape[-1] == 2 * s["masks_queries_logits"].shape[-1]
+    t["class_queries_logits"][..., -1] += 100
+    parts = healing_loss(model, less, t, s)
+    assert parts["mask"] == parts["dice"] == parts["attributes"] == 0 and parts["class"] > 0
+
+
+def test_a_photo_cut_short_does_not_end_it_nor_does_what_comes_after(model, folder, tmp_path, monkeypatch):
+    for file in folder.iterdir():
+        Image.open(file).convert("RGB").save(tmp_path / f"{file.stem}.jpg")
+    broken = tmp_path / "03.jpg"
+    broken.write_bytes(broken.read_bytes()[:2000])
+    photos = Photos(tmp_path, model)
+    assert photos[0, 3, 0].unique().numel() == 3 and photos[0, 4, 0].unique().numel() > 3  # black, each channel normalised
+    assert agreement(model, model, photos)["extra"] == 0
+    monkeypatch.setattr(slimming, "agreement", lambda *a: 1 / 0)
+    save_checkpoint(checkpoint_of(model), tmp_path / "whole.pt")
+    whole = EoMT(tmp_path / "whole.pt", device="cpu")
+    with pytest.raises(ZeroDivisionError):
+        whole.slim(tmp_path, save=tmp_path / "fast.pt", fpn_blocks=[3], steps=2, batch=2, workers=0)
+    assert load_model(tmp_path / "fast.pt", device="cpu").arch == {"fpn_blocks": [3]}  # the healing is not lost
+    with pytest.raises(ValueError, match="a folder"):
+        whole.slim(tmp_path, save=tmp_path, fpn_blocks=[3])
+    broken.unlink()
+    with pytest.raises(FileNotFoundError):  # a disk that is gone does end it
+        photos[0, 3, 0]
+
+
 def test_healing_brings_it_nearer_and_leaves_the_teacher(model, folder):
     slim = cut(model, folder, blocks=[2, 3, 6], workers=0)
     for i, p in enumerate(slim.eomt.layers[2:].parameters()):  # an untrained model hardly uses its blocks: a cut that does hurt
@@ -190,7 +227,8 @@ def test_a_checkpoint_keeps_what_was_cut(model, photo, folder, tmp_path):
     save_checkpoint(checkpoint_of(slim), a)
     again = load_model(a, device="cpu")
     assert again.arch == slim.arch and same(answers(again, photo), answers(slim, photo))
-    assert "slimmed: 11 ViT blocks and 1 bridge, MLPs of 1536, bank in query blocks 3" in format_summary(summarize_checkpoint(a))
+    assert ("slimmed: 11 ViT blocks and 1 bridge, MLPs of 1536, bank in query blocks 3, no detail branch"
+            in format_summary(summarize_checkpoint(a)))
     assert average_checkpoints([a, a])["arch"] == slim.arch
     save_checkpoint(checkpoint_of(model), b)
     with pytest.raises(ValueError, match="differ in arch"):

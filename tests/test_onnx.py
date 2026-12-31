@@ -64,13 +64,18 @@ def test_a_slimmed_model_in_two_shapes_that_share_their_weights(tmp_path):
 def test_boxes_and_a_graph_that_strays(tmp_path):
     m = _model(family="detect", box_maps=True)
     rep = export(m, tmp_path / "boxes", shapes=[(112, 112)], max_det=10)
+    graph = rep["graphs"][0]["path"]
     assert len(rep["graphs"]) == 1 and set(rep["graphs"][0]["gaps"]) == {"query", "scores", "boxes", "attr_grade", "attr_size"}
     # a phone's GPU leaves the arithmetic of the first two's indices to the CPU, and takes four times as long for the third
-    assert not _ops(rep["graphs"][0]["path"]) & {"ArgMax", "GatherElements", "Einsum"}
+    assert not _ops(graph) & {"ArgMax", "GatherElements", "Einsum"}
     run = ort.SessionOptions()
     run.optimized_model_filepath = str(tmp_path / "run.onnx")
-    ort.InferenceSession(rep["graphs"][0]["path"], run)
+    ort.InferenceSession(graph, run)
     assert "Erf" not in _ops(run.optimized_model_filepath)  # each GELU runs as one operation
+    with pytest.raises(ValueError, match="112x112.onnx"):  # which reads the weights.bin that this export would write
+        export(m, tmp_path / "boxes", shapes=[(84, 112)], max_det=10)
+    session(graph)
+    assert len(export(m, tmp_path / "boxes", shapes=[(112, 112)], max_det=5)["graphs"]) == 1  # the same shapes, again
     rep = export(m, tmp_path / "none", shapes=[(112, 112)], max_det=10, dtype="fp16", max_gap=1e-9)
     assert not rep["graphs"] and len(rep["refused"]) == 1 and not list((tmp_path / "none").iterdir())  # nothing is left
 

@@ -31,9 +31,9 @@ from .fast import fused
 from .tensorrt import plan
 
 #: A graph whose outputs stray from PyTorch's on the probe by more than this is refused: a query's scores by their largest
-#: difference as a share of the best of them, the probabilities of its attributes by the largest one, its mask or box and its values
-#: by the mean one, as a share of their mean magnitude; and of all the queries the median one, as in noise a few see another thing
-#: for nothing. Right graphs measured up to 0.0002 in fp32 and 0.007 in fp16.
+#: difference as a share of the best of them, the probabilities of its attributes by the largest one, its mask or box and its
+#: values by the mean one, as a share of their mean magnitude; and of all the queries the median one, as in noise a few see another
+#: thing for nothing. Right graphs measured up to 0.0002 in fp32 and 0.007 in fp16.
 MAX_GAP = 0.02
 
 
@@ -215,7 +215,8 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
     the trained one): the square, or for a model of rectangular inputs also 4:3, 16:9 and 3:4. ``max_det`` and ``score`` are the
     checkpoint's by default: a photo with more objects than ``max_det`` loses the worst. ``dtype`` of the weights: ``"fp16"``, half
     the file, for a GPU (a browser also adds up in float16, and strays more: 1 object in 100); a CPU wants ``"fp32"``. ``opset``
-    18: the newest whose ``GridSample`` the browsers' WebGPU runs.
+    18: the newest whose ``GridSample`` the browsers' WebGPU runs. An export writes again the graphs that it finds of the same
+    shapes, and takes no folder with others, which read the ``weights.bin`` there.
 
     Returns ``{"graphs": [{"path", "shape", "gaps", "ops"}], "refused": [...], "weights": path, "mb"}``."""
     ok, why = available()
@@ -232,6 +233,12 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
     shapes = [tuple(s) for s in shapes] if shapes else [s.hw for size in sizes for s in plan(model, size)]
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    had = {p.name: p for p in folder.glob("*.onnx")} if (folder / "weights.bin").exists() else {}
+    if others := sorted(set(had) - {f"{w}x{h}.onnx" for h, w in shapes}):
+        raise ValueError(f"{folder} has the graphs of another export, which read its weights.bin ({', '.join(others)}): write "
+                         "this one to a folder of its own")
+    for path in had.values():
+        path.unlink()
     device, weights = next(model.parameters()).device, _Weights(folder / "weights.bin")
     report = {"graphs": [], "refused": [], "weights": str(weights.path)}
     for hw in shapes:

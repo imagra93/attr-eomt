@@ -569,6 +569,8 @@ def _slimmed(arch: dict) -> str:
                  "MLPs of " + " to ".join(str(w) for w in dict.fromkeys((widths[0], widths[-1])))]
     if arch.get("fpn_blocks"):
         said.append("bank in query blocks " + ", ".join(map(str, arch["fpn_blocks"])))
+    if arch.get("detail_branch") is False:
+        said.append("no detail branch")
     return "slimmed: " + ", ".join(said)
 
 

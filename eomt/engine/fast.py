@@ -64,9 +64,6 @@ def install(model: torch.nn.Module, shapes) -> dict:
     fast, dtype = fused(model), torch.float32
     if device.type == "cuda":  # a CPU has no kernels for it, or slower ones
         fast, dtype = fast.half(), torch.float16
-    e = fast.eomt
-    for part in filter(None, (e.embeddings, getattr(e, "bank", None))):  # once per input shape: they do not depend on the photo
-        part.positions = functools.lru_cache(maxsize=16)(part.positions)
     seed = torch.Generator().manual_seed(0)
     probe = torch.randn(1, 3, *shapes[0].hw, generator=seed).to(device)
     with torch.no_grad(), torch.autocast(device.type, enabled=False):
@@ -74,6 +71,9 @@ def install(model: torch.nn.Module, shapes) -> dict:
     if not _within(gaps, MAX_GAP, MAX_MASK_GAP):  # NaN: neither
         LOG.warning(f"[compile] the float16 copy strays from the model ({_rounded(gaps)}): the model runs as before")
         return {"passes": [], "build_s": 0.0, **_rounded(gaps)}
+    e = fast.eomt
+    for part in filter(None, (e.embeddings, getattr(e, "bank", None))):  # once per input shape: they do not depend on the photo
+        part.positions = functools.lru_cache(maxsize=16)(part.positions)
     error = compile_error(device)
     if error is None:
         fast.compile_blocks()

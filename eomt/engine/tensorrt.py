@@ -26,8 +26,10 @@ import atexit
 import collections
 import contextlib
 import copy
+import gc
 import hashlib
 import importlib
+import json
 import os
 import re
 import shutil
@@ -59,7 +61,10 @@ MAX_BOX_GAP = 1e-3
 #: float16's on the probe by more than this share of their mean magnitude, the largest over them, is refused too.
 #: Right engines measured 0.007-0.013 (models with four attribute heads, single-photo and multiview).
 MAX_OTHER_GAP = 0.05
-#: INT8 is the default from this width of the ViT's tokens on, a B's: an S takes as long in float16 (RTX 3090).
+#: How far INT8 itself may take the outputs on the probe, by the same measures: noise, on which it strays more than on photos.
+#: Right ones measured up to 0.26, 0.19 and 0.45.
+MAX_INT8_GAPS = {"gap": 0.5, "mask_gap": 0.5, "other_gap": 1.0}
+#: INT8 is the default from this width of the ViT's tokens on, a B's: an S gains 3 % (RTX 3090).
 INT8_FROM = 768
 #: The outputs an engine must give finite values for.
 _CHECKED = ("class_queries_logits", "masks_queries_logits", "pred_boxes")
@@ -147,8 +152,6 @@ def setting(value) -> dict | None:
         if text.lower() in _ON | _OFF:
             return {} if text.lower() in _ON else None
         if text.startswith("{"):
-            import json
-
             value = json.loads(text)
         else:
             pairs = [p for p in re.split(r"[,\s]+", text) if p]
@@ -367,6 +370,14 @@ def _file(cache_dir: Path, key: str | None, label: str) -> Path | None:
     return cache_dir / f"{label}-{hashlib.sha256(f'{key}:{label}'.encode()).hexdigest()[:16]}.pt2"
 
 
+def _strayed(path: Path | None, max_gap: float, max_mask_gap: float) -> dict | None:
+    """The gaps of the INT8 engine of ``path`` that strayed at an earlier start, which stay in its place (``.json``) so that it is
+    not built again at each one; None without them, or when they are within the limits now."""
+    mark = path and path.with_suffix(".json")
+    gaps = json.loads(mark.read_text()) if mark and mark.is_file() else None
+    return gaps if gaps and not _within(gaps, max_gap, max_mask_gap) else None
+
+
 def engine_gap(ref: dict, out: dict) -> float:
     """How far an engine's class logits are from the reference's, as a share of the reference's largest magnitude;
     NaN when any of the engine's class or mask logits is not finite."""
@@ -429,9 +440,11 @@ def _rounded(gaps: dict) -> dict:
 
 def _within(gaps: dict, max_gap: float, max_mask_gap: float) -> bool:
     """Whether an engine is as close to its PyTorch copy as it should: within the limits, or in INT8 within twice the distance
-    from that copy to the model. The smallest difference can round to another step, so a right engine may be about as far."""
+    from that copy to the model. The smallest difference can round to another step, so a right engine may be about as far. That
+    distance has its own limits, :data:`MAX_INT8_GAPS`."""
     limits, own = {"gap": max_gap, "mask_gap": max_mask_gap, "other_gap": MAX_OTHER_GAP}, gaps.get("int8", {})
-    return all(gaps[k] <= max(limit, 2 * own.get(k, 0.0)) for k, limit in limits.items())  # NaN: no
+    return all(gaps[k] <= max(limit, 2 * own.get(k, 0.0)) and own.get(k, 0.0) <= MAX_INT8_GAPS[k]
+               for k, limit in limits.items())  # NaN: no
 
 
 def _refusal(name, gaps: dict, max_gap: float, max_mask_gap: float) -> str:
@@ -484,12 +497,15 @@ def build(model: torch.nn.Module, shape: EngineShape, *, cache_dir, workspace_gb
     PyTorch. ``model`` itself is left as it was.
 
     How far INT8 itself takes the outputs would hide a wrong engine, so a new one is built in float16 first, where the
-    limits are strict: if that one strays, it is what comes back."""
+    limits are strict: if that one strays, it is what comes back. One in INT8 that strayed at an earlier start does not come back
+    (None): its gaps do (:func:`_strayed`)."""
     (lo, hi), opt = shape.batches, shape.opt
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     specs, path = [_spec(lo, opt, hi, 3, *shape.hw)], _file(
         cache_dir, key, f"{shape}".replace(" ", "_") + f"_opt{opt}" + "_int8" * int8)
+    if int8 and (gaps := _strayed(path, max_gap, max_mask_gap)):
+        return None, gaps, True
     if int8 and not (path and path.is_file()):
         right = build(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, max_gap=max_gap, max_mask_gap=max_mask_gap)
         if not _within(right[1], max_gap, max_mask_gap):
@@ -506,8 +522,11 @@ def build(model: torch.nn.Module, shape: EngineShape, *, cache_dir, workspace_gb
         exact = _exact(model, probe, one_set=shape.set_size is not None) if int8 else None
         engine, loaded = _compile(net, specs, cache_dir, workspace_gb, path)
         gaps = _gaps(ref, low(probe, trunk=engine(probe)) if shape.trunk else engine(probe), exact)
-    if _within(gaps, max_gap, max_mask_gap) and not loaded:
-        _keep(engine, specs, path)
+    if _within(gaps, max_gap, max_mask_gap):
+        if not loaded:
+            _keep(engine, specs, path)
+    elif int8 and path:
+        path.with_suffix(".json").write_text(json.dumps(gaps))
     return engine, gaps, loaded
 
 
@@ -627,6 +646,9 @@ def build_split(model: torch.nn.Module, shape: SplitShape, *, cache_dir, workspa
     jobs = ([(None, shape.head_batch)] if shape.head_batch else []) + [(k, k) for k in shape.set_sizes]
     trunk_path = _file(cache_dir, key, f"{s}px_trunk_x2-{hi}_opt{opt}{kind}")
     paths = {k: _file(cache_dir, key, (f"{s}px_head_set{k}" if k else f"{s}px_head_x2-{n}") + kind) for k, n in jobs}
+    names = {k: f"{s}px set of {k}" if k else f"{s}px x2-{n} (split)" for k, n in jobs}
+    if int8 and (off := [(names[k], gaps) for k, path in paths.items() if (gaps := _strayed(path, max_gap, max_mask_gap))]):
+        return {"side": s, "max_batch": hi, "trunk": None, "heads": [], "passed": [], "failed": off, "loaded": True}
     if int8 and not all(path and path.is_file() for path in (trunk_path, *paths.values())):
         right = build_split(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb, max_gap=max_gap,
                             max_mask_gap=max_mask_gap)
@@ -652,7 +674,7 @@ def build_split(model: torch.nn.Module, shape: SplitShape, *, cache_dir, workspa
             loaded = loaded and got
             x = probe[:n]
             gaps = _gaps(refs[k], head(x, trunk(x)), _exact(model, x, one_set=k is not None) if int8 else None)
-            name = f"{s}px set of {k}" if k else f"{s}px x2-{n} (split)"
+            name = names[k]
             if _within(gaps, max_gap, max_mask_gap):
                 heads.append((k, n, head, gaps))
                 passed.append((name, gaps))
@@ -661,6 +683,8 @@ def build_split(model: torch.nn.Module, shape: SplitShape, *, cache_dir, workspa
             else:  # NaN too
                 failed.append((name, gaps))
                 LOG.warning(_refusal(name, gaps, max_gap, max_mask_gap))
+                if int8 and paths[k]:
+                    paths[k].with_suffix(".json").write_text(json.dumps(gaps))
     if heads and not trunk_loaded:  # a trunk that served a head that passed
         _keep(trunk, trunk_specs, trunk_path)
     return {"side": s, "max_batch": hi, "trunk": trunk if heads else None, "heads": heads, "passed": passed,
@@ -737,11 +761,11 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
                     split = build_split(model, shape, cache_dir=cache_dir, workspace_gb=workspace_gb,
                                         max_gap=max_gap, max_mask_gap=max_mask_gap, key=key, int8=low)
                 took, got = round(time.perf_counter() - t, 1), split["loaded"]
-                for kind, checked in (("engines", split["passed"]), ("refused", split["failed"])):
+                again = any("int8" in gaps for _, gaps in split["failed"])  # then all of it in float16: one trunk, not two
+                for kind, checked in (("engines", split["passed"] * (not again)), ("refused", split["failed"])):
                     report[kind] += [{"shape": name, "int8": False, **_rounded(gaps), "build_s": took, "loaded": got}
                                      for name, gaps in checked]
-                again = any("int8" in gaps for _, gaps in split["failed"])
-                if split["heads"]:
+                if split["heads"] and not again:
                     splits.append(split)
             else:
                 with _on(device):
@@ -830,9 +854,12 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
 
 
 def uninstall(model: torch.nn.Module) -> None:
-    """Back to PyTorch for every pass: the dispatcher and its engines go."""
+    """Back to PyTorch for every pass: the dispatcher and its engines go, or the float16 copy."""
+    compiled = "forward" in model.__dict__
     for key in ("forward", "_tensorrt_report", "_engine_canvases"):
         model.__dict__.pop(key, None)
+    if compiled:
+        gc.collect()  # what torch.compile takes refers to itself: until then, the copy would stay on the GPU
 
 
 def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_image_side: int | None = None,

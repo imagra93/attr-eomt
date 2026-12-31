@@ -134,3 +134,4 @@ def test_an_engine_in_int8_may_stray_twice_as_much_as_int8_itself():
     assert not tensorrt._within({**gaps, "gap": 0.17, "int8": own}, 0.1, 0.02)
     assert not tensorrt._within({**gaps, "mask_gap": 0.03, "int8": own}, 0.1, 0.02)
     assert not tensorrt._within({**gaps, "gap": float("nan"), "int8": own}, 0.1, 0.02)
+    assert not tensorrt._within({**gaps, "int8": {**own, "gap": 0.6}}, 0.1, 0.02)  # and INT8 itself, not without a limit
