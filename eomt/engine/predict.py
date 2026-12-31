@@ -28,7 +28,7 @@ from PIL import Image
 from .._log import LOG
 from ..config import check_score
 from ..matcher import link_probabilities, query_boxes
-from ..postprocess import is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
+from ..postprocess import boxes_from_masks, is_iou_aware, postprocess_detection, postprocess_instance, slice_batch
 from ..preprocess import (decode_image, open_image, orient, photo_canvases, preprocess_numpy, preprocess_torch,
                           rect_inputs)
 from ..serialization import load_model
@@ -65,12 +65,28 @@ _STAGE_BYTES = 16 << 20
 def _to_cpu(x):
     """``x`` (a result: tensors in dicts and lists) with every tensor on the CPU."""
     if torch.is_tensor(x):
-        return _staged_cpu(x) if x.is_cuda and x.numel() * x.element_size() >= _STAGE_BYTES // 16 else x.cpu()
+        size = x.numel() * x.element_size() if x.is_cuda else 0
+        if x.dtype == torch.bool and x.dim() == 3 and size >= _STAGE_BYTES // 2:
+            return _masks_cpu(x)
+        return _staged_cpu(x) if size >= _STAGE_BYTES // 16 else x.cpu()
     if isinstance(x, dict):
         return {k: _to_cpu(v) for k, v in x.items()}
     if isinstance(x, list):
         return [_to_cpu(v) for v in x]
     return x
+
+
+def _masks_cpu(masks: torch.Tensor) -> torch.Tensor:
+    """``masks.cpu()`` of a photo's boolean masks ``(N, H, W)``: only what is inside each one's box travels, the rest is False.
+    With boxes that take half of it all, or more, they travel whole."""
+    crops = [(i, slice(y0, y1), slice(x0, x1)) for i, (x0, y0, x1, y1) in enumerate(boxes_from_masks(masks).int().tolist())]
+    sizes = [(y.stop - y.start) * (x.stop - x.start) for _, y, x in crops]
+    if 2 * sum(sizes) >= masks.numel():
+        return _staged_cpu(masks)
+    out = torch.zeros(masks.shape, dtype=torch.bool)
+    for crop, inside in zip(crops, _to_cpu(torch.cat([masks[crop].flatten() for crop in crops])).split(sizes)):
+        out[crop] = inside.view(out[crop].shape)
+    return out
 
 
 def _staged_cpu(t: torch.Tensor) -> torch.Tensor:

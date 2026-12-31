@@ -211,6 +211,18 @@ def test_results_never_share_memory(tmp_path, model, device, monkeypatch):
         model.to("cpu")
 
 
+def test_masks_travel_inside_their_boxes(monkeypatch):
+    """What comes to the CPU is the masks themselves: specks at the corners, one of several pieces, an empty one."""
+    whole = []
+    monkeypatch.setattr(P, "_staged_cpu", lambda t: whole.append(1) or t.cpu())
+    masks = torch.zeros(6, 90, 70, dtype=torch.bool)
+    masks[0, 0, 0] = masks[1, -1, -1] = masks[2, 3, 60] = masks[2, 40, 65] = True
+    masks[3, 20:50, 10:30] = torch.rand(30, 20) > 0.5
+    masks[4] = torch.rand(90, 70) > 0.5
+    assert torch.equal(P._masks_cpu(masks), masks) and torch.equal(P._masks_cpu(masks[5:]), masks[5:]) and not whole
+    assert torch.equal(P._masks_cpu(masks[4:5]), masks[4:5]) and whole  # all of the photo: there is nothing to save
+
+
 @CUDA
 @pytest.mark.parametrize("dtype, shape", [(torch.bool, (3, 1001, 717)), (torch.float32, (5, 333)),
                                           (torch.int64, (7,)), (torch.uint8, (2, 4096))])
