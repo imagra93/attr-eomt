@@ -1619,13 +1619,13 @@ class EoMTModel(nn.Module):
         if not e.recompute_masks:  # the recomputation could pick another compiled graph than the forward: an error
             names += ["upscale_block", "mask_head", "box_head"]  # the masks' or, in the detect family, the boxes'
         parts += [m for m in (getattr(e, name, None) for name in names) if m is not None]
-        if dynamic is False:  # a ViT block has up to 3 graphs per shape (without queries, with them, masked or not) and
-            # its code is every block's: past PyTorch's limit (8 per function) the rest would run uncompiled, in silence
-            config = torch._dynamo.config
-            for name in ("recompile_limit", "cache_size_limit"):  # its name, and the one before torch 2.6
-                if hasattr(config, name):
-                    setattr(config, name, max(getattr(config, name), 64))
-                    break
+        # A ViT block has up to 3 graphs per shape (without queries, with them, masked or not) and its code is every block's:
+        # past PyTorch's limit (8 per function) the rest would run uncompiled
+        config = torch._dynamo.config
+        for name in ("recompile_limit", "cache_size_limit"):  # its name, and the one before torch 2.6
+            if hasattr(config, name):
+                setattr(config, name, max(getattr(config, name), 64))
+                break
         for m in parts:
             m.compile(dynamic=dynamic)
 
