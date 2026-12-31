@@ -15,6 +15,7 @@ The class is a thin layer over the engine functions (:mod:`eomt.engine`); the ne
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import warnings
@@ -26,6 +27,7 @@ from .data import CocoValImages, load_data_config
 from .device import resolve_device
 from .model import build_model, check_pretrained, load_pretrained
 from .serialization import (
+    checkpoint_of,
     download_from_hub,
     format_summary,
     is_hf_ref,
@@ -34,7 +36,6 @@ from .serialization import (
     resolve_checkpoint,
     save_checkpoint,
     summarize_checkpoint,
-    wrap_checkpoint,
 )
 
 #: Named dataset aliases: a YAML config bundled with the package, and the dataset folder its data lives in.
@@ -460,33 +461,7 @@ class EoMT:
         ``dtype="bf16"`` (or ``"fp16"``) stores the weights and biases of the Linear and Conv layers in that precision,
         about half the file; ``EoMT(path)`` loads them back into an fp32 model (the rounded values). By default a model
         loaded from such a checkpoint is saved in its precision again; ``dtype="fp32"`` writes full precision."""
-        import torch
-        from torch import nn
-
-        m = self.model
-        state = m.state_dict()
-        meta = dict(getattr(m, "meta", None) or {})
-        saved_dtype = meta.pop("dtype", None)
-        dtype = saved_dtype if dtype is None else (None if dtype == "fp32" else dtype)
-        if dtype is not None:
-            casts = {"bf16": torch.bfloat16, "fp16": torch.float16}
-            if dtype not in casts:
-                raise ValueError(f"dtype {dtype!r}: 'bf16', 'fp16' or 'fp32'")
-            layers = {f"{name}.{p}" for name, mod in m.named_modules()
-                      if isinstance(mod, (nn.Linear, nn.Conv2d, nn.ConvTranspose2d))
-                      for p in ("weight", "bias") if getattr(mod, p, None) is not None}
-            state = {k: v.to(casts[dtype]) if k in layers and v.is_floating_point() else v for k, v in state.items()}
-        ckpt = wrap_checkpoint(
-            state, size=m.size, nc=m.nc, imgsz=m.image_size, names=m.names, task=m.family, aux_heads=m.aux_specs,
-            aux_head_arch=m.aux_head_arch, letterbox=bool(getattr(m, "preprocess_letterbox", True)),
-            loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
-            norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, rect=m.rect or None, xview=m.xview_cfg,
-            matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
-            box_maps=getattr(m, "box_maps", False) or None,
-            link_group_by=list(m.link_group_by) if m.link_group_by else None,
-            inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
-        )
-        save_checkpoint(ckpt, path)
+        save_checkpoint(checkpoint_of(self.model, dtype=dtype), path)
 
     # ---------------------------------------------------------------- compile
     def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 8,
@@ -540,6 +515,38 @@ class EoMT:
 
         if self._model is not None:
             uninstall(self._model)
+
+    # ------------------------------------------------------------------- slim
+    def slim(self, data=None, *, faster: float | None = None, save: str | Path = "runs/slim/fast.pt", steps: int = 1500,
+             batch: int = 4, lr: float = 1e-5, workers: int = 8, seed: int = 0, **cuts) -> EoMT:
+        """A faster model made from this one, which is its only teacher (:mod:`eomt.engine.slim`): written to ``save`` and
+        returned. This one stays as it is; :meth:`val` says what each is worth.
+
+        ``data``: photos like those it will see, whose labels are not read: a folder, a list of files or a run config YAML (its
+        training photos); by default those this model was trained on. What goes is what this model misses least, which is
+        measured first (:func:`~eomt.engine.slim.scan`: minutes): only what is nearly free, or with ``faster=0.3`` until the
+        network takes 30 % less time a photo. Or say it: ``blocks``, ``mlp``, ``fpn_blocks``, ``fpn_scales`` and
+        ``detail_branch`` of :func:`~eomt.engine.slim.cut`, which fits what is left in seconds. ``steps`` of ``batch`` photos at
+        ``lr`` then train it to answer what this one answers (:func:`~eomt.engine.slim.heal`; 0: no training). A multi-view
+        model learns from photos one by one: validate it on its sets too."""
+        from .engine.slim import slim
+
+        less = slim(self.model, self._photos(data), faster=faster, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed,
+                    **cuts)
+        save_checkpoint(checkpoint_of(less), save)
+        LOG.info(f"[slim] {save}")
+        return EoMT(save, device=self.device, tensorrt=False)
+
+    def _photos(self, data):
+        """The photos that ``data`` names (:meth:`slim`): a folder or a list of files."""
+        if isinstance(data, (list, tuple)) or data is not None and Path(data).is_dir():
+            return data
+        cfg = self._run_config(None) if data is None else _resolve_data(data)
+        images, record = cfg.get("train_images"), cfg.get("train_json")
+        if not (images and record and Path(record).is_file()):
+            raise ValueError("no photos: pass data=<a folder, a list of files or a run config YAML>, of photos like those the model "
+                             "will see" + (" (those it was trained on are not here)" if data is None else ""))
+        return [Path(images) / photo["file_name"] for photo in json.loads(Path(record).read_text())["images"]]
 
     # ------------------------------------------------------------------- info
     def info(self, *, verbose: bool = True) -> dict:

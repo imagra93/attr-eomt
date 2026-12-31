@@ -35,9 +35,10 @@ class LoRA(nn.Module):
 
 
 def lora_blocks(model, blocks: int) -> list[int]:
-    """The indices of the ``blocks`` ViT blocks right below the query blocks."""
+    """The indices of the ``blocks`` ViT blocks right below the query blocks (a slimmed model's bridges have no attention)."""
     first = model.config.num_hidden_layers - model.config.num_blocks
-    return list(range(max(0, first - int(blocks)), first))
+    below = [i for i in range(first) if hasattr(model.eomt.layers[i], "attention")]
+    return below[max(0, len(below) - int(blocks)):]
 
 
 def add_lora(model, *, rank: int = 16, alpha: float | None = None, blocks: int = 8) -> dict:

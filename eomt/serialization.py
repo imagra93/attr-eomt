@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
 
 from .config import HIDDEN_TO_SIZE, PATCH_SIZE, aux_specs_from_meta, aux_specs_to_meta
 from .device import resolve_device
@@ -344,7 +345,7 @@ def average_checkpoints(paths, shares=None, *, alone: bool = False) -> dict[str,
         if other:
             raise ValueError(f"{path} and {paths[-1]} differ in the attribute heads {other}: the last checkpoint has "
                              "every one of the others'")
-        for key in ("size", "task", "imgsz", "patch_size", "names"):
+        for key in ("size", "task", "imgsz", "patch_size", "names", "arch"):
             if ck.get(key) != last.get(key):
                 raise ValueError(f"{path} and {paths[-1]} differ in {key}: {ck.get(key)} / {last.get(key)}")
         other = {k: v for k, v in _run_as(ck).items() if v != _run_as(last)[k]}
@@ -375,6 +376,17 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
     """
     path = resolve_checkpoint(path, prefer="last" if ema else "best")  # the EMA is in the trainer state
     ckpt = migrate_checkpoint(load_raw(path))
+    if ema:
+        if not ckpt.get("ema"):
+            raise ValueError(f"{path} holds no EMA weights: ema=True takes a trainer state (last.pt) of a run with "
+                             "optim.ema")
+        ckpt = {**ckpt, "model": ckpt["ema"]["module"], "weights": "ema"}
+    return model_of(ckpt).to(resolve_device(device)).eval()
+
+
+def model_of(ckpt: dict[str, Any], *, spare: bool = False) -> EoMTModel:
+    """The model of a checkpoint's contents, in the current format (:func:`migrate_checkpoint`), on the CPU. Every weight must
+    fit; with ``spare``, those that a model with its settings does not have are left out."""
     model = build_model(
         ckpt["size"],
         nc=int(ckpt["nc"]),
@@ -391,30 +403,51 @@ def load_model(path: str | Path, *, device: str = "auto", ema: bool = False) -> 
         detail_branch=ckpt.get("detail_branch"),
         patch_size=int(ckpt.get("patch_size") or PATCH_SIZE),
         box_maps=bool(ckpt.get("box_maps")),
+        arch=ckpt.get("arch"),
     )
     state = ckpt["model"]
-    if ema:
-        if not ckpt.get("ema"):
-            raise ValueError(f"{path} holds no EMA weights: ema=True takes a trainer state (last.pt) of a run with "
-                             "optim.ema")
-        state = ckpt["ema"]["module"]
     if has_lora(state):  # a trainer state (last.pt) of a post-training with LoRA: its factors merged
         lora = ckpt.get("lora") or {}
         state = merge_state(state, scale=float(lora.get("alpha", 1)) / float(lora.get("rank", 1)))
-    model.load_state_dict(state)
+    model.load_state_dict({k: v for k, v in state.items() if k in model.state_dict()} if spare else state)
     model.eomt.set_attn_mask_probs([0.0] * model.config.num_blocks)  # checkpoints are saved and run mask-free
     model.match_thres = ckpt.get("match_thres")  # the links' calibration (eomt.engine.predict.link_defaults)
     model.link_group_by = tuple(ckpt["link_group_by"]) if ckpt.get("link_group_by") else None
     model.meta = {k: ckpt[k] for k in CARRIED_KEYS if ckpt.get(k) is not None}
-    if ema:
-        model.meta["weights"] = "ema"
     model.preprocess_letterbox = bool(ckpt["letterbox"])
     model.rect = bool(ckpt.get("rect"))
     model.pixel_mean = tuple(float(x) for x in ckpt["norm_mean"])
     model.pixel_std = tuple(float(x) for x in ckpt["norm_std"])
     # How the model is meant to be run (the run config's `inference`: conf_thres, ...): the defaults of predict().
     model.inference = dict(ckpt.get("inference") or {})
-    return model.to(resolve_device(device)).eval()
+    return model
+
+
+def checkpoint_of(model: EoMTModel, *, dtype: str | None = None) -> dict[str, Any]:
+    """The checkpoint of ``model`` with all it was loaded with: what :func:`model_of` takes back. ``dtype``: the precision
+    of its Linear and Conv weights (:meth:`eomt.EoMT.save`)."""
+    state, meta = model.state_dict(), dict(getattr(model, "meta", None) or {})
+    saved_dtype = meta.pop("dtype", None)
+    dtype = saved_dtype if dtype is None else (None if dtype == "fp32" else dtype)
+    if dtype is not None:
+        casts = {"bf16": torch.bfloat16, "fp16": torch.float16}
+        if dtype not in casts:
+            raise ValueError(f"dtype {dtype!r}: 'bf16', 'fp16' or 'fp32'")
+        layers = {f"{name}.{p}" for name, mod in model.named_modules()
+                  if isinstance(mod, (nn.Linear, nn.Conv2d, nn.ConvTranspose2d))
+                  for p in ("weight", "bias") if getattr(mod, p, None) is not None}
+        state = {k: v.to(casts[dtype]) if k in layers and v.is_floating_point() else v for k, v in state.items()}
+    m = model
+    return wrap_checkpoint(
+        state, size=m.size, nc=m.nc, imgsz=m.image_size, names=m.names, task=m.family, aux_heads=m.aux_specs,
+        aux_head_arch=m.aux_head_arch, letterbox=bool(getattr(m, "preprocess_letterbox", True)),
+        loss_weights=m.loss_weights, num_upscale_blocks=m.num_upscale_blocks, fpn_scales=m.fpn_scales,
+        norm_mean=m.pixel_mean, norm_std=m.pixel_std, patch_size=m.patch_size, rect=m.rect or None, xview=m.xview_cfg,
+        matcher=m.matcher_cfg, match_thres=m.match_thres, detail_branch=getattr(m, "detail_cfg", None),
+        box_maps=getattr(m, "box_maps", False) or None, arch=getattr(m, "arch", None),
+        link_group_by=list(m.link_group_by) if m.link_group_by else None,
+        inference=getattr(m, "inference", None) or None, dtype=dtype, **meta,
+    )
 
 
 # --- metadata read off the weights, for checkpoints predating a field --------
@@ -503,6 +536,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "num_upscale_blocks": ckpt.get("num_upscale_blocks"),
         "fpn_scales": ckpt.get("fpn_scales"),
         "detail_branch": ckpt.get("detail_branch"),
+        "arch": ckpt.get("arch"),
         "xview": ckpt.get("xview"),
         "matcher": ckpt.get("matcher"),
         "match_thres": ckpt.get("match_thres"),
@@ -522,6 +556,18 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "has_ema": "ema" in ckpt,
     }
     return summary
+
+
+def _slimmed(arch: dict) -> str:
+    """What a slimmed model has (:func:`eomt.model.check_arch`), in words."""
+    said, layers = [], arch.get("layers")
+    if layers:
+        n, widths = layers.count(0), sorted({w for w in layers if w})
+        said += [f"{len(layers) - n} ViT blocks" + (f" and {n} bridge{'s' * (n > 1)}" if n else ""),
+                 "MLPs of " + " to ".join(str(w) for w in dict.fromkeys((widths[0], widths[-1])))]
+    if arch.get("fpn_blocks"):
+        said.append("bank in query blocks " + ", ".join(map(str, arch["fpn_blocks"])))
+    return "slimmed: " + ", ".join(said)
 
 
 def format_summary(summary: dict[str, Any]) -> str:
@@ -561,6 +607,8 @@ def format_summary(summary: dict[str, Any]) -> str:
     if summary.get("detail_branch"):
         db = summary["detail_branch"]
         arch.append(f"detail branch (width {db.get('width')}, fine {db.get('fine')}, upscale {db.get('upscale')})")
+    if summary.get("arch"):
+        arch.append(_slimmed(summary["arch"]))
     if summary.get("xview"):
         arch.append(f"cross-view (<= {summary['xview'].get('max_views')} photos)")
     if summary.get("matcher"):

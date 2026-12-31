@@ -961,9 +961,11 @@ def _check_sizes(patch: int, imgsz: int, val_imgsz: int | None, imgsz_mix: dict 
                              f"{f'{low} or ' if low else ''}{low + patch}")
 
 
-def _check_freeze_blocks(n: int | None, size: str, multiview: bool) -> None:
-    """Raise unless a model of ``size`` can train with its first ``n`` blocks frozen (``optim.freeze_blocks``)."""
-    below = EOMT_CONFIGS[size].num_hidden_layers - EOMT_CONFIGS[size].num_blocks
+def _check_freeze_blocks(n: int | None, size: str, multiview: bool, arch: dict | None = None) -> None:
+    """Raise unless a model of ``size`` (``arch``: slimmed) can train with its first ``n`` blocks frozen
+    (``optim.freeze_blocks``)."""
+    full, layers = EOMT_CONFIGS[size], (arch or {}).get("layers")
+    below = (len(layers) if layers else full.num_hidden_layers) - full.num_blocks
     if n and (multiview or not 0 < n <= below):
         raise ValueError(f"optim.freeze_blocks={n}: 1 to {below} (the blocks below the queries), and not with multiview "
                          "(its `trainable` groups choose what trains)")
@@ -1100,20 +1102,20 @@ def check_train(**kw) -> dict:
                 keys += set_metric_keys("sets", (), gated=bool(mv.gate), boxed=boxed,
                                         groups=group_values(photos.coco, photos.ids, vcfg.group_by))
             _check_best_key(vcfg.best_key, keys)
-    start, size = None, a["size"]
+    start, size, arch = None, a["size"], None
     for key, prefer in (("resume", "last"), ("init_weights", "best")):
         if a[key] and not is_hf_ref(a[key]):
             start = str(resolve_checkpoint(a[key], prefer=prefer))  # FileNotFoundError when it is not there
             if not (a["imgsz_mix"] or a["imgsz"] or vcfg.imgsz or mcfg.patch_size or ocfg.freeze_blocks):
                 continue  # all of it as the checkpoint has it
             ck = load_raw(start, mmap=True)
-            own, size = key == "resume" or mv is not None, ck.get("size", size)
+            own, size, arch = key == "resume" or mv is not None, ck.get("size", size), ck.get("arch")
             _check_sizes(int((None if own else mcfg.patch_size) or ck.get("patch_size") or PATCH_SIZE),
                          int((None if own else a["imgsz"]) or ck.get("imgsz") or DEFAULT_IMAGE_SIZE), vcfg.imgsz, a["imgsz_mix"])
         elif a[key]:
             start, size = str(a[key]), None  # on the Hub: its size is not known
     if size:
-        _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None)
+        _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None, arch)
     # the input size as train() resolves it; None: the start checkpoint's (a resume, a multi-view post-training, or a
     # warm start without one given)
     imgsz = (int(a["imgsz"] or DEFAULT_IMAGE_SIZE) if start is None else
@@ -1293,7 +1295,7 @@ def train(
     loss_weights = mcfg.loss_weights(family)
     aux_head_arch, fpn_scales, num_upscale_blocks = mcfg.aux_head_arch(), mcfg.fpn_scales, mcfg.num_upscale_blocks
     detail_branch, own_branch = None, False
-    box_maps = is_detect and mcfg.box_maps
+    box_maps, arch = is_detect and mcfg.box_maps, (src or {}).get("arch")  # a slimmed model stays so
     if src is not None:
         aux_head_arch = src.get("aux_head_arch") or aux_head_arch
         fpn_scales = src.get("fpn_scales")
@@ -1437,7 +1439,7 @@ def train(
 
     if ocfg.freeze_blocks is None:
         ocfg.freeze_blocks = _default_freeze_blocks(size, mv is not None, resume_ckpt)
-    _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None)
+    _check_freeze_blocks(ocfg.freeze_blocks, size, mv is not None, arch)
 
     # --- the run, as args.yaml and every checkpoint's run_config record it
     if isinstance(pretrained, str) and pretrained not in ("dinov2", "coco") and Path(pretrained).is_dir():
@@ -1478,7 +1480,7 @@ def train(
     net = build_model(size, nc=nc, imgsz=imgsz, names=names, family=family, aux_heads=aux_specs,
                       aux_head_arch=aux_head_arch, loss_weights=loss_weights, num_upscale_blocks=num_upscale_blocks,
                       fpn_scales=fpn_scales, xview=xview_cfg, matcher=matcher_cfg, detail_branch=detail_branch,
-                      patch_size=patch_size, box_maps=box_maps).to(dev)
+                      patch_size=patch_size, box_maps=box_maps, arch=arch).to(dev)
     net.rect = rect
     LOG.info(f"[model] loss weights: {loss_weights}; upscale blocks {net.num_upscale_blocks}"
           + (f"; FPN {net.fpn_scales}" if net.fpn_scales else "")
@@ -1665,7 +1667,7 @@ def train(
             state_dict, size=size, nc=nc, imgsz=imgsz, names=names, task=family, aux_heads=aux_specs,
             aux_head_arch=aux_head_arch, letterbox=True, loss_weights=loss_weights,
             num_upscale_blocks=net.num_upscale_blocks, fpn_scales=net.fpn_scales, detail_branch=net.detail_cfg,
-            box_maps=net.box_maps or None,
+            box_maps=net.box_maps or None, arch=net.arch,
             norm_mean=net.pixel_mean,
             norm_std=net.pixel_std, patch_size=net.patch_size, inference=saved_inference, run_config=run_cfg,
             xview=net.xview_cfg, matcher=net.matcher_cfg, rect=net.rect or None, **link,

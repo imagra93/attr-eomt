@@ -67,7 +67,7 @@ class EoMTOutput:
     """Minimal output object; attribute access mirrors the HF dataclass.
 
     ``masks_queries_logits`` is populated for the ``"instance"`` family;
-    ``pred_boxes`` (per-query normalized ``cxcywh``) for the ``"detect"`` family.
+    ``pred_boxes`` (per-query normalized ``cxcywh``) for the ``"detect"`` family, whose maps ``keep_maps`` gives as the former.
     """
 
     loss: torch.Tensor | None = None
@@ -207,9 +207,9 @@ class LayerScale(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, hidden_features: int | None = None):
         super().__init__()
-        hidden_features = int(config.hidden_size * config.mlp_ratio)
+        hidden_features = hidden_features or int(config.hidden_size * config.mlp_ratio)
         self.fc1 = nn.Linear(config.hidden_size, hidden_features, bias=True)
         self.activation = _act(config.hidden_act)
         self.fc2 = nn.Linear(hidden_features, config.hidden_size, bias=True)
@@ -219,7 +219,7 @@ class MLP(nn.Module):
 
 
 class Layer(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, mlp: int | None = None):
         super().__init__()
         if config.use_swiglu_ffn:
             raise NotImplementedError("use_swiglu_ffn=True is not supported by EoMTEncoder.")
@@ -228,7 +228,7 @@ class Layer(nn.Module):
         self.layer_scale1 = LayerScale(config)
         self.drop_path = nn.Identity()  # drop_path_rate is 0 for all presets
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
-        self.mlp = MLP(config)
+        self.mlp = MLP(config, mlp)
         self.layer_scale2 = LayerScale(config)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
@@ -245,6 +245,18 @@ class Layer(nn.Module):
         out = self.layer_scale2(out)
         out = self.drop_path(out) + hidden_states
         return (out, looks) if query_span is not None else out
+
+
+class Bridge(nn.Module):
+    """What a slimmed model has where ViT blocks were taken out (:func:`eomt.engine.slim.cut`): the linear map of each token
+    that comes closest to what they added to it."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.proj = nn.Linear(config.hidden_size, config.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states + self.proj(hidden_states)
 
 
 class LayerNorm2d(nn.LayerNorm):
@@ -862,6 +874,27 @@ NO_MASK = -50.0
 DEFAULT_XVIEW: dict = {"mode": "blocks", "patches": True, "pool": 2, "max_views": 4}
 
 
+def check_arch(arch: dict | None, size: str) -> dict | None:
+    """``arch``, what a slimmed model (:func:`eomt.engine.slim.cut`) has less of than its ``size``'s preset, saved in the
+    checkpoint: ``layers``, the neurons of the MLP of each ViT block, 0 for a :class:`Bridge` in place of blocks;
+    ``fpn_blocks``, the query blocks that read the multi-scale bank. ``None``, or a key left out: all of them."""
+    if not arch:
+        return None
+    full, arch = EOMT_CONFIGS[size], {k: list(v) for k, v in arch.items() if v is not None}
+    unknown = sorted(set(arch) - {"layers", "fpn_blocks"})
+    if unknown:
+        raise ValueError(f"arch: unknown key(s) {unknown} (written by a newer attr-eomt?)")
+    layers, most = arch.get("layers"), 4 * full.hidden_size  # every size's MLP is 4 times as wide as its tokens
+    if layers is not None and not (full.num_blocks < len(layers) <= full.num_hidden_layers and min(layers) >= 0
+                                   and max(layers) <= most and all(layers[-full.num_blocks:])):
+        raise ValueError(f"arch layers={layers}: for size {size!r}, up to {full.num_hidden_layers} blocks of 1 to {most} "
+                         f"neurons or 0 (a bridge), the last {full.num_blocks} of them blocks")
+    blocks = arch.get("fpn_blocks")
+    if blocks is not None and not (blocks and set(blocks) <= set(range(full.num_blocks))):
+        raise ValueError(f"arch fpn_blocks={blocks}: some of the query blocks 0-{full.num_blocks - 1}")
+    return arch or None
+
+
 class EoMTEncoder(nn.Module):
     """Pure-PyTorch ``EomtForUniversalSegmentation`` (forward + loss).
 
@@ -888,7 +921,8 @@ class EoMTEncoder(nn.Module):
         self.embeddings = Embeddings(config)
         self.layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.query = nn.Embedding(config.num_queries, config.hidden_size)
-        self.layers = nn.ModuleList([Layer(config) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([Bridge(config) if mlp == 0 else Layer(config, mlp) for mlp in
+                                     getattr(config, "layers", None) or [None] * config.num_hidden_layers])
         self.class_predictor = nn.Linear(config.hidden_size, config.num_labels + 1)
         self.grid_size = (config.image_size // config.patch_size, config.image_size // config.patch_size)
 
@@ -942,8 +976,11 @@ class EoMTEncoder(nn.Module):
         if self.fpn_scales:
             self.fpn = SimpleFPN(config, self.fpn_scales)
             self.bank = MultiScaleBank(config, num_levels=len(self.fpn_scales))
+            blocks = range(config.num_blocks)
+            #: The query blocks that read the bank: all of them, unless the model was slimmed (:func:`check_arch`).
+            self.fpn_blocks = frozenset(getattr(config, "fpn_blocks", None) or blocks)
             self.cross_blocks = nn.ModuleList(
-                [QueryCrossAttention(config) for _ in range(config.num_blocks)]
+                [QueryCrossAttention(config) if i in self.fpn_blocks else nn.Identity() for i in blocks]
             )
 
         # Optional cross-view sublayers (several photos of one subject predicted together, ``forward(set_ids=...)``):
@@ -1091,6 +1128,7 @@ class EoMTEncoder(nn.Module):
         keep_xview_attn: bool = False,
         one_set: bool = False,
         canvas: list[tuple[int, int]] | None = None,
+        keep_maps: bool = False,
     ) -> EoMTOutput:
         """``set_ids`` ``[B]`` groups the photos into sets of the same subject predicted together (equal ids = one set)
         for the cross-view sublayers; ``None``, or a photo alone in its set, is the single-photo model. ``ignore_masks``
@@ -1107,7 +1145,7 @@ class EoMTEncoder(nn.Module):
         query blocks (e.g. a set predicted alone and together). ``keep_xview_attn`` keeps each cross-view sublayer's query
         rows and keys (``xview_attn``) for :func:`eomt.aux_cls.xview_attention_loss`. ``one_set`` makes every photo of the
         batch one set, as ``set_ids`` all equal would, without reading ids (so the forward exports, e.g. to
-        TensorRT)."""
+        TensorRT). ``keep_maps``: the maps that the boxes of a detect model are read from (:func:`map_boxes`), too."""
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
         device = pixel_values.device
@@ -1185,7 +1223,8 @@ class EoMTEncoder(nn.Module):
 
         return EoMTOutput(
             loss=loss,
-            masks_queries_logits=None if is_detect else geom_final,
+            masks_queries_logits=(self._batch_maps(shapes, tuple(pixel_values.shape[-2:]))[-1] if keep_maps and marked else None)
+            if is_detect else geom_final,
             pred_boxes=geom_final if is_detect else None,
             quality_logits=quality_logits,
             class_queries_logits=class_queries_logits,
@@ -1238,7 +1277,7 @@ class EoMTEncoder(nn.Module):
             p.hidden, looks = layer(p.hidden, attention_mask, span)
         else:
             p.hidden = layer(p.hidden, attention_mask)
-        if self.fpn_scales:  # the queries gather fine / coarse context from the bank
+        if self.fpn_scales and block in self.fpn_blocks:  # the queries gather fine / coarse context from the bank
             refined = self.cross_blocks[block](p.hidden[:, :nq], *p.bank)
             p.hidden = torch.cat((refined, p.hidden[:, nq:]), dim=1)
         if looks is not None:  # the queries sample pixel detail around where they look (deformable attention)
@@ -1254,7 +1293,7 @@ class EoMTEncoder(nn.Module):
             self._box_step(p, training)
         mask = self._build_attention_mask(p.hidden, p.marked, prob, p.grid) if prob > 0 else None
         p.hidden = layer(p.hidden, mask)
-        if self.fpn_scales:
+        if self.fpn_scales and block in self.fpn_blocks:
             p.hidden = torch.cat((self.cross_blocks[block](p.hidden[:, :nq], *p.bank), p.hidden[:, nq:]), dim=1)
         if not training and p.deform_values is None and not any(self.mask_probs[block + 1:]):
             return  # nothing reads this block's boxes
@@ -1404,6 +1443,7 @@ def build_model(
     detail_branch: dict | None = None,
     patch_size: int = PATCH_SIZE,
     box_maps: bool = False,
+    arch: dict | None = None,
 ) -> "EoMTModel":
     """Build an :class:`EoMTModel`.
 
@@ -1418,7 +1458,7 @@ def build_model(
     :data:`DEFAULT_DETAIL_BRANCH`) adds the pixel-detail branch (:class:`DetailBranch`). ``box_maps``: the detect
     family's boxes read from maps of the photo (:func:`map_boxes`), not regressed from the queries. ``patch_size``:
     the input pixels a token covers, which divides ``imgsz`` (21 at 966 px makes the tokens of 14 at 644 px, from a finer
-    photo; pretrained weights are resized to it).
+    photo; pretrained weights are resized to it). ``arch``: what a slimmed model has less of (:func:`check_arch`).
     """
     if family not in FAMILIES:
         raise ValueError(f"family={family!r} is not one of {FAMILIES}.")
@@ -1438,6 +1478,7 @@ def build_model(
         matcher=matcher,
         detail_branch=detail_branch,
         box_maps=box_maps,
+        arch=arch,
     )
 
 
@@ -1467,6 +1508,7 @@ class EoMTModel(nn.Module):
         matcher: dict | None = None,
         detail_branch: dict | None = None,
         box_maps: bool = False,
+        arch: dict | None = None,
     ):
         super().__init__()
         self.size = size
@@ -1497,6 +1539,10 @@ class EoMTModel(nn.Module):
             num_upscale_blocks=num_upscale_blocks,
             **cfg_weights,
         )
+        self.arch = check_arch(arch, size)
+        if self.arch:
+            config.layers, config.fpn_blocks = self.arch.get("layers"), self.arch.get("fpn_blocks")
+            config.num_hidden_layers = len(config.layers or range(config.num_hidden_layers))
         # Settings EomtConfig has no field for, stashed on it for the encoder (which only receives the config).
         config.class_scale = float(self.loss_weights["class_scale"])
         config.quality_weight = float(self.loss_weights["quality_weight"])
@@ -1599,6 +1645,7 @@ class EoMTModel(nn.Module):
         keep_xview_attn: bool = False,
         one_set: bool = False,
         canvas: list[tuple[int, int]] | None = None,
+        keep_maps: bool = False,
     ):
         out = self.eomt(
             pixel_values=pixel_values,
@@ -1612,10 +1659,13 @@ class EoMTModel(nn.Module):
             keep_xview_attn=keep_xview_attn,
             one_set=one_set,
             canvas=canvas,
+            keep_maps=keep_maps,
         )
         training = out.loss is not None
         if self.family == "detect":
             result = {"pred_boxes": out.pred_boxes, "class_queries_logits": out.class_queries_logits}
+            if out.masks_queries_logits is not None:  # keep_maps
+                result["masks_queries_logits"] = out.masks_queries_logits
             if out.quality_logits is not None:
                 result["quality_logits"] = out.quality_logits
         else:

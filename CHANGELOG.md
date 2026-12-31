@@ -2,7 +2,8 @@
 
 ## 3.4.0 (unreleased)
 
-Faster inference, from the checkpoints there are.
+Faster inference, from the checkpoints there are. Nothing changes for a model that is not slimmed: it loads, predicts and trains
+as before, and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
 
 - **`EoMT.compile("torch")` gains twice as much**: a copy of the model for inference, whole in float16 on a GPU, in place of
   autocast's bf16 (which casts the weights again at every pass and leaves the norms and the sums in float32), with the layer scales
@@ -12,6 +13,17 @@ Faster inference, from the checkpoints there are.
   - Its outputs are as far from float32's as those of bf16. The copy is checked on a seeded probe first, as a TensorRT engine is,
     and not used if it strays; `compile` returns the gaps.
   - The model itself stays as it was, beside the copy: more GPU memory (L: 2.2 GB against 1.4).
+- **A faster model out of a trained one** (`EoMT.slim(photos)`, `slim(photos, faster=0.3)`, `scripts/slim.py`,
+  `eomt.engine.slim`), of masks or of boxes, on photos without labels and with that model as its only teacher:
+  - `scan` measures what each part that can go saves on this machine and how far the answers move without it, the attributes as
+    much as the masks: parts of the pixel-detail branch, the query blocks that read the multi-scale bank, the finest level of that
+    bank, neurons of the MLPs, ViT blocks. `choose` takes the cheapest for each ms: what is nearly free, or until the network is
+    as much faster as asked.
+  - `cut` takes them out and fits what is left in closed form, block by block, on about a hundred photos (seconds): a linear map in
+    place of the blocks that go, the neurons that explain most (optimal brain surgeon), the last layer of each MLP again.
+  - `heal` trains the result to answer what the whole model answers, query by query, on photos one by one.
+  - `agreement` says, without labels, how alike two models see: the objects both find, and the same attributes.
+  - A checkpoint says what a slimmed model lacks (`arch`; `scripts/info.py`), and it loads, trains, averages and compiles like any other.
 
 ## 3.3.0 (2026-12-27)
 

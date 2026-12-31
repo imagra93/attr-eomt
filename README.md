@@ -634,6 +634,8 @@ number for an application that lists what a subject has (`best_key: subject/f1`)
 
 ## Faster inference
 
+Two things that add up: the same model run better (`compile`) and a smaller model made out of it (`slim`).
+
 **`compile("torch")`** needs nothing else installed.
 
 ```python
@@ -722,6 +724,47 @@ reach the newest.
 
 </details>
 
+**A smaller model out of a trained one**, which is its own teacher: it takes photos and no labels.
+
+```python
+fast = m.slim("photos/")                    # without what this model hardly misses; a few thousand photos like yours
+fast = m.slim("photos/", faster=0.3)        # or until the network takes 30 % less time a photo
+fast.val("data.yaml")                       # what it costs, on labels: compare with m.val("data.yaml")
+fast.compile("torch")                       # and it compiles and trains like any other
+```
+
+Left out, the photos are those the model was trained on. The faster model is written to `save` (`runs/slim/fast.pt`), and the log
+ends with how alike the two see on photos that the healing did not see: the share of the objects found by both, and of the same
+attributes.
+
+<details>
+<summary><b>What goes, how the rest is fitted, and how to choose it yourself</b></summary>
+
+1. **The scan** takes out, one at a time, what a trained model can do without: parts of the pixel-detail branch, the query blocks
+   that read the multi-scale bank, the finest level of that bank, neurons of the ViT's MLPs, ViT blocks. For each, the time it
+   saves on this machine and how far the answers move from the whole model's (classes, masks or boxes, scores and attributes,
+   these as much as the masks). What goes is the cheapest for each ms: only what is nearly free, or with `faster` until it is
+   reached.
+2. **The cut** fits what is left, block by block, to what the whole model gives: a linear map (a bridge) in place of the blocks
+   that go, the neurons that explain most, and the last layer of each MLP again. Least squares on about a hundred photos: seconds.
+3. **The healing** trains it (`steps=1500` of `batch=4`) to answer what the whole model answers, each query from its own: the
+   model is its own teacher, so nothing has to be matched nor labelled. What comes before the first block cut is left alone and
+   runs once for both: with every ViT block whole, it takes a quarter of the time and memory.
+
+```python
+m.slim("photos/", mlp=0.5, fpn_blocks=[0, 3], save="fast.pt")     # what goes, said by hand
+m.slim("photos/", blocks=4, steps=0)                              # the four consecutive ViT blocks it misses least; no training
+
+from eomt.engine.slim import choose, scan
+found = scan(m.model, "photos/")                                  # what each part saves and costs, to choose from
+```
+
+What a model can do without depends on what it learned: scan yours, and validate the result, attributes too. Smaller objects miss
+the pixel-detail branch more. A slimmed checkpoint says what it lacks (`scripts/info.py`), loads like any other and needs 3.4.0. It
+can be trained on, and slimmed again. A multi-view model is healed on photos one by one: validate it with its sets too.
+
+</details>
+
 ## Checkpoints
 
 A checkpoint is a self-describing `torch.save` dict: the weights plus everything needed to rebuild and run the model
@@ -739,6 +782,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | `scripts/predict.py` | predict and render images (`--subject`, `--tiles`, `--batch`, `--score`) |
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`, `--score`) |
 | `scripts/export.py` | a bf16 copy of a checkpoint |
+| `scripts/slim.py` | a faster model out of a trained one, on photos without labels (`--faster`, or what goes: `--mlp`, `--blocks`...) |
 | `scripts/average.py` | the average of several checkpoints' weights (`WEIGHTS:SHARE`, `--calibrate`, `--alone`) |
 | `scripts/info.py` | a checkpoint's metadata |
 | `scripts/bench.py` | time and GPU memory of training and inference by photos per batch or set (`step`, `infer`, `views`) |
