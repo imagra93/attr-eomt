@@ -472,15 +472,16 @@ class EoMT:
         checkpoint's by default), 2 to ``batch`` photos (8: :meth:`predict`'s default; 1 = the one-photo engine only),
         the TTA passes ``augment`` / ``tiles`` make on images up to ``max_image_side``, and with ``sets`` multiview sets
         (True: 2 to max_views photos; a tuple: those sizes), through one trunk engine and a head engine per set size.
-        ``int8``: the linear layers of the ViT blocks in INT8, faster (:mod:`eomt.engine.int8`); by default, where the
-        checkpoint has their ranges, which :meth:`slim` measures.
+        ``int8``: the linear layers of the ViT blocks in INT8, faster (:mod:`eomt.engine.int8`); by default, for a B or an L
+        whose checkpoint has their ranges, which :meth:`slim` measures.
         Each engine is checked against PyTorch first, its class logits within ``max_gap`` of their largest magnitude
         and its masks within ``max_mask_gap`` of their mean one (:data:`eomt.engine.tensorrt.MAX_GAP` and
-        ``MAX_MASK_GAP`` by default); one that strays is not used. Anything no engine takes runs in PyTorch as before,
-        with a warning the first time. Engines are kept on disk (``cache_dir``, default ``$EOMT_TENSORRT_CACHE`` or
-        ``~/.cache/attr-eomt/tensorrt``, about the float16 weights' size each): compiling the same model again loads
-        them in seconds. Needs a CUDA device and ``pip install "attr-eomt[tensorrt]"`` (torch-tensorrt matching your
-        torch). Returns the report of :func:`eomt.engine.tensorrt.install`.
+        ``MAX_MASK_GAP`` by default, with which a detector's boxes may stray 0.6 px of 644); one that strays is not
+        used. Anything no engine takes runs in PyTorch as before, with a warning the first time. Engines are kept on
+        disk (``cache_dir``, default ``$EOMT_TENSORRT_CACHE`` or ``~/.cache/attr-eomt/tensorrt``, about the float16
+        weights' size each): compiling the same model again loads them in seconds. Needs a CUDA device and ``pip install
+        "attr-eomt[tensorrt]"`` (torch-tensorrt matching your torch). Returns the report of
+        :func:`eomt.engine.tensorrt.install`.
 
         A service gives the same arguments from its config or environment instead: ``EoMT(path, tensorrt=...)`` or
         ``$EOMT_TENSORRT`` (:func:`eomt.engine.tensorrt.setting`); ``sets`` is ignored by a single-photo model.

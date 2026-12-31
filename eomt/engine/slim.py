@@ -568,7 +568,7 @@ def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: 
     if steps and cuts:
         heal(less, model, photos, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed)
     dev = next(less.parameters()).device
-    less.meta["int8"] = measure(less, photos.sample(48, dev, seed=seed, workers=workers), _amp(dev))
+    less.meta["int8"] = measure(less, photos.sample(240, "cpu", seed=seed, workers=workers), _amp(dev))
     if len(held):
         same = agreement(model, less, held)
         LOG.info(f"[slim] {len(held)} other photos: it finds {100 * same.pop('found'):.1f} % of the objects that the whole model "

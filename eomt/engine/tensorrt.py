@@ -59,6 +59,8 @@ MAX_BOX_GAP = 1e-3
 #: float16's on the probe by more than this share of their mean magnitude, the largest over them, is refused too.
 #: Right engines measured 0.007-0.013 (models with four attribute heads, single-photo and multiview).
 MAX_OTHER_GAP = 0.05
+#: INT8 is the default from this width of the ViT's tokens on, a B's: an S takes as long in float16 (RTX 3090).
+INT8_FROM = 768
 #: The outputs an engine must give finite values for.
 _CHECKED = ("class_queries_logits", "masks_queries_logits", "pred_boxes")
 #: Keyword arguments a set engine understands; any other keyword sends the call to PyTorch.
@@ -350,7 +352,8 @@ def fingerprint(model: torch.nn.Module) -> str:
     from .. import __version__
 
     h = hashlib.sha256(str(__version__).encode())
-    for name, t in {**model.state_dict(), **_ranges(model)}.items():
+    ranges = {f"{key}.{i}": t for key, found in _ranges(model).items() for i, t in enumerate(found)}
+    for name, t in {**model.state_dict(), **ranges}.items():
         t = t.detach().contiguous().reshape(-1)
         h.update(f"{name}:{tuple(t.shape)}:{t.dtype}".encode())
         h.update(t.view(torch.uint8).cpu().numpy().tobytes())
@@ -425,10 +428,10 @@ def _rounded(gaps: dict) -> dict:
 
 
 def _within(gaps: dict, max_gap: float, max_mask_gap: float) -> bool:
-    """Whether an engine is as close to its PyTorch copy as it should: within the limits, or in INT8 (where the smallest
-    difference can round to another step) closer than that copy is to the model."""
+    """Whether an engine is as close to its PyTorch copy as it should: within the limits, or in INT8 within twice the distance
+    from that copy to the model. The smallest difference can round to another step, so a right engine may be about as far."""
     limits, own = {"gap": max_gap, "mask_gap": max_mask_gap, "other_gap": MAX_OTHER_GAP}, gaps.get("int8", {})
-    return all(gaps[k] <= max(limit, own.get(k, 0.0)) for k, limit in limits.items())  # NaN: no
+    return all(gaps[k] <= max(limit, 2 * own.get(k, 0.0)) for k, limit in limits.items())  # NaN: no
 
 
 def _refusal(name, gaps: dict, max_gap: float, max_mask_gap: float) -> str:
@@ -691,8 +694,8 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
     Engines are kept in ``cache_dir`` (default :func:`default_cache_dir`), keyed by the model's :func:`fingerprint`:
     the next install of the same model loads them (``"loaded": True``, seconds) and checks them again.
 
-    ``int8``: the linear layers of the ViT blocks in INT8, by the ranges in the model's checkpoint; ``None``: if it has them. An
-    INT8 engine that strays or cannot be built is built again in float16.
+    ``int8``: the linear layers of the ViT blocks in INT8, by the ranges in the model's checkpoint; ``None``: if it has them and
+    is wide enough to gain (:data:`INT8_FROM`). An INT8 engine that strays or cannot be built is built again in float16.
 
     TensorRT never stops the model: an engine whose build fails (e.g. out of GPU memory) is left out (``"failed"``,
     with a warning) and its calls run in PyTorch; a ``cache_dir`` that cannot be written keeps the engines in memory
@@ -705,7 +708,10 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
     """
     device = next(model.parameters()).device
     report = {"engines": [], "refused": [], "failed": [], "skipped": None}
-    if int8 and not _ranges(model):
+    ranges = _ranges(model)
+    if int8 is None:  # the first are those of a channel each
+        int8 = bool(ranges) and len(next(iter(ranges.values()))[0]) >= INT8_FROM
+    elif int8 and not ranges:
         raise ValueError("int8: this checkpoint has no ranges to run in INT8 by; EoMT.slim measures them (with faster=0, "
                          "that alone)")
     ok, why = available(device)
@@ -721,7 +727,7 @@ def install(model: torch.nn.Module, shapes, *, cache_dir=None, max_gap: float = 
             LOG.warning(f"[tensorrt] {free_gb:.1f} GB free on {device}: the build may run short, and so may other jobs")
     started, engines, splits, trunks = time.perf_counter(), [], [], {}
     key = fingerprint(model) if keep else None
-    todo = [(shape, bool(_ranges(model)) if int8 is None else int8) for shape in dict.fromkeys(shapes)]
+    todo = [(shape, int8) for shape in dict.fromkeys(shapes)]
     while todo:
         (shape, low), t = todo.pop(0), time.perf_counter()
         again = low  # in float16: what INT8 cannot do

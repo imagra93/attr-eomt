@@ -275,7 +275,7 @@ def test_an_engine_whose_other_outputs_stray_is_refused(fake, tmp_path):
 def test_an_int8_engine_is_built_once_the_float16_one_is_right(fake, tmp_path, monkeypatch):
     calls, state = fake
     net, rounded = Tiny(), Tiny()
-    net.meta = {"int8": {"0.qkv": torch.ones(3)}}
+    net.meta = {"int8": {"0.qkv": (torch.ones(trt.INT8_FROM),)}}
     rounded.forward = lambda x, **kw: {**Tiny.forward(rounded, x),
                                        "class_queries_logits": torch.full((len(x), 4, 3), 15.0, dtype=x.dtype)}
     monkeypatch.setattr(trt, "_low", lambda model, int8: rounded if int8 else copy.deepcopy(model).half())
@@ -701,7 +701,7 @@ def test_real_engines_in_int8(tmp_path, db, family):
     with torch.no_grad():
         low = rounded(model)
         ref_one, ref_set = low(x[:1].half()), low(x.half(), one_set=True)
-        report = install(model, plan(model, 224, set_sizes=(2,)), cache_dir=tmp_path)
+        report = install(model, plan(model, 224, set_sizes=(2,)), int8=True, cache_dir=tmp_path)  # an S: not by default
         assert len(report["engines"]) == 2 and all(e["int8"] for e in report["engines"]), report
         for ref, out in ((ref_one, model(x[:1])), (ref_set, model(x, one_set=True))):
             assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
