@@ -204,8 +204,9 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
 
     ``shapes``: the ``(height, width)`` of the inputs; by default those of a whole photo at ``imgsz`` (one size or several;
     the trained one): the square, or for a model of rectangular inputs also 4:3, 16:9 and 3:4. ``max_det`` and ``score`` are the
-    checkpoint's by default: a photo with more objects than ``max_det`` loses the worst. ``dtype`` of the weights: ``"fp16"`` for
-    a GPU; a CPU wants ``"fp32"``. ``opset`` 18: the newest whose ``GridSample`` the browsers' WebGPU runs.
+    checkpoint's by default: a photo with more objects than ``max_det`` loses the worst. ``dtype`` of the weights: ``"fp16"``, half
+    the file, for a GPU (a browser also adds up in float16, and strays more: 1 object in 100); a CPU wants ``"fp32"``. ``opset``
+    18: the newest whose ``GridSample`` the browsers' WebGPU runs.
 
     Returns ``{"graphs": [{"path", "shape", "gaps", "ops"}], "refused": [...], "weights": path, "mb"}``."""
     ok, why = available()

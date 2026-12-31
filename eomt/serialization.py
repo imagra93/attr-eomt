@@ -608,7 +608,8 @@ def format_summary(summary: dict[str, Any]) -> str:
         arch.append(f"FPN{tuple(summary['fpn_scales'])}")
     if summary.get("detail_branch"):
         db = summary["detail_branch"]
-        arch.append(f"detail branch (width {db.get('width')}, fine {db.get('fine')}, upscale {db.get('upscale')})")
+        arch.append(f"detail branch (width {db.get('width')}, fine {db.get('fine')}, upscale {db.get('upscale')}, "
+                    f"deform {db.get('deform')})")
     if summary.get("arch"):
         arch.append(_slimmed(summary["arch"]))
     if summary.get("int8"):

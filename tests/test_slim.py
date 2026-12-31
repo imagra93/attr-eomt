@@ -242,8 +242,10 @@ def test_how_alike_two_models_see(model, folder, monkeypatch):
 def test_from_a_checkpoint_to_a_faster_one(model, folder, tmp_path):
     save_checkpoint(checkpoint_of(model), tmp_path / "whole.pt")
     whole = EoMT(tmp_path / "whole.pt", device="cpu")
-    fast = whole.slim(folder, save=tmp_path / "fast.pt", mlp=0.5, fpn_blocks=[3], steps=2, batch=2, workers=0)
-    assert fast.model.arch == {"layers": [768] * 8 + [1536] * 4, "fpn_blocks": [3]} and "slimmed" in format_summary(fast.info())
+    fast = whole.slim(folder, save=tmp_path / "fast.pt", mlp=0.5, fpn_blocks=[3], detail_branch={"deform": False}, steps=2, batch=2,
+                      workers=0)
+    assert fast.model.arch == {"layers": [768] * 8 + [1536] * 4, "fpn_blocks": [3]}
+    assert "slimmed" in format_summary(fast.info()) and "deform False" in format_summary(fast.info())
     with pytest.raises(ValueError, match="not both"):
         whole.slim(folder, save=tmp_path / "no.pt", faster=0.3, mlp=0.5)
     with pytest.raises(ValueError, match="from 0 to 1"):
