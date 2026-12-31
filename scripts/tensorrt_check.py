@@ -12,9 +12,10 @@ The setting is the one a service gives ``EoMT(path, tensorrt=...)`` or ``$EOMT_T
 predicted together and linked. Each use runs in PyTorch float32 (the reference), PyTorch bfloat16 (predict's default)
 and TensorRT float16 (one compile for all of them), and prints, for bfloat16 and for TensorRT against float32:
 
-- the photos whose detections all match float32's (same class, mask IoU >= 0.5), the detections without a match, the
-  largest score move and the mean mask IoU of the matched ones (and with sets, the subjects linked the same way).
-  float16 engines are not bit-identical to PyTorch; TensorRT should be about as close to float32 as bfloat16 is;
+- the photos whose detections all match float32's (same class, IoU >= 0.5 of the masks, or of a detector's boxes), the
+  detections without a match, the largest score move and the mean IoU of the matched ones (and with sets, the subjects
+  linked the same way).
+  Engines are not bit-identical to PyTorch; in float16 they should be about as close to float32 as bfloat16 is;
 - the passes that ran in TensorRT and in PyTorch (any in PyTorch: a use the setting does not cover);
 - whether a second run gives bit-identical outputs, and the median time per photo of each;
 - the GPU memory the engines take.
@@ -38,33 +39,19 @@ import torch
 from eomt import EoMT
 from eomt.engine.predict import link_results, max_views
 from eomt.engine.tensorrt import ENV, report, setting
+from eomt.engine.validate import _greedy_pairs, _shape_iou
 
 SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 
 
 def match(ref: dict, out: dict) -> tuple[int, list, list]:
-    """Greedy one-to-one matching of ``out``'s detections to ``ref``'s, same class and mask IoU >= 0.5, best IoU
-    first: (unmatched detections of both, [score move], [mask IoU]) of the matched pairs."""
-    n, k = int(ref["num_detections"]), int(out["num_detections"])
-    if not n or not k:
-        return n + k, [], []
-    a = torch.as_tensor(np.asarray(ref["masks"])).reshape(n, -1).float()
-    b = torch.as_tensor(np.asarray(out["masks"])).reshape(k, -1).float()
-    inter = a @ b.T
-    iou = inter / (a.sum(1)[:, None] + b.sum(1)[None, :] - inter).clamp(min=1)
-    iou[torch.as_tensor(ref["classes"])[:, None] != torch.as_tensor(out["classes"])[None, :]] = 0
-    moves, ious, used_a, used_b = [], [], set(), set()
-    for flat in torch.argsort(iou.flatten(), descending=True).tolist():
-        i, j = divmod(flat, k)
-        if iou[i, j] < 0.5:
-            break
-        if i in used_a or j in used_b:
-            continue
-        used_a.add(i)
-        used_b.add(j)
-        moves.append(abs(float(ref["scores"][i]) - float(out["scores"][j])))
-        ious.append(float(iou[i, j]))
-    return n + k - 2 * len(used_a), moves, ious
+    """Greedy one-to-one matching of ``out``'s detections to ``ref``'s, same class and mask (or box) IoU >= 0.5, best IoU
+    first: (unmatched detections of both, [score move], [IoU]) of the matched pairs."""
+    iou = _shape_iou(*(torch.as_tensor(np.asarray(r["masks"] if "masks" in r else r["boxes"])) for r in (ref, out)))
+    iou[np.asarray(ref["classes"])[:, None] != np.asarray(out["classes"])[None, :]] = 0
+    pairs = _greedy_pairs(iou, 0.5) if iou.size else []
+    moves = [abs(float(ref["scores"][i]) - float(out["scores"][j])) for i, j in pairs]
+    return sum(iou.shape) - 2 * len(pairs), moves, [float(iou[i, j]) for i, j in pairs]
 
 
 def compare(refs: list, outs: list) -> dict:
@@ -164,7 +151,7 @@ def main() -> None:
         if report(m) is None:
             raise SystemExit("no engine in use")
         trt = {}
-        print(f"\n{'':26} {'photos':>6} | {'same as fp32':>12} {'unmatched':>9} {'max move':>8} {'mask IoU':>8} | "
+        print(f"\n{'':26} {'photos':>6} | {'same as fp32':>12} {'unmatched':>9} {'max move':>8} {'IoU':>8} | "
               f"{'passes in TRT':>13} {'in PyTorch':>10} | {'run twice':>9} {'ms/photo':>8}")
         for use in uses:
             before = dict(report(m)["passes"])

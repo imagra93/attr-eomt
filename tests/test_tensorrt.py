@@ -8,6 +8,7 @@ import types
 import weakref
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -457,6 +458,11 @@ def test_the_gap_is_the_class_logits_share_and_nan_when_not_finite():
     assert trt.mask_gap(ref, out) == pytest.approx(0.125)
     out["masks_queries_logits"][0, 1, 0, 0] = float("nan")
     assert trt.mask_gap(ref, out) != trt.mask_gap(ref, out)
+    ref["pred_boxes"], out["pred_boxes"] = torch.full((1, 4, 4), 0.5), torch.full((1, 4, 4), 0.5)
+    out["pred_boxes"][0, 0] = 0.1  # a query that looks elsewhere
+    assert trt.mask_gap(ref, out) == 0
+    out["pred_boxes"] = ref["pred_boxes"] + torch.tensor([0.5 / 184, 0.5 / 184, 0.0, 0.0])  # half a cell of the map: the centres
+    assert trt.mask_gap(ref, out) > trt.MAX_MASK_GAP
 
 
 def test_without_a_gpu_nothing_changes():
@@ -584,6 +590,35 @@ def test_the_box_model_exports(one_set):
         ref, out = net(x), torch.export.export(net, (x,)).module()(x)
     for k in ("class_queries_logits", "pred_boxes", "quality_logits"):
         assert torch.allclose(ref[k], out[k], atol=1e-4), k
+
+
+def test_the_check_script_matches_masks_and_boxes():
+    from scripts.tensorrt_check import match
+
+    def result(boxes, classes):
+        boxes = np.array(boxes, np.float32).reshape(-1, 4)
+        return {"boxes": boxes, "classes": np.array(classes, int), "scores": np.linspace(0.9, 0.8, len(boxes))}
+
+    def drawn(r):
+        grid = np.arange(20)
+        return {**r, "masks": np.array([(grid[:, None] >= y0) & (grid[:, None] < y1) & (grid >= x0) & (grid < x1)
+                                        for x0, y0, x1, y1 in r["boxes"]]).reshape(-1, 20, 20)}
+
+    ref = result([[0, 0, 10, 10], [10, 10, 20, 20]], [0, 1])
+    out = result([[10, 10, 20, 20], [0, 0, 10, 8], [0, 0, 10, 10]], [1, 0, 2])  # the last: another class
+    for a, b in ((ref, out), (drawn(ref), drawn(out))):
+        left, moves, ious = match(a, b)
+        assert left == 1 and sorted(ious) == pytest.approx([0.8, 1.0]) and max(moves) == pytest.approx(0.1)
+        assert match(a, {k: v[:0] for k, v in b.items()}) == (2, [], [])
+
+
+@pytest.mark.parametrize("db,family", FAMILIES)
+def test_no_fraction_is_added_to_whole_numbers(db, family):
+    """torch-tensorrt makes the 0.5 of ``whole_numbers + 0.5`` whole too: a box half a cell off, without an error."""
+    graph = torch.export.export(_live(db, family), (torch.randn(1, 3, 224, 224),)).run_decompositions().graph
+    whole = [n for n in graph.nodes if n.op == "call_function" and any(isinstance(a, float) and a % 1 for a in n.args)
+             and any(isinstance(a, torch.fx.Node) and not a.meta["val"].is_floating_point() for a in n.args)]
+    assert not [n for n in whole if "where" not in str(n.target)], whole
 
 
 def test_cross_view_pool_ceil_mode_only_when_it_matters():

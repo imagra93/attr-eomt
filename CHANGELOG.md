@@ -29,6 +29,11 @@ as before, and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
   shape, which share one file of weights, with standard operators only (opset 18). One photo in; the `max_det` best queries out:
   scores by class, masks (or boxes) and the attributes, decoded. Each graph is run by ONNX Runtime and compared with PyTorch, and
   refused if it strays; classes, attributes, normalisation and thresholds go in its metadata.
+- **Fix**: a detector's boxes in TensorRT were half a cell of its map off (1.75 px of 644), up and to the left: torch-tensorrt adds
+  0.5 to a whole number as 0. An L lost 0.10 of box mAP. The engine passed the check of the boxes, which looked at their mean; it
+  now looks at the median box, and refuses more than 0.6 px. **A detector that runs in TensorRT needs this version**; one of masks is
+  the same. (`compile("torch")` was not affected.)
+- **Fix**: `scripts/tensorrt_check.py` takes a detector too.
 
 ## 3.3.0 (2026-12-27)
 

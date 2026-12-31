@@ -664,8 +664,8 @@ m.uncompile()                                # back to PyTorch
 
 `compile` builds float16 engines for the passes a use makes (a 2.0x faster forward for EoMT-L at 644 px on an
 RTX 5090, 1.5x for a set of 4 photos), checks each against PyTorch on a seeded probe and refuses one whose class
-logits, masks or other outputs (attribute heads, quality, embeddings) stray or are not finite (the masks too: the
-pixel-detail branch only feeds them; limits `max_gap` / `max_mask_gap`), and swaps the model's forward for a
+logits, masks (or boxes) or other outputs (attribute heads, quality, embeddings) stray or are not finite (the masks too:
+the pixel-detail branch only feeds them; limits `max_gap` / `max_mask_gap`), and swaps the model's forward for a
 dispatcher: a pass an engine takes runs there, any other runs in PyTorch as before,
 with a warning the first time. Every module of the model goes in one engine, the pixel-detail branch and the
 cross-view sublayers included; sets take a trunk and a head engine (with rectangular inputs, a trunk engine per shape, and

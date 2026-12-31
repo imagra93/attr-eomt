@@ -48,6 +48,10 @@ MAX_GAP = 0.1
 #: (mean absolute difference over mean absolute value) is refused too: the class logits do not see the pixel-detail
 #: branch, which only feeds the masks. Right engines measured 0.004-0.005; the branch's 368 px step left out, 0.03-0.04.
 MAX_MASK_GAP = 0.02
+#: The same limit for the boxes of the detect family: the median over the queries of how far the side or the centre of a box is
+#: that strays most, as a share of the input's side (0.6 px at 644 px).
+#: Right engines measured up to 3e-4; those with boxes half a cell of the map off, which cost 0.1 of box mAP, 3.5e-3 and more.
+MAX_BOX_GAP = 1e-3
 #: An engine whose other outputs (attribute heads, quality logits, query and photo embeddings) stray from PyTorch
 #: float16's on the probe by more than this share of their mean magnitude, the largest over them, is refused too.
 #: Right engines measured 0.007-0.013 (models with four attribute heads, single-photo and multiview).
@@ -366,12 +370,16 @@ def engine_gap(ref: dict, out: dict) -> float:
 
 
 def mask_gap(ref: dict, out: dict) -> float:
-    """How far an engine's mask logits (the detect family's boxes) are from the reference's: the mean absolute difference as
-    a share of the reference's mean magnitude; NaN when any of them is not finite."""
+    """How far an engine's mask logits are from the reference's: the mean absolute difference as a share of the reference's
+    mean magnitude; NaN when any of them is not finite. Of the detect family's boxes, the largest difference in each and the
+    median of those (on noise, a few queries see another thing for nothing), on the masks' scale: :data:`MAX_BOX_GAP` is
+    :data:`MAX_MASK_GAP`."""
     key = "pred_boxes" if "pred_boxes" in ref else "masks_queries_logits"
     a, b = ref[key].float(), out[key].float()
     if not torch.isfinite(b).all():
         return float("nan")
+    if key == "pred_boxes":
+        return float((a - b).abs().amax(-1).median()) * MAX_MASK_GAP / MAX_BOX_GAP
     return float((a - b).abs().mean() / a.abs().mean().clamp(min=1e-6))
 
 

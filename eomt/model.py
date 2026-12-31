@@ -524,7 +524,8 @@ def _span(line: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         cross = inner / (inner - outer).clamp(min=0.1)  # a bounded gradient where the map is flat
         return torch.where((at + out < 0) | (at + out >= n), 0.5, cross.clamp(0.0, 1.0))  # the last cell: to its border
 
-    start, end = first + 0.5 - edge(first, -1), last + 0.5 + edge(last, 1)
+    # as floats first: torch-tensorrt adds 0.5 to a whole number as 0, half a cell off
+    start, end = first.to(line.dtype) + 0.5 - edge(first, -1), last.to(line.dtype) + 0.5 + edge(last, 1)
     return (start / n)[..., 0], (end / n)[..., 0]
 
 
