@@ -871,7 +871,7 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
     batches it takes over from the whole-model batch engine). An engine whose batches another one takes is left out.
 
     A model of rectangular inputs (``model.rect``) takes an engine of each instead at every size of the whole photo: 4:3,
-    16:9, 3:4 and the square, where any other photo goes, or in the smallest that holds it. The photos of its sets mix
+    16:9, 3:4, 9:16 and the square, where any other photo goes, or in the smallest that holds it. The photos of its sets mix
     shapes: with ``set_sizes``, a trunk engine of each shape, for the sets of any size (``EngineShape(trunk=True)``)."""
     ps = int(getattr(model, "patch_size", 14))
     side = max(ps, (int(imgsz) // ps) * ps)
@@ -880,7 +880,7 @@ def plan(model: torch.nn.Module, imgsz: int, *, batch: int = 1, tta=None, max_im
         """The inputs a whole photo is predicted on at ``size``."""
         if not getattr(model, "rect", False):
             return [size]
-        rects = dict.fromkeys(rect_canvas(h, w, size, ps) for h, w in ((3, 4), (9, 16), (4, 3)))
+        rects = dict.fromkeys(rect_canvas(h, w, size, ps) for h, w in ((3, 4), (9, 16), (4, 3), (16, 9)))
         return [*(hw for hw in rects if hw != (size, size)), size]
 
     shapes = [EngineShape(s) for s in whole(side)]

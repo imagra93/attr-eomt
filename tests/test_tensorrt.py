@@ -450,12 +450,13 @@ def test_a_model_of_rectangular_inputs_has_an_engine_per_shape(fake, tmp_path):
 
     net = Tiny()
     net.rect = True
-    shapes = [EngineShape((504, 644)), EngineShape((364, 644)), EngineShape((644, 504)), EngineShape(644)]
-    assert plan(net, 644) == shapes and [str(s) for s in shapes] == ["644x504px x1", "644x364px x1", "504x644px x1", "644px x1"]
-    assert len(plan(net, 644, batch=8)) == 8
+    shapes = [EngineShape(hw) for hw in ((504, 644), (364, 644), (644, 504), (644, 364), 644)]
+    assert plan(net, 644) == shapes and [str(s) for s in shapes] == ["644x504px x1", "644x364px x1", "504x644px x1", "364x644px x1",
+                                                                     "644px x1"]
+    assert len(plan(net, 644, batch=8)) == 10
     tta = plan(net, 644, tta=TTAConfig.resolve(True, False))  # the 1.5x pass too
-    assert tta[:4] == shapes and EngineShape((728, 966)) in tta and EngineShape(966) in tta
-    install(net, plan(net, 644), cache_dir=tmp_path)
+    assert tta[:5] == shapes and EngineShape((728, 966)) in tta and EngineShape(966) in tta
+    install(net, [s for s in shapes if s.hw != (644, 364)], cache_dir=tmp_path)  # one that could not be built
     photos = [(483, 644), (300, 644), (644, 362), (644, 644), (500, 644)]  # their content at 644 px
     metas = [make_preprocess_meta(True, hw, 644) for hw in photos]
     groups = {tuple(x.shape[-2:]): (idx, net(x)["by"]) for idx, x, _ in rect_inputs(torch.zeros(5, 3, 644, 644), metas, net)
