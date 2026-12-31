@@ -306,6 +306,21 @@ def test_the_dispatcher_takes_the_input_by_keyword_and_lets_the_model_go(fake, t
         gc.enable()
 
 
+def test_a_torch_tensorrt_that_keeps_the_calls_it_was_imported_from_keeps_no_model(monkeypatch, tmp_path):
+    (tmp_path / "torch_tensorrt.py").write_text(f"import sys\n__version__ = {str(torch.__version__)!r}\nkept = sys._getframe()\n")
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.setitem(sys.modules, "tensorrt", None)
+    monkeypatch.setitem(sys.modules, "torch_tensorrt", None)
+    del sys.modules["torch_tensorrt"]
+
+    def use(net):
+        return trt.available("cuda"), weakref.ref(net)
+
+    ready, gone = use(Tiny())
+    gc.collect()
+    assert ready == (True, "") and gone() is None
+
+
 def test_engines_are_kept_per_gpu_and_tensorrt_under_any_cache_folder(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "torch_tensorrt", types.SimpleNamespace(__version__="2.14.0"))
     monkeypatch.setitem(sys.modules, "tensorrt", types.SimpleNamespace(__version__="11.1.0.106"))

@@ -27,6 +27,7 @@ import collections
 import contextlib
 import copy
 import hashlib
+import importlib
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ import tempfile
 import time
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -278,8 +280,9 @@ def available(device) -> tuple[bool, str]:
     the installed torch's minor version, and a TensorRT not in :data:`BAD_TENSORRT`."""
     if torch.device(device).type != "cuda":
         return False, f"no CUDA device ({device})"
-    try:
-        import torch_tensorrt
+    try:  # in a thread of its own: a package that it imports keeps the calls it was imported from, and with them the first model
+        with ThreadPoolExecutor(1) as pool:
+            torch_tensorrt = pool.submit(importlib.import_module, "torch_tensorrt").result()
     except ImportError:
         return False, 'torch-tensorrt is not installed: pip install "attr-eomt[tensorrt]" (the one matching your torch)'
     if _minor(torch_tensorrt.__version__) != _minor(torch.__version__):
