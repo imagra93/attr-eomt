@@ -1068,8 +1068,14 @@ class EoMTEncoder(nn.Module):
         if self.family == "detect" and self.box_head is not None:
             return self.box_head(query_tokens), class_logits
 
+        return self.masks(query_tokens, logits, grid_size, upscale_steps, detail), class_logits
+
+    def masks(self, query_tokens: torch.Tensor, logits: torch.Tensor, grid_size: tuple[int, int],
+              upscale_steps: int | None = None, detail: dict | None = None) -> torch.Tensor:
+        """The mask logits ``(B, K, h, w)`` of ``query_tokens`` ``(B, K, hidden)``, all the queries or some of them, over the
+        patches of the final tokens ``logits`` (:meth:`predict`)."""
         num_prefix = self.embeddings.num_prefix_tokens
-        prefix_tokens = logits[:, num_queries + num_prefix :, :]
+        prefix_tokens = logits[:, self.config.num_queries + num_prefix :, :]
         prefix_tokens = prefix_tokens.transpose(1, 2)
         prefix_tokens = prefix_tokens.reshape(prefix_tokens.shape[0], -1, *grid_size)
 
@@ -1078,7 +1084,7 @@ class EoMTEncoder(nn.Module):
         mask_logits = torch.einsum("bqc, bchw -> bqhw", query_tokens, prefix_tokens)
         if detail is not None and self.detail_branch is not None:
             mask_logits = self.detail_branch.refine(mask_logits, query_tokens, detail, final=upscale_steps is None)
-        return mask_logits, class_logits
+        return mask_logits
 
     def _predict(self, *args):
         """:meth:`predict`, recomputed in the backward pass when :attr:`recompute_masks` is set (the same gradients)."""

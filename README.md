@@ -575,7 +575,7 @@ that regresses boxes out of nothing.
 | Training | attribute heads, rectangular inputs, `keep_empty`, crowds left out of the loss, `imgsz_mix`, every option of `aug` |
 | Several photos | `multiview`: cross-view attention, the set matcher, LoRA, partial labels; `model.match()`, `predict(subject=True)` |
 | Validation | `bbox/mAP`, `photo/f1`, `subject/f1`, `sets/bbox/mAP_{alone,set}`, the links; `conf_thres: auto`, threshold sweeps |
-| Inference | `augment`, `tiles`, `score: quality` / `class`, `compile()` |
+| Inference | `augment`, `tiles`, `score: quality` / `class`, `compile()`, `slim()`, `export("onnx")` |
 
 What is different without masks:
 
@@ -634,7 +634,8 @@ number for an application that lists what a subject has (`best_key: subject/f1`)
 
 ## Faster inference
 
-Two things that add up: the same model run better (`compile`) and a smaller model made out of it (`slim`).
+Three things that add up: the same model run better (`compile`), a smaller model made out of it (`slim`), and the network
+without PyTorch (`export`).
 
 **`compile("torch")`** needs nothing else installed.
 
@@ -730,7 +731,7 @@ reach the newest.
 fast = m.slim("photos/")                    # without what this model hardly misses; a few thousand photos like yours
 fast = m.slim("photos/", faster=0.3)        # or until the network takes 30 % less time a photo
 fast.val("data.yaml")                       # what it costs, on labels: compare with m.val("data.yaml")
-fast.compile("torch")                       # and it compiles and trains like any other
+fast.compile("torch")                       # and it compiles, exports and trains like any other
 ```
 
 Left out, the photos are those the model was trained on. The faster model is written to `save` (`runs/slim/fast.pt`), and the log
@@ -765,6 +766,40 @@ can be trained on, and slimmed again. A multi-view model is healed on photos one
 
 </details>
 
+**ONNX**, for what runs without PyTorch (a browser, a phone, a CPU, a service in another language), with
+`pip install "attr-eomt[onnx]"`:
+
+```python
+m.export("onnx", "deploy/")                 # a graph per input shape (644x504.onnx, ...) and weights.bin, which they share
+m.export("onnx", "deploy/", imgsz=504, dtype="fp16")   # a smaller input, float16 weights (for a GPU)
+```
+
+<details>
+<summary><b>What the graphs take and give</b></summary>
+
+One photo, prepared as `eomt.preprocess` does, and the `max_det` best queries, with their masks already made:
+
+```python
+import json
+import numpy as np
+import onnxruntime as ort
+from eomt.preprocess import open_image, preprocess_numpy
+
+s = ort.InferenceSession("deploy/644x504.onnx")
+meta = json.loads(s.get_modelmeta().custom_metadata_map["eomt"])      # classes, attributes, size, mean and std, thresholds
+x, _ = preprocess_numpy(open_image("photo.jpg"), meta["imgsz"], mean=meta["mean"], std=meta["std"])
+out = dict(zip([o.name for o in s.get_outputs()], s.run(None, {"image": x[None, :, :meta["height"], :meta["width"]]})))
+keep = out["scores"].max(1) > meta["conf_thres"]
+labels, masks = out["scores"].argmax(1)[keep], out["masks"][keep] > 0  # masks over the input, at a smaller scale
+# out["attr_<name>"]: the probabilities of each category, or the value of a numeric attribute
+```
+
+The photo goes at the top left of the input, so a box or a mask goes back to the photo with the scale alone. The graphs use standard
+operators (opset 18), and each is run by ONNX Runtime and compared with PyTorch before it is kept. On an NVIDIA GPU, PyTorch and
+TensorRT are faster than ONNX Runtime.
+
+</details>
+
 ## Checkpoints
 
 A checkpoint is a self-describing `torch.save` dict: the weights plus everything needed to rebuild and run the model
@@ -781,7 +816,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | `scripts/val.py` | validate (`--augment`, `--tiles`, `--flip`, `--score`, `--multiview`, `--run`, `--sets-file`) |
 | `scripts/predict.py` | predict and render images (`--subject`, `--tiles`, `--batch`, `--score`) |
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`, `--score`) |
-| `scripts/export.py` | a bf16 copy of a checkpoint |
+| `scripts/export.py` | a bf16 copy of a checkpoint, or its ONNX graphs (`--onnx`, `--imgsz`, `--dtype fp16`) |
 | `scripts/slim.py` | a faster model out of a trained one, on photos without labels (`--faster`, or what goes: `--mlp`, `--blocks`...) |
 | `scripts/average.py` | the average of several checkpoints' weights (`WEIGHTS:SHARE`, `--calibrate`, `--alone`) |
 | `scripts/info.py` | a checkpoint's metadata |
@@ -795,7 +830,6 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 
 - Pretrained COCO weights on the Hugging Face Hub (`EoMT.from_pretrained` is in place), a runnable sample dataset, and a
   public multi-photo dataset for `multiview` and matching.
-- ONNX export.
 
 ## License
 

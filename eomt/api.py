@@ -548,6 +548,24 @@ class EoMT:
                              "will see" + (" (those it was trained on are not here)" if data is None else ""))
         return [Path(images) / photo["file_name"] for photo in json.loads(Path(record).read_text())["images"]]
 
+    # ----------------------------------------------------------------- export
+    def export(self, format: str = "onnx", save: str | Path = "runs/export", *, imgsz: int | list[int] | None = None,
+               shapes: list[tuple[int, int]] | None = None, max_det: int | None = None, score: str | None = None,
+               dtype: str = "fp32", opset: int = 18) -> dict:
+        """Write this model for what runs without PyTorch, one photo at a time: ``<width>x<height>.onnx`` in the folder ``save``,
+        a graph per input shape, and ``weights.bin``, the weights they share (:func:`eomt.engine.onnx.export`, which says what
+        goes in and out). ``imgsz``: one input size or several (the trained one); ``shapes``: the ``(height, width)`` to write
+        instead of those of whole photos; ``max_det`` / ``score``: the checkpoint's by default; ``dtype="fp16"``: the weights in
+        float16, for a GPU. Each graph is run by ONNX Runtime and compared with PyTorch first; one that strays is not written.
+        Needs ``pip install "attr-eomt[onnx]"``. Returns the graphs written, with how far each is from PyTorch."""
+        if format != "onnx":
+            raise ValueError(f"format {format!r}: 'onnx'")
+        from .engine.onnx import export
+
+        sizes = None if imgsz is None else [_resolve_imgsz(s, self.model) for s in
+                                            (imgsz if isinstance(imgsz, (list, tuple)) else [imgsz])]
+        return export(self.model, save, imgsz=sizes, shapes=shapes, max_det=max_det, score=score, dtype=dtype, opset=opset)
+
     # ------------------------------------------------------------------- info
     def info(self, *, verbose: bool = True) -> dict:
         """Summarize this model's checkpoint metadata (a model loaded from a checkpoint; :meth:`save` one first)."""

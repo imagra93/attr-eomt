@@ -30,7 +30,7 @@ jobs:
       - name: Install project (CPU torch)
         env:
           UV_TORCH_BACKEND: cpu
-        run: uv pip install -e ".[dev]"
+        run: uv pip install -e ".[dev,onnx]"
 
       - name: Run tests
         run: uv run --no-sync pytest -q

@@ -1,0 +1,65 @@
+"""ONNX export (eomt.engine.onnx): each graph answers what PyTorch does, on the CPU (needs the ``onnx`` extra)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+pytest.importorskip("onnxscript")
+pytest.importorskip("onnxruntime")
+import onnx  # noqa: E402
+
+from eomt import build_model  # noqa: E402
+from eomt.config import AuxHeadSpec  # noqa: E402
+from eomt.engine.onnx import export, session  # noqa: E402
+from eomt.postprocess import query_scores  # noqa: E402
+
+IMGSZ = 112
+HEADS = [AuxHeadSpec("grade", 3, {0: "a", 1: "b", 2: "c"}), AuxHeadSpec("size", 1, regression=True, log=True, mean=2.0, std=1.5)]
+
+
+def _model(**kw):
+    torch.manual_seed(0)
+    m = build_model("s", nc=2, imgsz=IMGSZ, aux_heads=HEADS, fpn_scales=(2.0, 1.0, 0.5),
+                    detail_branch={"width": 16, "fine": True, "upscale": True, "deform": True}, **kw).eval()
+    for p in m.parameters():
+        p.data += 0.02 * torch.randn_like(p)
+    m.rect = True
+    return m
+
+
+def test_a_slimmed_model_in_two_shapes_that_share_their_weights(tmp_path):
+    m = _model(arch={"layers": [1536, 768, 0] + [1536] * 8, "fpn_blocks": [0, 3]}, names={0: "cat", 1: "dog"})
+    m.inference = {"max_det": 20, "score": "quality", "conf_thres": 0.4}
+    rep = export(m, tmp_path, shapes=[(84, 112), (112, 84)])
+    assert [Path(g["path"]).name for g in rep["graphs"]] == ["112x84.onnx", "84x112.onnx"] and not rep["refused"]
+    assert sum(p.stat().st_size for p in tmp_path.glob("*.onnx")) < 0.2 * (tmp_path / "weights.bin").stat().st_size
+    x = torch.randn(1, 3, 84, 112, generator=torch.Generator().manual_seed(3))
+    names = ["scores", "masks", "attr_grade", "attr_size", "query"]
+    got = dict(zip(names, map(torch.as_tensor, session(rep["graphs"][0]["path"]).run(names, {"image": x.numpy()}))))
+    with torch.no_grad():
+        out = m(x)
+    score, label = query_scores(*(out[k][0] for k in ("class_queries_logits", "masks_queries_logits", "quality_logits")))
+    at = got["query"].long()
+    assert at.tolist() == score.topk(20).indices.tolist()  # the 20 best queries, best first
+    torch.testing.assert_close(got["scores"].amax(1), score[at], atol=1e-4, rtol=0)
+    assert got["scores"].argmax(1).tolist() == label[at].tolist()
+    torch.testing.assert_close(got["masks"], out["masks_queries_logits"][0][at], atol=2e-3, rtol=2e-3)
+    aux = out["aux_queries_logits"]
+    torch.testing.assert_close(got["attr_grade"], aux["grade"][0][at].softmax(-1), atol=1e-4, rtol=0)
+    torch.testing.assert_close(got["attr_size"], out["aux_queries_values"]["size"][0][at], atol=1e-3, rtol=1e-3)
+    meta = {p.key: p.value for p in onnx.load(rep["graphs"][0]["path"], load_external_data=False).metadata_props}
+    meta = json.loads(meta["eomt"])
+    assert (meta["height"], meta["width"], meta["max_det"], meta["conf_thres"]) == (84, 112, 20, 0.4)
+    assert meta["names"] == {"0": "cat", "1": "dog"} and [a["name"] for a in meta["attributes"]] == ["grade", "size"]
+
+
+def test_boxes_and_a_graph_that_strays(tmp_path):
+    m = _model(family="detect", box_maps=True)
+    rep = export(m, tmp_path / "boxes", shapes=[(112, 112)], max_det=10)
+    assert len(rep["graphs"]) == 1 and set(rep["graphs"][0]["gaps"]) == {"query", "scores", "boxes", "attr_grade", "attr_size"}
+    rep = export(m, tmp_path / "none", shapes=[(112, 112)], max_det=10, dtype="fp16", max_gap=1e-9)
+    assert not rep["graphs"] and len(rep["refused"]) == 1 and not list((tmp_path / "none").iterdir())  # nothing is left

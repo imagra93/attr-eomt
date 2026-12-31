@@ -23,7 +23,12 @@ as before, and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
     place of the blocks that go, the neurons that explain most (optimal brain surgeon), the last layer of each MLP again.
   - `heal` trains the result to answer what the whole model answers, query by query, on photos one by one.
   - `agreement` says, without labels, how alike two models see: the objects both find, and the same attributes.
-  - A checkpoint says what a slimmed model lacks (`arch`; `scripts/info.py`), and it loads, trains, averages and compiles like any other.
+  - A checkpoint says what a slimmed model lacks (`arch`; `scripts/info.py`), and it loads, trains, averages, compiles and exports
+    like any other.
+- **ONNX export** (`EoMT.export("onnx", folder)`, `scripts/export.py --onnx`, `pip install "attr-eomt[onnx]"`): a graph per input
+  shape, which share one file of weights, with standard operators only (opset 18). One photo in; the `max_det` best queries out:
+  scores by class, masks (or boxes) and the attributes, decoded. Each graph is run by ONNX Runtime and compared with PyTorch, and
+  refused if it strays; classes, attributes, normalisation and thresholds go in its metadata.
 
 ## 3.3.0 (2026-12-27)
 
