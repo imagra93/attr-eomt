@@ -13,6 +13,15 @@ as before, and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
   - Its outputs are as far from float32's as those of bf16. The copy is checked on a seeded probe first, as a TensorRT engine is,
     and not used if it strays; `compile` returns the gaps.
   - The model itself stays as it was, beside the copy: more GPU memory (L: 2.2 GB against 1.4).
+- **TensorRT in INT8** (`EoMT.compile(int8=...)`, `eomt.engine.int8`): the linear layers of the ViT blocks, in a checkpoint that has
+  the ranges of their inputs. `slim` measures them on photos without labels, and with `faster=0` does only that: the same model. L
+  15 % less time per photo than in float16 (RTX 3090). The mAP, the photo F1 and the attributes stay as they were in the four
+  models measured, of masks and of boxes (0.002 of mAP at most).
+  - It is what `compile()` does where the ranges are there; `int8=False`: float16, as before. An engine is built in float16 first
+    and has to pass the checks of always. Its INT8 one is then used unless it strays from PyTorch with the same rounding by more
+    than INT8 itself strays from the model.
+  - A channel hundreds of times larger than the others does not spend the range of all: each is divided by a factor of its own
+    (SmoothQuant).
 - **A faster model out of a trained one** (`EoMT.slim(photos)`, `slim(photos, faster=0.3)`, `scripts/slim.py`,
   `eomt.engine.slim`), of masks or of boxes, on photos without labels and with that model as its only teacher:
   - `scan` measures what each part that can go saves on this machine and how far the answers move without it, the attributes as

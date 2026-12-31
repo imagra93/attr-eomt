@@ -10,7 +10,8 @@ The setting is the one a service gives ``EoMT(path, tensorrt=...)`` or ``$EOMT_T
 (:func:`eomt.engine.tensorrt.setting`). The uses it covers: one photo; with ``batch`` > 1, predict's batches; with
 ``augment`` / ``tiles``, that test-time augmentation; with ``sets`` and a multiview model, each subject's photos
 predicted together and linked. Each use runs in PyTorch float32 (the reference), PyTorch bfloat16 (predict's default)
-and TensorRT float16 (one compile for all of them), and prints, for bfloat16 and for TensorRT against float32:
+and TensorRT (float16, or INT8 where the setting and the checkpoint say so; one compile for all of them), and prints,
+for bfloat16 and for TensorRT against float32:
 
 - the photos whose detections all match float32's (same class, IoU >= 0.5 of the masks, or of a detector's boxes), the
   detections without a match, the largest score move and the mean IoU of the matched ones (and with sets, the subjects
@@ -142,7 +143,7 @@ def main() -> None:
         torch.cuda.empty_cache()
         taken = (free - torch.cuda.mem_get_info()[0]) / 2**30
         print(f"compile: {time.perf_counter() - t:.0f} s, engines: "
-              + ", ".join(f"{e['shape']} (gaps {e['gap']} / {e['mask_gap']} / {e['other_gap']}"
+              + ", ".join(f"{e['shape']}{' INT8' * bool(e['int8'])} (gaps {e['gap']} / {e['mask_gap']} / {e['other_gap']}"
                           f"{', from disk' if e['loaded'] else ''})" for e in built["engines"])
               + (f"; refused: {[e['shape'] for e in built['refused']]}" if built["refused"] else "")
               + (f"; failed: {[(e['shape'], e['error']) for e in built['failed']]}" if built["failed"] else "")

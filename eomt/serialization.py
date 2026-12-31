@@ -32,9 +32,10 @@ SCHEMA_VERSION = "2.0"
 #: Checkpoint metadata about where the weights come from, kept on a loaded model (``model.meta``) so that a re-save
 #: (:meth:`eomt.EoMT.save`) carries it over: the run that made them, the epoch and the metrics row it was saved at, and
 #: the key ``best.pt`` was chosen on, how these weights were chosen (``selection``), what they are (``weights``: ``ema``
-#: or ``raw``) and the EMA's memory then; of an average (:func:`average_checkpoints`), whose it is.
+#: or ``raw``) and the EMA's memory then; of an average (:func:`average_checkpoints`), whose it is; and the ranges to run
+#: them in INT8 by (:mod:`eomt.engine.int8`).
 CARRIED_KEYS = ("run_config", "epoch", "metrics", "best_key", "best_metric", "dtype", "selection", "weights",
-                "ema_memory", "averaged")
+                "ema_memory", "averaged", "int8")
 
 
 def module_counts(keys) -> str:
@@ -360,7 +361,7 @@ def average_checkpoints(paths, shares=None, *, alone: bool = False) -> dict[str,
         have = [(ck["model"][name], x) for ck, x in zip(cks, shares) if name in ck["model"]]
         whole = len(have) == len(cks) and v.is_floating_point()
         state[name] = sum(t.double() * x for t, x in have).to(v.dtype) if whole else v.clone()
-    drop = ("epoch", "metrics", "best_metric", "best_key", "selection", "weights", "ema_memory")
+    drop = ("epoch", "metrics", "best_metric", "best_key", "selection", "weights", "ema_memory", "int8")
     return {**{k: v for k, v in last.items() if k not in drop}, "model": state,
             "averaged": [[str(p), x] for p, x in zip(paths, shares)]}
 
@@ -537,6 +538,7 @@ def summarize_checkpoint(path: str | Path) -> dict[str, Any]:
         "fpn_scales": ckpt.get("fpn_scales"),
         "detail_branch": ckpt.get("detail_branch"),
         "arch": ckpt.get("arch"),
+        "int8": bool(ckpt.get("int8")),
         "xview": ckpt.get("xview"),
         "matcher": ckpt.get("matcher"),
         "match_thres": ckpt.get("match_thres"),
@@ -609,6 +611,8 @@ def format_summary(summary: dict[str, Any]) -> str:
         arch.append(f"detail branch (width {db.get('width')}, fine {db.get('fine')}, upscale {db.get('upscale')})")
     if summary.get("arch"):
         arch.append(_slimmed(summary["arch"]))
+    if summary.get("int8"):
+        arch.append("INT8 ranges")
     if summary.get("xview"):
         arch.append(f"cross-view (<= {summary['xview'].get('max_views')} photos)")
     if summary.get("matcher"):

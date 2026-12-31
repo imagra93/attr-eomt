@@ -30,6 +30,7 @@ from ..preprocess import open_image, preprocess_numpy, rect_canvas
 from ..serialization import checkpoint_of, model_of
 from .batches import Batches
 from .fast import fused
+from .int8 import measure
 from .predict import _amp_dtype, _iter_sources, predict_batch
 from .validate import _greedy_pairs, _shape_iou
 
@@ -296,7 +297,7 @@ def cut(model: torch.nn.Module, photos=None, *, blocks=(), mlp: float = 1.0, fpn
         ckpt["detail_branch"] = {**model.detail_cfg, **(detail_branch or {})} if detail_branch is not False else None
     if fpn_scales is not None:
         _levels(ckpt, fpn_scales)
-    for key in ("metrics", "best_metric", "best_key", "epoch", "selection"):  # those of the whole model
+    for key in ("metrics", "best_metric", "best_key", "epoch", "selection", "int8"):  # those of the whole model
         ckpt.pop(key, None)
     return model_of({**ckpt, "arch": arch or None}, spare=True).to(dev).train(model.training)
 
@@ -541,11 +542,13 @@ def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: 
         raise ValueError(f"slim: how much faster (faster={faster}) or what goes ({', '.join(cuts)}), not both")
     photos = Photos(photos, model, most=max(steps * batch, 1000) + 200, seed=seed)  # no more headers read than photos used
     held, photos = photos.split(min(200, len(photos) // 5), seed=seed)
-    cuts = cuts or choose(scan(model, photos, workers=workers, seed=seed), faster)
+    cuts = cuts or ({} if faster == 0 else choose(scan(model, photos, workers=workers, seed=seed), faster))
     less = cut(model, photos, workers=workers, seed=seed, **cuts)
     LOG.info(f"[slim] {cuts}: {_ms(less, photos):.1f} ms a photo in the network, {_ms(model, photos):.1f} before")
     if steps and cuts:
         heal(less, model, photos, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed)
+    dev = next(less.parameters()).device
+    less.meta["int8"] = measure(less, photos.sample(48, dev, seed=seed, workers=workers), _amp(dev))
     if len(held):
         same = agreement(model, less, held)
         LOG.info(f"[slim] {len(held)} other photos: it finds {100 * same.pop('found'):.1f} % of the objects that the whole model "

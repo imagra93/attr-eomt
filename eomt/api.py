@@ -466,12 +466,14 @@ class EoMT:
     # ---------------------------------------------------------------- compile
     def compile(self, backend: str = "tensorrt", *, imgsz: int | None = None, batch: int = 8,
                 augment: bool | dict = False, tiles: bool | int | dict = False, max_image_side: int | None = None,
-                sets: bool | tuple[int, ...] = False, cache_dir: str | Path | None = None,
+                sets: bool | tuple[int, ...] = False, int8: bool | None = None, cache_dir: str | Path | None = None,
                 max_gap: float | None = None, max_mask_gap: float | None = None) -> dict:
         """Run this model's passes through TensorRT engines (float16) for this GPU: one photo at ``imgsz`` (the
         checkpoint's by default), 2 to ``batch`` photos (8: :meth:`predict`'s default; 1 = the one-photo engine only),
         the TTA passes ``augment`` / ``tiles`` make on images up to ``max_image_side``, and with ``sets`` multiview sets
         (True: 2 to max_views photos; a tuple: those sizes), through one trunk engine and a head engine per set size.
+        ``int8``: the linear layers of the ViT blocks in INT8, faster (:mod:`eomt.engine.int8`); by default, where the
+        checkpoint has their ranges, which :meth:`slim` measures.
         Each engine is checked against PyTorch first, its class logits within ``max_gap`` of their largest magnitude
         and its masks within ``max_mask_gap`` of their mean one (:data:`eomt.engine.tensorrt.MAX_GAP` and
         ``MAX_MASK_GAP`` by default); one that strays is not used. Anything no engine takes runs in PyTorch as before,
@@ -506,7 +508,7 @@ class EoMT:
             return fast.install(m, [*plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side),
                                     *(EngineShape(size // m.patch_size * m.patch_size, set_size=k) for k in set_sizes)])
         return install(m, plan(m, size, batch=batch, tta=cfg, max_image_side=max_image_side, set_sizes=set_sizes),
-                       cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
+                       int8=int8, cache_dir=cache_dir, max_gap=MAX_GAP if max_gap is None else max_gap,
                        max_mask_gap=MAX_MASK_GAP if max_mask_gap is None else max_mask_gap)
 
     def uncompile(self) -> None:
@@ -528,7 +530,10 @@ class EoMT:
         network takes 30 % less time a photo. Or say it: ``blocks``, ``mlp``, ``fpn_blocks``, ``fpn_scales`` and
         ``detail_branch`` of :func:`~eomt.engine.slim.cut`, which fits what is left in seconds. ``steps`` of ``batch`` photos at
         ``lr`` then train it to answer what this one answers (:func:`~eomt.engine.slim.heal`; 0: no training). A multi-view
-        model learns from photos one by one: validate it on its sets too."""
+        model learns from photos one by one: validate it on its sets too.
+
+        The new checkpoint carries the ranges with which :meth:`compile` runs it in INT8 too; with ``faster=0`` that is all that
+        it adds, in a minute: the same model, with nothing out."""
         from .engine.slim import slim
 
         less = slim(self.model, self._photos(data), faster=faster, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed,

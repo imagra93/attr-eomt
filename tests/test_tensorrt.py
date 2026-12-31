@@ -1,4 +1,5 @@
 """TensorRT engines (eomt.engine.tensorrt): the dispatcher, the parity check, the plan; then real engines on a GPU."""
+import contextlib
 import copy
 import gc
 import importlib.util
@@ -269,6 +270,25 @@ def test_an_engine_whose_other_outputs_stray_is_refused(fake, tmp_path):
     state["aux_shift"] = 0.01  # float16's noise
     report = install(Tiny(), [EngineShape(64)], cache_dir=tmp_path)
     assert report["engines"][0]["other_gap"] == pytest.approx(0.005, abs=1e-3)
+
+
+def test_an_int8_engine_is_built_once_the_float16_one_is_right(fake, tmp_path, monkeypatch):
+    calls, state = fake
+    net, rounded = Tiny(), Tiny()
+    net.meta = {"int8": {"0.qkv": torch.ones(3)}}
+    rounded.forward = lambda x, **kw: {**Tiny.forward(rounded, x),
+                                       "class_queries_logits": torch.full((len(x), 4, 3), 15.0, dtype=x.dtype)}
+    monkeypatch.setattr(trt, "_low", lambda model, int8: rounded if int8 else copy.deepcopy(model).half())
+    state["shift"] = 2.0  # wrong, but nearer to the INT8 copy than INT8 is to the model
+    report = install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert not report["engines"] and [e["int8"] for e in report["refused"]] == [False] and len(calls) == 1
+    assert not list(tmp_path.rglob("*.pt2"))
+    state["shift"] = 0.05
+    report = install(net, [EngineShape(64)], cache_dir=tmp_path)
+    assert report["engines"][0]["int8"]["gap"] == pytest.approx(0.5) and not report["refused"] and len(calls) == 3
+    assert ["_int8" in f.name for f in tmp_path.rglob("*.pt2")] == [True]  # the other was only to check
+    assert install(net, [EngineShape(64)], cache_dir=tmp_path)["engines"][0]["loaded"] and len(calls) == 3
+    assert not install(net, [EngineShape(64)], cache_dir=tmp_path, int8=False)["engines"][0]["int8"] and len(calls) == 4
 
 
 def test_the_dispatcher_takes_the_input_by_keyword_and_lets_the_model_go(fake, tmp_path):
@@ -650,3 +670,24 @@ def test_real_trunk_engines_of_a_set_in_its_own_shapes(tmp_path):
     assert report["passes"] == {"tensorrt": 1, "pytorch": 0}
     assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
     assert trt.other_gap(ref, out) < trt.MAX_OTHER_GAP
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("torch_tensorrt") is None,
+                    reason="needs a GPU and torch-tensorrt")
+@pytest.mark.parametrize("db,family", FAMILIES[1:])
+def test_real_engines_in_int8(tmp_path, db, family):
+    from eomt.engine.int8 import measure, rounded
+
+    ok, why = trt.available("cuda")
+    if not ok:
+        pytest.skip(why)
+    model, x = _live(db, family).cuda(), torch.randn(2, 3, 224, 224, device="cuda")
+    model.meta = {"int8": measure(model, [x], contextlib.nullcontext)}
+    with torch.no_grad():
+        low = rounded(model)
+        ref_one, ref_set = low(x[:1].half()), low(x.half(), one_set=True)
+        report = install(model, plan(model, 224, set_sizes=(2,)), cache_dir=tmp_path)
+        assert len(report["engines"]) == 2 and all(e["int8"] for e in report["engines"]), report
+        for ref, out in ((ref_one, model(x[:1])), (ref_set, model(x, one_set=True))):
+            assert engine_gap(ref, out) < trt.MAX_GAP and trt.mask_gap(ref, out) < trt.MAX_MASK_GAP
+            assert trt.other_gap(ref, out) < trt.MAX_OTHER_GAP

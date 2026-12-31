@@ -659,6 +659,14 @@ m.compile(sets=True)                         # + sets of 2 to max_views photos (
 m.uncompile()                                # back to PyTorch
 ```
 
+**In INT8 too**: the linear layers of the ViT, where the checkpoint has the ranges of their inputs. For EoMT-L that is 15 % less
+time than float16 (RTX 3090) with the same mAP, F1 and attributes, of masks or of boxes. `slim`, next, leaves the ranges in every
+model that it makes; for this one as it is, it only has to measure them, on some photos without labels:
+
+```python
+m.slim("photos/", faster=0, save="best_int8.pt").compile()   # a minute; compile(int8=False): float16
+```
+
 <details>
 <summary><b>How the engines are built, checked, cached and configured</b></summary>
 
@@ -676,6 +684,11 @@ of a minute or so per engine. On the GPU each engine holds its own
 float16 weights beside the PyTorch model's and takes its working memory from PyTorch's allocator at each call, so the
 engines share it: EoMT-L at 644 px with the one-photo and batch engines takes about 2.9 GB on an RTX 5090, against 1.5
 GB in PyTorch alone (a multiview model with its set engines too, about 3.8 GB).
+
+In INT8, each engine is built in float16 first, which has to pass those checks: the first build takes twice as long. The INT8 one
+is then checked against a PyTorch copy with the same rounding, and it may stray from it as much as that copy does from the model:
+the smallest difference can round to another step. Where it strays more, or cannot be built, the float16 one runs. The ranges are the largest input of each channel over 48 photos: what is far from them (another kind of image) is cut
+off, so measure them on photos like those it will see. Checked with TensorRT 10.15.
 
 float16 engines are not bit-identical to PyTorch, whose own bfloat16 (predict's default) is not to float32 either:
 against float32, TensorRT's detections move about as much as bfloat16's or less. They are bit-identical from run to

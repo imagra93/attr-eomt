@@ -23,7 +23,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--data", default=None, help="Photos like those it will see, whose labels are not read: a folder or a run config "
                    "YAML (its training photos). Default: those the model was trained on.")
     p.add_argument("--out", default="runs/slim/fast.pt", help="The checkpoint to write.")
-    p.add_argument("--faster", type=float, default=None, metavar="SHARE", help="Share of the time to save, or say what goes:")
+    p.add_argument("--faster", type=float, default=None, metavar="SHARE",
+                   help="Share of the time to save (0: nothing goes; what TensorRT needs to run it in INT8 is measured), or say what goes:")
     p.add_argument("--blocks", type=int, nargs="+", default=None, metavar="N",
                    help="how many ViT blocks (one number), or which ones (from 0, two or more)")
     p.add_argument("--mlp", type=float, default=None, help="share of the neurons of the other blocks' MLPs to keep")
