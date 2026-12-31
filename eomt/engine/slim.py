@@ -37,9 +37,15 @@ from .validate import _greedy_pairs, _shape_iou
 #: What each part of the answers weighs in :func:`healing_loss`. The attributes as much as the masks: with less, what only one of
 #: them needs would look free (left and right live in the last query block's reading of the bank, and the masks do not miss it).
 WEIGHTS = {"class": 2.0, "mask": 5.0, "dice": 5.0, "box": 2.0, "quality": 2.0, "attributes": 5.0, "embedding": 1.0, "tokens": 10.0}
-#: What is nearly free (:func:`choose`): what moves the answers by less than this for the whole time of a photo, in proportion.
-#: Healed, what is under it cost no mAP, no F1 and no attribute in the models measured.
-FREE = 5.0
+#: What a distance of :func:`scan` still costs after the healing, by what goes, against the neurons': from the mAP that each lost
+#: in the models measured. What the queries read in the finest level of the bank, or with the deformable attention, they learn to
+#: read elsewhere; a whole detail branch, half the masks' resolution with it, is not made up for.
+LEFT = {"fine": 0.25, "deform": 0.25, "detail_branch": 3.0, "fpn_blocks": 0.5, "fpn_scales": 0.25, "mlp": 1.0, "blocks": 2.5}
+#: The error with which a fit reads its inputs: that of a neuron in float16.
+READ = 1e-3
+#: What is nearly free (:func:`choose`): what costs less than this for the whole time of a photo, in proportion. Healed, what is
+#: under it cost 0.002 of mAP at most, 0.001 of F1 and no attribute in the models measured.
+FREE = 2.5
 
 
 def _amp(device: torch.device):
@@ -145,9 +151,12 @@ class _Fit:
         c, d = self.zz / self.n - mz[:, None] * mz, self.yz / self.n - my[:, None] * mz
         dev = c.diagonal().clamp(min=1e-12).sqrt()
         c, d, left = c / dev[:, None] / dev, d / dev, torch.arange(len(c), device=c.device)
+        # fp32 on a GPU strays by 2e-4: with less, some inputs that say the same blow up. And float16 reads each with an error:
+        # neurons that hardly ever move would take weights of thousands, for nothing but that
+        ridge = 1e-3 + (READ / (self.scale * dev)).square()
         while True:
             a = c[left][:, left]
-            a.diagonal().add_(1e-3)  # fp32 on a GPU strays by 2e-4: with less, some inputs that say the same blow up
+            a.diagonal().add_(ridge[left])
             root = torch.linalg.cholesky(a)
             extra = len(left) - (keep or len(left))
             if not extra:
@@ -200,7 +209,12 @@ def _lighten(model, inputs: list[torch.Tensor], out: set[int], mlp: float, amp) 
                     z = net.activation(net.fc1(block.norm2(h)))
                 fit.add(z, (y - h) / block.layer_scale2.lambda1)
             left, weight, bias = fit.solve(width if mlp >= 1 else max(1, round(width * mlp / 64)) * 64)
-            net.fc1, net.fc2 = _linear(net.fc1, net.fc1.weight[left], net.fc1.bias[left]), _linear(net.fc2, weight, bias)
+            # an output whose layer scale is nearly 0 would need weights that float16 cannot hold: the scale grows, and they stay
+            # as large as they were
+            grow = (weight.norm(dim=1) / net.fc2.weight.norm(dim=1)).clamp(min=1)
+            block.layer_scale2.lambda1.mul_(grow)
+            net.fc1, net.fc2 = (_linear(net.fc1, net.fc1.weight[left], net.fc1.bias[left]),
+                                _linear(net.fc2, weight / grow[:, None], bias / grow))
         slim = whole if alike else run(block, slim)
         layers.append((0 if isinstance(block, Bridge) else block.mlp.fc1.out_features, block))
         i = last + 1
@@ -279,6 +293,8 @@ def cut(model: torch.nn.Module, photos=None, *, blocks=(), mlp: float = 1.0, fpn
         raise ValueError(f"mlp={mlp}: the share of the neurons to keep, more than 0 and up to 1")
     if (out or many) and (model.xview_cfg or {}).get("trunk"):
         raise ValueError("this model's cross-view attention lives in the ViT blocks too (xview.trunk): they cannot go")
+    if not (fpn_blocks is None and fpn_scales is None) and not model.fpn_scales:
+        raise ValueError("fpn_blocks and fpn_scales: this model has no multi-scale bank")
     if (out or many or mlp < 1) and photos is None:
         raise ValueError("taking out blocks or neurons needs photos (without labels), to fit what is left")
     slim, dev, arch = copy.deepcopy(model).eval(), next(model.parameters()).device, dict(model.arch or {})
@@ -306,20 +322,22 @@ def cut(model: torch.nn.Module, photos=None, *, blocks=(), mlp: float = 1.0, fpn
 
 
 def _ms(model, photos: Photos) -> float:
-    """The time of the network on a photo of the commonest shape of ``photos``, as ``EoMT.compile("torch")`` runs it but for
-    ``torch.compile``: the median of a second and a half of passes, 5 or more."""
+    """The time of the network for a photo of the commonest shape of ``photos``, as ``EoMT.compile("torch")`` runs it but for
+    ``torch.compile``. On a GPU, in batches of 4: one by one, a small model's time is that of launching its operations from
+    Python, which an engine does not have. The least of a second and a half of passes, 5 or more, as all else that the machine
+    does adds to it."""
     dev, fast, times = next(model.parameters()).device, fused(model), []
-    hw = collections.Counter(photos.canvas).most_common(1)[0][0]
-    if dev.type == "cuda":
+    hw, gpu = collections.Counter(photos.canvas).most_common(1)[0][0], dev.type == "cuda"
+    if gpu:
         fast.half()
-    x = torch.zeros(1, 3, *hw, device=dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
+    x = torch.zeros(4 if gpu else 1, 3, *hw, device=dev, dtype=torch.float16 if gpu else torch.float32)
     while len(times) < 5 or sum(times) < 1500:
         started = time.perf_counter()
         fast(x)
-        if dev.type == "cuda":
+        if gpu:
             torch.cuda.synchronize(dev)
         times.append(1e3 * (time.perf_counter() - started))
-    return sorted(times)[len(times) // 2]
+    return min(times) / len(x)
 
 
 @torch.no_grad()
@@ -352,26 +370,28 @@ def scan(model: torch.nn.Module, photos, *, sample: int = 48, workers: int = 8, 
 
 
 def choose(found: dict, faster: float | None = None) -> dict:
-    """The arguments of :func:`cut` that take the share ``faster`` off the time of a photo at the least distance, from what
-    :func:`scan` ``found``: the parts that cost least for each ms they save, until it is reached. ``None``: those that are
-    nearly free (:data:`FREE`)."""
-    steps, ladders = [], {"mlp": [], "blocks": [], "detail_branch": []}
-    for part in found["parts"]:
-        ladders.get(next(iter(part["cut"])), steps).append(part)
-    for ladder in ladders.values():  # each step, what it adds to the one before
-        before = {"ms": 0.0, "distance": 0.0}
-        for part in sorted(ladder, key=lambda p: p["ms"]):
-            steps.append({**part, "ms": part["ms"] - before["ms"], "distance": part["distance"] - before["distance"]})
-            before = part
-    join = {"mlp": min, "blocks": max, "fpn_blocks": lambda a, b: sorted(set(a) & set(b)), "fpn_scales": lambda a, b: a,
-            "detail_branch": lambda a, b: a and b and {**a, **b}}  # False: all of it
+    """The arguments of :func:`cut` that take the share ``faster`` off the time of a photo at the least cost, from what
+    :func:`scan` ``found``: the parts that cost least for each ms they save (their distance by :data:`LEFT`), until it is reached.
+    ``None``: those that are nearly free (:data:`FREE`)."""
+    ladders, parts = {}, sorted(found["parts"], key=lambda p: p["distance"] if "fpn_blocks" in p["cut"] else -1.0)
+    for i, part in enumerate(parts[:-1] if "fpn_blocks" in parts[-1]["cut"] else parts):  # one query block reads the bank still
+        (kind, value), = part["cut"].items()
+        cost = LEFT[next(iter(value)) if isinstance(value, dict) else kind] * part["distance"]
+        ladders.setdefault(i if kind == "fpn_blocks" else kind, []).append((part["ms"], cost, part["cut"]))
+    steps = []
+    for ladder in ladders.values():  # more and more of the same: from each point, to the one that costs least for each ms more
+        at = (0.0, 0.0)
+        while ladder := [p for p in ladder if p[0] > at[0]]:
+            to = min(ladder, key=lambda p: (p[1] - at[1]) / (p[0] - at[0]))
+            steps.append(((to[1] - at[1]) / (to[0] - at[0]), to[0] - at[0], to[2]))
+            at = to
     taken, left = {}, (1 if faster is None else faster) * found["ms"]
-    for part in sorted((p for p in steps if p["ms"] > 0), key=lambda p: p["distance"] / p["ms"]):
-        if left <= 0 or faster is None and part["distance"] / part["ms"] * found["ms"] > FREE:
+    for rate, ms, what in sorted(steps, key=lambda s: s[0]):
+        if left <= 0 or faster is None and rate * found["ms"] > FREE:
             break
-        left -= part["ms"]
-        for key, value in part["cut"].items():
-            taken[key] = join[key](taken[key], value) if key in taken else value
+        left -= ms
+        for key, value in what.items():
+            taken[key] = sorted(set(taken.get(key, value)) & set(value)) if key == "fpn_blocks" else value
     if faster is not None and left > 0:
         LOG.warning(f"[slim] all that can go takes {100 * (faster - left / found['ms']):.0f} % off, not {100 * faster:.0f} %")
     return taken

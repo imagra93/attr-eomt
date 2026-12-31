@@ -117,9 +117,9 @@ def test_without_the_finest_level_of_the_bank(model, photo, deform):
 
 def test_least_squares_with_the_inputs_that_matter():
     g = torch.Generator().manual_seed(0)
-    z = torch.randn(4000, 12, generator=g) * torch.logspace(-2, 3, 12) + 3
+    z = torch.randn(4000, 12, generator=g) * torch.logspace(-1, 4, 12) + 3
     z[:, 4] = 0  # a dead one
-    true = torch.randn(5, 12, generator=g) / torch.logspace(-2, 3, 12)
+    true = torch.randn(5, 12, generator=g) / torch.logspace(-1, 4, 12)
     true[:, [1, 7]] = 0  # and two that say nothing
     y = z @ true.T + 2
     fit = _Fit()
@@ -128,6 +128,19 @@ def test_least_squares_with_the_inputs_that_matter():
     kept, weight, bias = fit.solve(9)
     assert kept.tolist() == [0, 2, 3, 5, 6, 8, 9, 10, 11]
     torch.testing.assert_close(z[:, kept] @ weight.T + bias, y, atol=2e-2, rtol=0)  # a ridge of a thousandth
+
+
+def test_the_weights_of_a_fit_are_those_that_float16_holds(model, folder):
+    m = copy.deepcopy(model)
+    for block in m.eomt.layers[:8]:
+        block.mlp.fc1.bias.data[:600] -= 12  # neurons that hardly ever move
+        block.layer_scale2.lambda1.data[:30] = 1e-8  # and outputs that hardly count
+
+    def largest(net):
+        return max(float(b.mlp.fc2.weight.abs().max()) for b in net.eomt.layers)
+
+    slim = cut(m, folder, mlp=0.5, workers=0)
+    assert largest(slim) < 20 * largest(m) and all(p.half().isfinite().all() for p in slim.parameters())
 
 
 def test_blocks_and_neurons_out_and_the_rest_fitted(model, folder):
@@ -187,17 +200,19 @@ def test_the_choice_takes_what_costs_least_for_each_ms_until_it_is_enough():
     found = {"ms": 40.0, "parts": [
         {"cut": {"detail_branch": {"fine": False}}, "ms": -0.1, "distance": 0.0},  # it saves nothing: it stays
         {"cut": {"detail_branch": {"deform": False}}, "ms": 3.0, "distance": 0.1},
-        {"cut": {"detail_branch": False}, "ms": 5.0, "distance": 0.8},
-        {"cut": {"fpn_blocks": [0, 1, 3]}, "ms": 1.0, "distance": 0.05},
-        {"cut": {"fpn_blocks": [0, 2, 3]}, "ms": 1.0, "distance": 0.04},
-        {"cut": {"fpn_blocks": [0, 1, 2]}, "ms": 1.0, "distance": 2.0},
+        {"cut": {"detail_branch": False}, "ms": 5.0, "distance": 0.4},
+        {"cut": {"fpn_blocks": [0, 1, 3]}, "ms": 1.0, "distance": 0.1},
+        {"cut": {"fpn_blocks": [0, 2, 3]}, "ms": 1.0, "distance": 0.08},
+        {"cut": {"fpn_blocks": [0, 1, 2]}, "ms": 1.0, "distance": 4.0},
         {"cut": {"mlp": 0.75}, "ms": 2.0, "distance": 0.4}, {"cut": {"mlp": 0.5}, "ms": 4.0, "distance": 1.2},
-        {"cut": {"blocks": 1}, "ms": 1.0, "distance": 0.15}, {"cut": {"blocks": 2}, "ms": 2.0, "distance": 0.4}]}
+        {"cut": {"blocks": 1}, "ms": 0.1, "distance": 0.3}, {"cut": {"blocks": 2}, "ms": 2.0, "distance": 0.4}]}
     deform = {"detail_branch": {"deform": False}}
     assert choose(found, 0.05) == deform
     assert choose(found, 0.12) == {**deform, "fpn_blocks": [0, 3]}
-    assert choose(found, 0.19) == {**deform, "fpn_blocks": [0, 3], "blocks": 1, "mlp": 0.75}
-    assert choose(found, 0.9) == {"detail_branch": False, "fpn_blocks": [0], "blocks": 2, "mlp": 0.5}  # all of it
+    assert choose(found, 0.17) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.75}
+    assert choose(found, 0.22) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.5}
+    assert choose(found, 0.27) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.5, "blocks": 2}  # never the 1, which saves nothing
+    assert choose(found, 0.9) == {"detail_branch": False, "fpn_blocks": [0, 3], "blocks": 2, "mlp": 0.5}  # all of it
     assert choose(found) == {**deform, "fpn_blocks": [0, 3]}  # what is nearly free
 
 
@@ -269,6 +284,8 @@ def test_what_cannot_be_is_refused(model):
                     ({"mlp": 0}, "mlp=0"), ({"fpn_blocks": []}, "fpn_blocks")):
         with pytest.raises(ValueError, match=why):
             cut(model, **kw)
+    with pytest.raises(ValueError, match="no multi-scale bank"):
+        cut(build_model("s", nc=2, imgsz=IMGSZ), fpn_blocks=[0])
     for arch in ({"heads": [3]}, {"layers": [1536] * 4}, {"layers": [1536] * 11 + [0]}, {"layers": [2000] * 12}):
         with pytest.raises(ValueError, match="arch"):
             build_model("s", nc=2, imgsz=IMGSZ, arch=arch)
