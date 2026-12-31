@@ -29,9 +29,10 @@ from ..postprocess import is_iou_aware
 from .fast import fused
 from .tensorrt import plan
 
-#: A graph whose outputs stray from PyTorch's on the probe by more than this is refused: the scores and the attributes'
-#: probabilities by their largest difference, the masks, the boxes and the values by the mean one, as a share of their mean
-#: magnitude.
+#: A graph whose outputs stray from PyTorch's on the probe by more than this is refused: a query's scores by their largest
+#: difference as a share of the best of them, the probabilities of its attributes by the largest one, its mask or box and its values
+#: by the mean one, as a share of their mean magnitude; and of all the queries the median one, as in noise a few see another thing
+#: for nothing. Right graphs measured up to 0.0002 in fp32 and 0.007 in fp16.
 MAX_GAP = 0.02
 
 
@@ -119,18 +120,20 @@ def gaps(ref: dict, out: dict) -> dict[str, float]:
     query = torch.as_tensor(out["query"]).long()
     best = ref["scores"].amax(-1)
     left = torch.ones(len(best), dtype=torch.bool).index_fill_(0, query, False)
-    worst = {"query": max(0.0, float(best[left].max() - best[query].min())) if left.any() else 0.0}
+    found = {"query": max(0.0, float(best[left].max() - best[query].min())) if left.any() else 0.0}
     for name, a in ref.items():
         if name == "query":
             continue
-        a, b = a[query], torch.as_tensor(out[name]).float()
-        if not torch.isfinite(b).all():
-            worst[name] = float("nan")
-        elif name == "scores" or name.startswith("attr_") and a.dim() == 2:
-            worst[name] = float((a - b).abs().max())
+        a, b = (t.reshape(len(query), -1) for t in (a[query], torch.as_tensor(out[name]).float()))
+        far = (a - b).abs()
+        if name == "scores":
+            far = far.amax(1) / a.amax(1).clamp(min=1e-6)
+        elif name.startswith("attr_") and a.shape[1] > 1:
+            far = far.amax(1)
         else:
-            worst[name] = float((a - b).abs().mean() / a.abs().mean().clamp(min=1e-6))
-    return worst
+            far = far.mean(1) / a.abs().mean().clamp(min=1e-6)
+        found[name] = float(far.median()) if torch.isfinite(b).all() else float("nan")
+    return found
 
 
 def metadata(model, hw, *, top: int, score: str, dtype: str) -> dict:

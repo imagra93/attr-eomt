@@ -14,7 +14,7 @@ import onnx  # noqa: E402
 
 from eomt import build_model  # noqa: E402
 from eomt.config import AuxHeadSpec  # noqa: E402
-from eomt.engine.onnx import export, session  # noqa: E402
+from eomt.engine.onnx import MAX_GAP, export, gaps, session  # noqa: E402
 from eomt.postprocess import query_scores  # noqa: E402
 
 IMGSZ = 112
@@ -63,3 +63,18 @@ def test_boxes_and_a_graph_that_strays(tmp_path):
     assert len(rep["graphs"]) == 1 and set(rep["graphs"][0]["gaps"]) == {"query", "scores", "boxes", "attr_grade", "attr_size"}
     rep = export(m, tmp_path / "none", shapes=[(112, 112)], max_det=10, dtype="fp16", max_gap=1e-9)
     assert not rep["graphs"] and len(rep["refused"]) == 1 and not list((tmp_path / "none").iterdir())  # nothing is left
+
+
+def test_the_gap_is_that_of_the_median_query():
+    ref = {"scores": torch.tensor([[0.004, 0.001]] * 5), "boxes": torch.full((5, 4), 0.5), "attr_grade": torch.full((5, 3), 1 / 3),
+           "attr_size": torch.full((5,), 40.0), "query": torch.arange(5)}
+    out = {k: v.clone() for k, v in ref.items()}
+    for k in ("scores", "boxes", "attr_grade", "attr_size"):
+        out[k][0] = 1.0  # one that sees another thing
+    assert not any(gaps(ref, out).values())
+    out["scores"] = ref["scores"] * 0.95  # all of them, in proportion: small scores too
+    out["attr_grade"][:, 1] += 0.03
+    far = gaps(ref, out)
+    assert far["scores"] > MAX_GAP and far["attr_grade"] > MAX_GAP and far["boxes"] == far["attr_size"] == 0
+    out["boxes"][3, 1] = float("nan")
+    assert gaps(ref, out)["boxes"] != gaps(ref, out)["boxes"]
