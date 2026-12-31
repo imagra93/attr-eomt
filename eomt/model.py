@@ -515,18 +515,17 @@ def _span(line: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     where the logits cross 0 between two cells. With none above, around the highest."""
     n = line.shape[-1]
     line = line - line.amax(-1, keepdim=True).clamp(max=0.0)  # the highest of a line below 0 is on it
-    on = (line >= 0).to(line.dtype)
-    first, last = on.argmax(-1, keepdim=True), n - 1 - on.flip(-1).argmax(-1, keepdim=True)
+    at, on = torch.arange(n, device=line.device, dtype=line.dtype), line >= 0
 
-    def edge(at: torch.Tensor, out: int) -> torch.Tensor:
-        """The share of a cell between the centre of ``at`` and the crossing towards its neighbour ``out``."""
-        inner, outer = line.gather(-1, at), line.gather(-1, (at + out).clamp(0, n - 1))
-        cross = inner / (inner - outer).clamp(min=0.1)  # a bounded gradient where the map is flat
-        return torch.where((at + out < 0) | (at + out >= n), 0.5, cross.clamp(0.0, 1.0))  # the last cell: to its border
+    def edge(beside: torch.Tensor, border: int) -> torch.Tensor:
+        """The share of a cell between the centre of each and the crossing towards the one ``beside`` it."""
+        cross = line / (line - beside).clamp(min=0.1)  # a bounded gradient where the map is flat
+        return torch.where(at == border, 0.5, cross.clamp(0.0, 1.0))  # the last cell: to its border
 
-    # as floats first: torch-tensorrt adds 0.5 to a whole number as 0, half a cell off
-    start, end = first.to(line.dtype) + 0.5 - edge(first, -1), last.to(line.dtype) + 0.5 + edge(last, 1)
-    return (start / n)[..., 0], (end / n)[..., 0]
+    # of the cells that are on, the first starts first and the last ends last: no indices, which a phone's GPU leaves to the CPU
+    start = at + 0.5 - edge(torch.cat([line[..., :1], line[..., :-1]], -1), 0)
+    end = at + 0.5 + edge(torch.cat([line[..., 1:], line[..., -1:]], -1), n - 1)
+    return torch.where(on, start, n).amin(-1) / n, torch.where(on, end, 0).amax(-1) / n
 
 
 def map_boxes(maps: torch.Tensor) -> torch.Tensor:

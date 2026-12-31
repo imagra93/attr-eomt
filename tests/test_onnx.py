@@ -61,6 +61,8 @@ def test_boxes_and_a_graph_that_strays(tmp_path):
     m = _model(family="detect", box_maps=True)
     rep = export(m, tmp_path / "boxes", shapes=[(112, 112)], max_det=10)
     assert len(rep["graphs"]) == 1 and set(rep["graphs"][0]["gaps"]) == {"query", "scores", "boxes", "attr_grade", "attr_size"}
+    ops = {n.op_type for n in onnx.load(rep["graphs"][0]["path"], load_external_data=False).graph.node}
+    assert not ops & {"ArgMax", "GatherElements"}  # a phone's GPU leaves the arithmetic of their indices to the CPU
     rep = export(m, tmp_path / "none", shapes=[(112, 112)], max_det=10, dtype="fp16", max_gap=1e-9)
     assert not rep["graphs"] and len(rep["refused"]) == 1 and not list((tmp_path / "none").iterdir())  # nothing is left
 

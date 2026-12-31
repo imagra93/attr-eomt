@@ -203,9 +203,9 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
     weights they share.
 
     ``shapes``: the ``(height, width)`` of the inputs; by default those of a whole photo at ``imgsz`` (one size or several;
-    the trained one): the square, or for a model of rectangular inputs also 4:3, 16:9 and 3:4. ``max_det`` and ``score`` are the checkpoint's by
-    default: a photo with more objects than ``max_det`` loses the worst. ``dtype`` of the weights: ``"fp16"`` for a GPU; a CPU
-    wants ``"fp32"``. ``opset`` 18: the newest whose ``GridSample`` the browsers' WebGPU runs.
+    the trained one): the square, or for a model of rectangular inputs also 4:3, 16:9 and 3:4. ``max_det`` and ``score`` are the
+    checkpoint's by default: a photo with more objects than ``max_det`` loses the worst. ``dtype`` of the weights: ``"fp16"`` for
+    a GPU; a CPU wants ``"fp32"``. ``opset`` 18: the newest whose ``GridSample`` the browsers' WebGPU runs.
 
     Returns ``{"graphs": [{"path", "shape", "gaps", "ops"}], "refused": [...], "weights": path, "mb"}``."""
     ok, why = available()
@@ -241,7 +241,8 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
         ir.save(program.model, path)
         out = dict(zip(graph.names, session(path, device).run(graph.names, {"image": probe.numpy()})))
         got = gaps(ref, out)
-        entry = {"path": str(path), "shape": hw, "gaps": {k: round(v, 5) for k, v in got.items()}, "ops": len(list(program.model.graph))}
+        entry = {"path": str(path), "shape": hw, "gaps": {k: round(v, 5) for k, v in got.items()},
+                 "ops": len(list(program.model.graph))}
         if all(v <= max_gap for v in got.values()):  # NaN: no
             report["graphs"].append(entry)
         else:
@@ -252,5 +253,6 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
     report["mb"] = round(weights.path.stat().st_size / 1e6, 1)
     if not report["graphs"]:
         weights.path.unlink()
-    LOG.info(f"[onnx] {folder}: {', '.join(Path(g['path']).name for g in report['graphs']) or 'no graph'}; {report['mb']} MB of weights")
+    LOG.info(f"[onnx] {folder}: {', '.join(Path(g['path']).name for g in report['graphs']) or 'no graph'}; "
+             f"{report['mb']} MB of weights")
     return report
