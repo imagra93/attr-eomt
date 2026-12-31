@@ -531,7 +531,7 @@ class EoMT:
         network takes 30 % less time a photo. Or say it: ``blocks``, ``mlp``, ``fpn_blocks``, ``fpn_scales`` and
         ``detail_branch`` of :func:`~eomt.engine.slim.cut`, which fits what is left in seconds. ``steps`` of ``batch`` photos at
         ``lr`` then train it to answer what this one answers (:func:`~eomt.engine.slim.heal`; 0: no training). A multi-view
-        model learns from photos one by one: validate it on its sets too.
+        model learns from photos one by one and from sets of unrelated ones: validate it on its sets too.
 
         The new checkpoint carries the ranges with which :meth:`compile` runs it in INT8 too; with ``faster=0`` that is all that
         it adds, in a minute: the same model, with nothing out."""

@@ -295,6 +295,11 @@ def cut(model: torch.nn.Module, photos=None, *, blocks=(), mlp: float = 1.0, fpn
         raise ValueError("this model's cross-view attention lives in the ViT blocks too (xview.trunk): they cannot go")
     if not (fpn_blocks is None and fpn_scales is None) and not model.fpn_scales:
         raise ValueError("fpn_blocks and fpn_scales: this model has no multi-scale bank")
+    if fpn_blocks is not None and not (fpn_blocks and set(fpn_blocks) <= model.eomt.fpn_blocks):
+        raise ValueError(f"fpn_blocks={list(fpn_blocks)}: some of {sorted(model.eomt.fpn_blocks)}, the query blocks that read the "
+                         "bank")
+    if not isinstance(detail_branch or {}, dict) or not set(detail_branch or ()) <= {"fine", "upscale", "deform"}:
+        raise ValueError(f"detail_branch={detail_branch}: False, or which of fine, upscale and deform to turn off")
     if (out or many or mlp < 1) and photos is None:
         raise ValueError("taking out blocks or neurons needs photos (without labels), to fit what is left")
     slim, dev, arch = copy.deepcopy(model).eval(), next(model.parameters()).device, dict(model.arch or {})
@@ -302,13 +307,13 @@ def cut(model: torch.nn.Module, photos=None, *, blocks=(), mlp: float = 1.0, fpn
         started, amp = time.perf_counter(), _amp(dev)
         photos = photos if isinstance(photos, Photos) else Photos(photos, model)
         inputs = photos.sample(sample, dev, seed=seed, workers=workers)
-        out = out or set(_run(slim, inputs[:12], many, amp) if many else ())
+        out = out or set(_run(slim, inputs[:6], many, amp) if many else ())
         arch["layers"] = _lighten(slim, inputs, out, mlp, amp)
         LOG.info(f"[slim] {sum(w > 0 for w in arch['layers'])} ViT blocks" + (f", without {sorted(out)}," if out else "")
                  + f" fitted on {sum(map(len, inputs))} photos in {time.perf_counter() - started:.0f} s")
     ckpt = checkpoint_of(slim, dtype="fp32")
     if fpn_blocks is not None:
-        arch["fpn_blocks"] = sorted(set(fpn_blocks) & model.eomt.fpn_blocks)
+        arch["fpn_blocks"] = sorted(set(fpn_blocks))
     if detail_branch is not None and model.detail_cfg:
         ckpt["detail_branch"] = {**model.detail_cfg, **(detail_branch or {})} if detail_branch is not False else None
     if fpn_scales is not None:
@@ -349,8 +354,6 @@ def scan(model: torch.nn.Module, photos, *, sample: int = 48, workers: int = 8, 
     dev, photos = next(model.parameters()).device, photos if isinstance(photos, Photos) else Photos(photos, model)
     amp = _amp(dev)
     inputs = photos.sample(sample, dev, seed=seed + 1, workers=workers)
-    with amp():
-        whole = [_answers(model, x) for x in inputs]
     branch, reads = model.detail_cfg or {}, sorted(model.eomt.fpn_blocks) if model.fpn_scales else []
     options = [{"detail_branch": {key: False}} for key in ("fine", "deform") if branch.get(key)]
     options += [{"detail_branch": False}] if branch else []
@@ -359,14 +362,15 @@ def scan(model: torch.nn.Module, photos, *, sample: int = 48, workers: int = 8, 
     options += [{"mlp": 0.75}, {"mlp": 0.5}]
     if not (model.xview_cfg or {}).get("trunk"):
         options += [{"blocks": 1}, {"blocks": 2}, {"blocks": 4}]
-    out = {"ms": round(_ms(model, photos), 2), "parts": []}
+    parts = []
     for kw in options:
         less = cut(model, photos, workers=workers, seed=seed, **kw)
-        with amp():
-            far = sum(_far(model, less, t, _answers(less, x)) for x, t in zip(inputs, whole)) / len(inputs)
-        out["parts"].append({"cut": kw, "ms": round(out["ms"] - _ms(less, photos), 2), "distance": round(far, 4)})
-        LOG.info(f"[slim] {kw}: {out['parts'][-1]['ms']:.1f} of {out['ms']:.1f} ms less, distance {far:.3f}")
-    return out
+        with amp():  # the whole model's again each time: those of all the photos take gigabytes
+            far = sum(_far(model, less, _answers(model, x), _answers(less, x)) for x in inputs) / len(inputs)
+        ms, whole = _ms(less, photos), _ms(model, photos)  # so is its time: a GPU that heats loses as much as a small part saves
+        parts.append({"cut": kw, "ms": round(whole - ms, 2), "distance": round(far, 4)})
+        LOG.info(f"[slim] {kw}: {whole - ms:.1f} of {whole:.1f} ms less, distance {far:.3f}")
+    return {"ms": round(whole, 2), "parts": parts}
 
 
 def choose(found: dict, faster: float | None = None) -> dict:
@@ -389,6 +393,9 @@ def choose(found: dict, faster: float | None = None) -> dict:
     for rate, ms, what in sorted(steps, key=lambda s: s[0]):
         if left <= 0 or faster is None and rate * found["ms"] > FREE:
             break
+        if "mlp" in what and left < ms:  # no more neurons than it takes
+            had = taken.get("mlp", 1.0)
+            what = {"mlp": round(had - (had - what["mlp"]) * left / ms, 3)}
         left -= ms
         for key, value in what.items():
             taken[key] = sorted(set(taken.get(key, value)) & set(value)) if key == "fpn_blocks" else value
@@ -400,13 +407,13 @@ def choose(found: dict, faster: float | None = None) -> dict:
 # --------------------------------------------------------------------------------------------------------------- the healing
 
 
-def _answers(model, x: torch.Tensor, tokens: torch.Tensor | None = None, start: int = 0) -> dict[str, torch.Tensor]:
+def _answers(model, x: torch.Tensor, tokens: torch.Tensor | None = None, start: int = 0, **kw) -> dict[str, torch.Tensor]:
     """What the healing compares: the outputs, with the patches' tokens below the queries as ``tokens``. ``tokens``: those that
-    reach the ViT block ``start``, when they are known."""
+    reach the ViT block ``start``, when they are known. ``kw``: for the forward."""
     tokens = model.eomt.embeddings(x) if tokens is None else tokens
     for block in model.eomt.layers[start:model.eomt.trunk_split]:
         tokens = block(tokens)
-    return {**model(x, trunk=tokens, keep_maps=True), "tokens": tokens}
+    return {**model(x, trunk=tokens, keep_maps=True, **kw), "tokens": tokens}
 
 
 def _alike(a, b) -> int:
@@ -484,30 +491,32 @@ def heal(model: torch.nn.Module, teacher: torch.nn.Module, photos, *, steps: int
     """Train ``model``, a :func:`cut` of ``teacher``, in place, to answer what ``teacher`` answers on ``photos`` (a folder or a
     list of files; no labels). AdamW at ``lr``, warmed up and then down to 0 along a cosine, in bf16. What comes before the first
     ViT block cut is the teacher's: it stays and runs once for both, so a cut that leaves all of them learns in a quarter of the
-    time and memory. Returns the loss by part (:func:`healing_loss`), the mean of the last tenth of the steps."""
+    time and memory. A multi-view model takes every other batch as one set of photos: of several subjects, but its cross-view
+    layers learn from them. Returns the loss by part (:func:`healing_loss`), the mean of the last tenth of the steps."""
     dev, was = next(model.parameters()).device, model.training
     photos, amp = photos if isinstance(photos, Photos) else Photos(photos, model), _amp(dev)
     teacher.eval()
     model.train().requires_grad_(True)
-    alike = _alike(teacher, model)
+    alike, sets = _alike(teacher, model), model.eomt.xview is not None
     for part in (model.eomt.embeddings, *model.eomt.layers[:alike]):
         part.requires_grad_(False)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW([{"params": [p for p in params if p.ndim > 1], "weight_decay": weight_decay},
                              {"params": [p for p in params if p.ndim <= 1], "weight_decay": 0.0}], lr=lr, fused=dev.type == "cuda")
     warm = max(1, steps // 20)
-    schedule = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min((i + 1) / warm, 0.5 + 0.5 * math.cos(math.pi * min(1, i / steps))))
+    schedule = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda i: min((i + 1) / warm, 0.5 + 0.5 * math.cos(math.pi * min(1, i / steps))))
     started, seen, sums, last = time.perf_counter(), 0, {}, {}
     every = max(1, steps // 10)
     for i, x in enumerate(photos.batches(batch, steps, seed=seed, workers=workers), 1):
-        x = x.to(dev, non_blocking=True)
+        x, one_set = x.to(dev, non_blocking=True), sets and i % 2 == 0
         with amp():
             with torch.no_grad():
                 tokens = teacher.eomt.embeddings(x)
                 for block in teacher.eomt.layers[:alike]:
                     tokens = block(tokens)
-                t = _answers(teacher, x, tokens, alike)
-            parts = healing_loss(teacher, model, t, _answers(model, x, tokens, alike))
+                t = _answers(teacher, x, tokens, alike, one_set=one_set)
+            parts = healing_loss(teacher, model, t, _answers(model, x, tokens, alike, one_set=one_set))
         parts["loss"] = sum(WEIGHTS[k] * v for k, v in parts.items())
         opt.zero_grad(set_to_none=True)
         parts["loss"].backward()
@@ -560,11 +569,19 @@ def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: 
     :func:`heal`; and :func:`agreement` on 200 photos (or a fifth of them, of fewer than 1,000) that the healing did not see."""
     if faster is not None and cuts:
         raise ValueError(f"slim: how much faster (faster={faster}) or what goes ({', '.join(cuts)}), not both")
+    if not 0 <= (faster or 0) < 1:
+        raise ValueError(f"slim: faster={faster}: the share of the time to take off, from 0 to 1")
     photos = Photos(photos, model, most=max(steps * batch, 1000) + 200, seed=seed)  # no more headers read than photos used
     held, photos = photos.split(min(200, len(photos) // 5), seed=seed)
-    cuts = cuts or ({} if faster == 0 else choose(scan(model, photos, workers=workers, seed=seed), faster))
-    less = cut(model, photos, workers=workers, seed=seed, **cuts)
-    LOG.info(f"[slim] {cuts}: {_ms(less, photos):.1f} ms a photo in the network, {_ms(model, photos):.1f} before")
+    found = None if cuts or faster == 0 else scan(model, photos, workers=workers, seed=seed)
+    asked, done = faster, False
+    while not done:
+        before, cuts = cuts, choose(found, asked) if found else cuts
+        less = cut(model, photos, workers=workers, seed=seed, **cuts)
+        ms, whole = _ms(less, photos), _ms(model, photos)
+        LOG.info(f"[slim] {cuts}: {ms:.1f} ms a photo in the network, {whole:.1f} before")
+        short = faster - (1 - ms / whole) if faster else 0.0  # what is missing: together, the parts save less than one by one
+        asked, done = (asked or 0.0) + short, short < 0.01 or cuts == before
     if steps and cuts:
         heal(less, model, photos, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed)
     dev = next(less.parameters()).device

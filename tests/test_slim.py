@@ -51,8 +51,8 @@ def folder(tmp_path_factory):
 
 @pytest.fixture
 def clock(monkeypatch):
-    """The time of a model, without running it: by its weights."""
-    monkeypatch.setattr(slimming, "_ms", lambda m, photos: sum(p.numel() for p in m.parameters()) / 1e6)
+    """The time of a model, without running it: by its weights, squared, so that the parts save less together than one by one."""
+    monkeypatch.setattr(slimming, "_ms", lambda m, photos: (sum(p.numel() for p in m.parameters()) / 1e6) ** 2)
 
 
 def answers(m, x):
@@ -174,6 +174,16 @@ def test_healing_brings_it_nearer_and_leaves_the_teacher(model, folder):
     assert not slim.training and all(p.requires_grad for p in slim.parameters())
 
 
+def test_a_multiview_model_heals_with_sets_of_photos_too(folder):
+    torch.manual_seed(0)
+    whole = build_model("s", nc=2, imgsz=IMGSZ, fpn_scales=(1.0, 0.5), xview={}).eval()
+    whole.rect = True
+    slim = cut(whole, fpn_blocks=[3])
+    for steps, learn in ((1, False), (2, True)):  # every other batch
+        heal(slim, whole, folder, steps=steps, batch=2, lr=1e-3, workers=0)
+        assert learn != all(torch.equal(p, q) for p, q in zip(whole.eomt.xview.parameters(), slim.eomt.xview.parameters()))
+
+
 def test_a_checkpoint_keeps_what_was_cut(model, photo, folder, tmp_path):
     slim = cut(model, folder, blocks=[4], fpn_blocks=[3], detail_branch=False, workers=0)
     a, b = tmp_path / "a.pt", tmp_path / "b.pt"
@@ -209,8 +219,8 @@ def test_the_choice_takes_what_costs_least_for_each_ms_until_it_is_enough():
     deform = {"detail_branch": {"deform": False}}
     assert choose(found, 0.05) == deform
     assert choose(found, 0.12) == {**deform, "fpn_blocks": [0, 3]}
-    assert choose(found, 0.17) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.75}
-    assert choose(found, 0.22) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.5}
+    assert choose(found, 0.175) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.75}
+    assert choose(found, 0.2) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.625}  # no more neurons than it takes
     assert choose(found, 0.27) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.5, "blocks": 2}  # never the 1, which saves nothing
     assert choose(found, 0.9) == {"detail_branch": False, "fpn_blocks": [0, 3], "blocks": 2, "mlp": 0.5}  # all of it
     assert choose(found) == {**deform, "fpn_blocks": [0, 3]}  # what is nearly free
@@ -236,6 +246,8 @@ def test_from_a_checkpoint_to_a_faster_one(model, folder, tmp_path):
     assert fast.model.arch == {"layers": [768] * 8 + [1536] * 4, "fpn_blocks": [3]} and "slimmed" in format_summary(fast.info())
     with pytest.raises(ValueError, match="not both"):
         whole.slim(folder, save=tmp_path / "no.pt", faster=0.3, mlp=0.5)
+    with pytest.raises(ValueError, match="from 0 to 1"):
+        whole.slim(folder, save=tmp_path / "no.pt", faster=30)
     with pytest.raises(ValueError, match="no photos"):  # its training's, which it does not know
         whole.slim(save=tmp_path / "no.pt", mlp=0.5)
     record = {"images": [{"file_name": f"{i:02d}.png"} for i in range(6)]}
@@ -244,13 +256,19 @@ def test_from_a_checkpoint_to_a_faster_one(model, folder, tmp_path):
     assert whole._photos(None) == [folder / f"{i:02d}.png" for i in range(6)] and len(Photos(folder, whole.model, most=5)) == 5
 
 
-def test_what_goes_is_measured(model, folder, clock, tmp_path):
+def test_what_goes_is_measured(model, folder, clock, tmp_path, monkeypatch):
     found = scan(model, folder, sample=4, workers=0)
-    assert [next(iter(p["cut"])) for p in found["parts"]] == ["detail_branch"] * 3 + ["fpn_blocks"] * 4 + ["fpn_scales"] + ["mlp"] * 2 + ["blocks"] * 3
+    assert [next(iter(p["cut"])) for p in found["parts"]] == (["detail_branch"] * 3 + ["fpn_blocks"] * 4 + ["fpn_scales"] + ["mlp"] * 2
+                                                              + ["blocks"] * 3)
     assert found["ms"] > 0 and all(p["distance"] >= 0 for p in found["parts"])
     save_checkpoint(checkpoint_of(model), tmp_path / "whole.pt")
-    fast = EoMT(tmp_path / "whole.pt", device="cpu").slim(folder, save=tmp_path / "fast.pt", faster=0.2, steps=0, workers=0)
-    assert fast.model.arch and sum(p.numel() for p in fast.model.parameters()) < 0.85e6 * found["ms"]
+    whole = EoMT(tmp_path / "whole.pt", device="cpu")
+    fast = whole.slim(folder, save=tmp_path / "fast.pt", faster=0.5, steps=0, workers=0)
+    assert fast.model.arch and slimming._ms(fast.model, None) < 0.51 * found["ms"]  # one by one, less was enough for that
+    dear = {"cut": {"mlp": 0.5}, "ms": 0.5, "distance": 9.0}
+    monkeypatch.setattr(slimming, "scan", lambda *a, **kw: {"ms": 1.0, "parts": [dear]})
+    monkeypatch.setattr(slimming, "_ms", lambda m, photos: 1.0 if m is whole.model else 1.1)
+    assert not whole.slim(folder, save=tmp_path / "same.pt", steps=0, workers=0).model.arch  # nothing is free, whatever the clock
 
 
 @pytest.mark.parametrize("maps", [True, False])
@@ -281,7 +299,8 @@ def test_a_detect_model_is_slimmed_as_one_of_masks(folder, photo, clock, tmp_pat
 
 def test_what_cannot_be_is_refused(model):
     for kw, why in (({"blocks": [8]}, "0 to 7"), ({"blocks": [-1]}, "0 to 7"), ({"blocks": [1]}, "needs photos"),
-                    ({"mlp": 0}, "mlp=0"), ({"fpn_blocks": []}, "fpn_blocks")):
+                    ({"mlp": 0}, "mlp=0"), ({"fpn_blocks": []}, "fpn_blocks"), ({"fpn_blocks": [1, 4]}, "the query blocks"),
+                    ({"detail_branch": {"defrom": False}}, "to turn off")):
         with pytest.raises(ValueError, match=why):
             cut(model, **kw)
     with pytest.raises(ValueError, match="no multi-scale bank"):
