@@ -751,7 +751,7 @@ reach the newest.
 **A smaller model out of a trained one**, which is its own teacher: it takes photos and no labels.
 
 ```python
-fast = m.slim("photos/")                    # without what this model hardly misses; a few thousand photos like yours
+fast = m.slim("photos/")                    # without what this model hardly misses; 500 photos like yours are enough
 fast = m.slim("photos/", faster=0.3)        # or until the network takes 30 % less time a photo
 fast.val("data.yaml")                       # what it costs, on labels: compare with m.val("data.yaml")
 fast.compile("torch")                       # and it compiles, exports and trains like any other
@@ -844,7 +844,8 @@ TensorRT are faster than ONNX Runtime.
 
 In a browser, every operation of a graph runs on the GPU (WebGPU; ONNX Runtime Web 1.31). In float32 the answers are PyTorch's. In
 float16, half the download, its shaders also add up in float16: on 40 photos, 1 object in 100 came out elsewhere or with another
-value of an attribute.
+value of an attribute. On a phone, take a small model and a small input: in the browser of an iPhone 17 Pro, a slimmed EoMT-S in
+float16 takes 142 ms for a 252 x 448 input and 487 for a 364 x 644 one.
 
 </details>
 
@@ -854,7 +855,7 @@ A checkpoint is a self-describing `torch.save` dict: the weights plus everything
 (size, classes, attribute heads, input size and preprocessing, link calibration, inference settings, the run). It loads
 with `weights_only=True`, so loading one never runs code. Checkpoints of earlier versions are upgraded on load
 (`eomt.migrate_checkpoint`). The other way round it does not work: 3.2.0 and earlier stop at a checkpoint of 3.3.0
-(`unknown loss_weights keys`), so upgrade first where the model is served. `scripts/info.py <ckpt>` prints one.
+(`unknown loss_weights keys`), and 3.3.0 at a slimmed one of 3.4.0, so upgrade first where the model is served. `scripts/info.py <ckpt>` prints one.
 
 ## Command line
 
