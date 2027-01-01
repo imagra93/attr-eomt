@@ -44,7 +44,7 @@ LEFT = {"fine": 0.25, "deform": 0.25, "detail_branch": 3.0, "fpn_blocks": 0.5, "
 #: The error with which a fit reads its inputs: that of a neuron in float16.
 READ = 1e-3
 #: What is nearly free (:func:`choose`): what costs less than this for the whole time of a photo, in proportion. Healed, what is
-#: under it cost 0.002 of mAP at most, 0.001 of F1 and no attribute in the models measured.
+#: under it cost 0.003 of mAP at most, 0.001 of F1 and no attribute in the models measured.
 FREE = 2.5
 
 
@@ -500,7 +500,7 @@ def _far(teacher, model, t: dict, s: dict) -> float:
     return float(sum(WEIGHTS[k] * v for k, v in healing_loss(teacher, model, t, s).items() if k != "tokens"))
 
 
-def heal(model: torch.nn.Module, teacher: torch.nn.Module, photos, *, steps: int = 1500, batch: int = 4, lr: float = 1e-5,
+def heal(model: torch.nn.Module, teacher: torch.nn.Module, photos, *, steps: int = 6000, batch: int = 4, lr: float = 3e-5,
          weight_decay: float = 0.01, workers: int = 8, seed: int = 0) -> dict[str, float]:
     """Train ``model``, a :func:`cut` of ``teacher``, in place, to answer what ``teacher`` answers on ``photos`` (a folder or a
     list of files; no labels). AdamW at ``lr``, warmed up and then down to 0 along a cosine, in bf16. What comes before the first
@@ -548,6 +548,29 @@ def heal(model: torch.nn.Module, teacher: torch.nn.Module, photos, *, steps: int
     return last
 
 
+@torch.no_grad()
+def rescale(model: torch.nn.Module, teacher: torch.nn.Module, inputs: list[torch.Tensor]) -> float:
+    """Multiply the class logits of ``model`` by the factor with which its scores spread as its ``teacher``'s on the photos
+    ``inputs``, which the healing did not see, and return it. Where the teacher doubts, its student learns to be less sure than it
+    (by 3 or 4 % on small objects), and a threshold set for the teacher would find less. With under 100 objects it stays as it is."""
+    dev = next(model.parameters()).device
+    amp = _amp(dev)
+
+    def odds(m):
+        with amp():
+            found = [m(x.to(dev))["class_queries_logits"].float().softmax(-1)[..., :-1].amax(-1).flatten() for x in inputs]
+        return torch.cat(found).logit(eps=1e-6).sort(descending=True).values
+
+    whole, less = odds(teacher), odds(model)
+    n = int((whole > 0).sum())
+    if n < 100:
+        return 1.0
+    factor = float((whole[:n] * less[:n]).sum() / less[:n].square().sum())
+    for part in model.eomt.class_predictor.parameters():
+        part.mul_(factor)
+    return factor
+
+
 # ------------------------------------------------------------------------------------------------------------------ all of it
 
 
@@ -577,10 +600,10 @@ def agreement(whole: torch.nn.Module, model: torch.nn.Module, photos: Photos) ->
     return {**{k: seen[k] / max(1, seen["all"]) for k in ("found", "extra")}, **{k: sum(v) / len(v) for k, v in by.items()}}
 
 
-def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: int = 1500, batch: int = 4, lr: float = 1e-5,
+def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: int = 6000, batch: int = 4, lr: float = 3e-5,
          workers: int = 8, seed: int = 0, save=None, **cuts) -> torch.nn.Module:
     """:meth:`eomt.EoMT.slim` on a built model: :func:`scan` and :func:`choose`, or what ``cuts`` say; :func:`cut`;
-    :func:`heal`; the checkpoint, written to ``save``; and :func:`agreement` on 200 photos (or a fifth of them, of fewer than
+    :func:`heal` and :func:`rescale`; the checkpoint, written to ``save``; and :func:`agreement` on 200 photos (or a fifth of them, of fewer than
     1,000) that the healing did not see."""
     if faster is not None and cuts:
         raise ValueError(f"slim: how much faster (faster={faster}) or what goes ({', '.join(cuts)}), not both")
@@ -599,6 +622,9 @@ def slim(model: torch.nn.Module, photos, *, faster: float | None = None, steps: 
         asked, done = (asked or 0.0) + short, short < 0.01 or cuts == before
     if steps and cuts:
         heal(less, model, photos, steps=steps, batch=batch, lr=lr, workers=workers, seed=seed)
+        if len(held):
+            LOG.info(f"[slim] class logits x {rescale(less, model, held.sample(len(held), 'cpu', seed=seed, workers=workers)):.3f}, for "
+                     "the scores of the whole model")
     dev = next(less.parameters()).device
     less.meta["int8"] = measure(less, photos.sample(240, "cpu", seed=seed, workers=workers), _amp(dev))
     if save:

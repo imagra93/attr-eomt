@@ -521,8 +521,8 @@ class EoMT:
             uninstall(self._model)
 
     # ------------------------------------------------------------------- slim
-    def slim(self, data=None, *, faster: float | None = None, save: str | Path = "runs/slim/fast.pt", steps: int = 1500,
-             batch: int = 4, lr: float = 1e-5, workers: int = 8, seed: int = 0, **cuts) -> EoMT:
+    def slim(self, data=None, *, faster: float | None = None, save: str | Path = "runs/slim/fast.pt", steps: int = 6000,
+             batch: int = 4, lr: float = 3e-5, workers: int = 8, seed: int = 0, **cuts) -> EoMT:
         """A faster model made from this one, which is its only teacher (:mod:`eomt.engine.slim`): written to ``save`` and
         returned. This one stays as it is; :meth:`val` says what each is worth.
 

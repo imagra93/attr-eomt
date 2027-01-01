@@ -33,9 +33,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--fpn-scales", type=float, nargs="+", default=None, metavar="S", help="levels of the bank that stay, as 1 0.5")
     p.add_argument("--detail-branch", type=json.loads, default=None, metavar="JSON",
                    help="""settings to change of the pixel-detail branch, as '{"fine": false}'; false: without it""")
-    p.add_argument("--steps", type=int, default=1500, help="Training steps after the fit (0: none).")
+    p.add_argument("--steps", type=int, default=6000, help="Training steps after the fit (0: none).")
     p.add_argument("--batch", type=int, default=4, help="Photos per step.")
-    p.add_argument("--lr", type=float, default=1e-5)
+    p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--device", default="auto")
     args = p.parse_args(argv)

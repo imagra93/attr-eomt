@@ -14,7 +14,7 @@ from PIL import Image
 from eomt import EoMT, average_checkpoints, build_model, load_model, save_checkpoint
 from eomt.config import AuxHeadSpec
 from eomt.engine import slim as slimming
-from eomt.engine.slim import WEIGHTS, Photos, _alike, _answers, _far, _Fit, agreement, choose, cut, heal, healing_loss, scan
+from eomt.engine.slim import WEIGHTS, Photos, _alike, _answers, _far, _Fit, agreement, choose, cut, heal, healing_loss, rescale, scan
 from eomt.model import Bridge
 from eomt.serialization import checkpoint_of, format_summary, summarize_checkpoint
 
@@ -262,6 +262,17 @@ def test_the_choice_takes_what_costs_least_for_each_ms_until_it_is_enough():
     assert choose(found, 0.27) == {**deform, "fpn_blocks": [0, 3], "mlp": 0.5, "blocks": 2}  # never the 1, which saves nothing
     assert choose(found, 0.9) == {"detail_branch": False, "fpn_blocks": [0, 3], "blocks": 2, "mlp": 0.5}  # all of it
     assert choose(found) == {**deform, "fpn_blocks": [0, 3]}  # what is nearly free
+
+
+def test_the_scores_spread_as_the_teachers(model, photo):
+    teacher, less = copy.deepcopy(model), copy.deepcopy(model)
+    teacher.eomt.class_predictor.weight.data *= 4  # sure of something
+    less.eomt.class_predictor.load_state_dict(teacher.eomt.class_predictor.state_dict())
+    for part in less.eomt.class_predictor.parameters():
+        part.data *= 0.8
+    assert rescale(less, teacher, [photo]) == 1  # too few objects to tell
+    assert rescale(less, teacher, [photo] * 8) == pytest.approx(1.25, rel=0.05)
+    assert torch.allclose(less.eomt.class_predictor.weight, teacher.eomt.class_predictor.weight, rtol=0.05)
 
 
 def test_how_alike_two_models_see(model, folder, monkeypatch):
