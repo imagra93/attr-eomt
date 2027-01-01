@@ -349,6 +349,42 @@ def test_cross_view_starts_as_the_identity_and_leaves_a_photo_alone_unchanged():
         assert torch.equal(m(x)["class_queries_logits"], alone["class_queries_logits"])  # a photo alone: unchanged
 
 
+@pytest.mark.parametrize("trunk", [[], [7]])
+@pytest.mark.parametrize("family", ["instance", "detect"])
+def test_a_photo_seen_before_goes_with_others_as_in_their_set(family, trunk):
+    torch.manual_seed(0)
+    m = build_model("s", nc=2, imgsz=112, family=family, box_maps=family == "detect", xview={"max_views": 3, "trunk": trunk}).eval()
+    m.init_xview()
+    first, *rest = [*(m.eomt.xview_trunk or {}).values(), *m.eomt.xview]
+    for gate in (first.gate, first.patch_gate):  # only the first sublayer: after it, a photo that read is not the one kept
+        if gate is not None:
+            torch.nn.init.normal_(gate.bias)
+    x, one_set, geom = torch.randn(3, 3, 112, 112), torch.zeros(3, dtype=torch.long), "pred_boxes" if family == "detect" else "masks_queries_logits"
+    with torch.no_grad():
+        alone, pair, three = m(x[:1]), m(x[:2], set_ids=one_set[:2]), m(x, set_ids=one_set)
+        b, c = (m(x[i:i + 1], keep=True) for i in (1, 2))
+        assert "kept" not in alone and len(b["kept"]) == 1 + len(rest)
+        assert torch.equal(b[geom], m(x[1:2])[geom])  # to be kept changes nothing
+        with_b, with_both = m(x[:1], beside=[b["kept"]]), m(x[:1], beside=[b["kept"], c["kept"]], trunk=m.eomt.encode_trunk(x[:1]), keep=True)
+        batch = m(x[:1].repeat(2, 1, 1, 1), beside=[b["kept"]])
+    assert not torch.allclose(alone["class_queries_logits"], pair["class_queries_logits"][:1], atol=1e-3)
+    for key in (geom, "class_queries_logits"):
+        assert torch.allclose(with_b[key], pair[key][:1], atol=1e-4) and torch.allclose(batch[key][1:], pair[key][:1], atol=1e-4)
+        assert torch.allclose(with_both[key], three[key][:1], atol=1e-4)
+    assert len(with_both["kept"]) == len(b["kept"])  # one that read others is kept too
+    for sub in rest:  # and with all of them open it is close to the set, and not the photo alone
+        torch.nn.init.normal_(sub.patch_gate.bias, std=0.1)
+    with torch.no_grad():
+        near, key = [m(x[1:2], keep=True)["kept"]], "class_queries_logits"
+        pair, got, alone = (o[key][:1] for o in (m(x[:2], set_ids=one_set[:2]), m(x[:1], beside=near), m(x[:1])))
+        assert (got - pair).abs().mean() < 0.5 * (alone - pair).abs().mean()
+        for wrong in (dict(keep=True), dict(beside=[b["kept"]], set_ids=one_set)):
+            with pytest.raises(ValueError, match="keep"):
+                m(x, **wrong)
+        with pytest.raises(ValueError, match="cross-view"):
+            build_model("s", nc=2, imgsz=112, family=family)(x[:1], keep=True)
+
+
 def test_trunk_cross_view_starts_as_the_identity_and_the_trunk_splits_below_it(tmp_path):
     torch.manual_seed(0)
     m = build_model("s", nc=2, imgsz=112, xview={"max_views": 3, "trunk": [7, 5]}, matcher={}).eval()
