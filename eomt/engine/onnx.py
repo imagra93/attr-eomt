@@ -254,6 +254,8 @@ def export(model: torch.nn.Module, folder, *, imgsz=None, shapes=None, max_det: 
                                         output_names=graph.names, verbose=False,
                                         custom_translation_table={torch.ops.aten.gelu.default: _gelu})
         program.model.metadata_props["eomt"] = json.dumps(metadata(model, hw, top=top, score=score, dtype=dtype))
+        for node in program.model.graph:
+            node.metadata_props.clear()  # where each came from: lines of code, with the paths of this machine
         weights.take(program.model.graph)
         path = folder / f"{hw[1]}x{hw[0]}.onnx"
         ir.save(program.model, path)

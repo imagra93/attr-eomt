@@ -57,6 +57,7 @@ def test_a_slimmed_model_in_two_shapes_that_share_their_weights(tmp_path):
     torch.testing.assert_close(got["attr_size"], out["aux_queries_values"]["size"][0][at], atol=1e-3, rtol=1e-3)
     meta = {p.key: p.value for p in onnx.load(rep["graphs"][0]["path"], load_external_data=False).metadata_props}
     meta = json.loads(meta["eomt"])
+    assert str(Path(__file__).parents[1]).encode() not in Path(rep["graphs"][0]["path"]).read_bytes()  # no path of this machine
     assert (meta["height"], meta["width"], meta["max_det"], meta["conf_thres"]) == (84, 112, 20, 0.4)
     assert meta["names"] == {"0": "cat", "1": "dog"} and [a["name"] for a in meta["attributes"]] == ["grade", "size"]
 
