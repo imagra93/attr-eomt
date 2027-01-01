@@ -565,7 +565,10 @@ def predict_subject(
 
 def _prefetched(fn, items, depth: int, workers: int = 4):
     """``fn(item)`` of every item, in order, computed by ``workers`` threads at most ``depth`` items ahead (decoding the
-    next photos while the GPU runs the current batch, without holding a whole folder in memory)."""
+    next photos while the GPU runs the current batch, without holding a whole folder in memory); 0: in this one."""
+    if not workers:
+        yield from map(fn, items)
+        return
     items = iter(items)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         queue = collections.deque(pool.submit(fn, x) for x in itertools.islice(items, depth))
@@ -578,16 +581,20 @@ def _prefetched(fn, items, depth: int, workers: int = 4):
 def _load_photo(item, *, model, imgsz: int, letterbox: bool, prepare: bool, stream, plot: bool):
     """One photo of :func:`predict` (a file, or an in-memory image), in a worker thread: ``(path, image, prepared,
     size, ready)``. A file is decoded upright (its EXIF orientation applied) and, with ``prepare`` (not for augment /
-    tiles), preprocessed. With a CUDA ``stream``, a file torchvision decodes as PIL does
-    (:func:`eomt.preprocess.decode_image`) is turned and resized on that stream, the same input as PIL's bit for bit
-    (``ready``: the event it is ready at); anything else is decoded and resized by PIL. ``image`` is the photo as given
-    or decoded, for plotting (on the GPU path, a PIL image only with ``plot``)."""
+    tiles), preprocessed: on a CUDA ``stream`` if there is one, the same input as PIL's bit for bit (``ready``: the event it
+    is ready at), else by PIL. A file is decoded by torchvision where it does as PIL does (:func:`eomt.preprocess.decode_image`),
+    and turned on that stream too. ``image`` is the photo as given or decoded, for plotting (of a file that torchvision
+    decodes, only with ``plot``)."""
     path = Path(item) if isinstance(item, (str, Path)) else None
     decoded = decode_image(path) if path is not None and prepare and stream is not None else None
     if decoded is None:
         image = open_image(path) if path is not None else item
-        prepared = _preprocess(model, image, imgsz, letterbox) if prepare else None
-        return path, image, prepared, _size(image), None
+        if not prepare or stream is None:
+            return path, image, _preprocess(model, image, imgsz, letterbox) if prepare else None, _size(image), None
+        with torch.cuda.stream(stream):
+            prepared, ready = _preprocess(model, image, imgsz, letterbox, stream.device), torch.cuda.Event()
+            ready.record(stream)
+        return path, image, prepared, _size(image), ready
     x, orientation = decoded
     with torch.cuda.stream(stream):
         upright = orient(x.to(stream.device), orientation)
@@ -677,9 +684,12 @@ def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh
         groups = _subjects(source) if on_disk else [list(_sources(source))]
     else:
         groups = _chunks(_sources(source), batch)
-    # one job per photo (decoded in parallel), at most two batches ahead, regrouped in order
+    # one job per photo (decoded in parallel), at most two batches ahead, regrouped in order; for a single photo in memory, such
+    # as a video's frame, there is nothing to do meanwhile, and starting the threads would take over a millisecond
     photos = ((g, x) for g, members in enumerate(groups) for x in members)
-    workers = min(8, os.cpu_count() or 1)
+    only = source[0] if isinstance(source, (list, tuple)) and len(source) == 1 else source
+    alone = isinstance(only, (Image.Image, np.ndarray))
+    workers = 0 if alone else min(8, os.cpu_count() or 1)
     loaded = _prefetched(lambda gx: (gx[0], load(gx[1])), photos, depth=max(2 * batch, workers), workers=workers)
     n, t0 = 0, time.perf_counter()
 
@@ -708,7 +718,7 @@ def _predict_iter(model, source, *, plot, save, conf_thres, max_det, mask_thresh
 
     # Nothing of a folder's results is kept on the GPU. On a CUDA model a batch's results come to the CPU in a thread
     # of their own, on a stream of their own, while the next batch runs: the copies overlap its forward.
-    copier = ThreadPoolExecutor(max_workers=1) if dev.type == "cuda" else None
+    copier = ThreadPoolExecutor(max_workers=1) if dev.type == "cuda" and not alone else None
     copy_stream = torch.cuda.Stream(dev) if copier is not None else None
     before = None  # (paths, images, future of the results on the CPU) of the batch before
     try:

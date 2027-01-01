@@ -118,20 +118,19 @@ def model():
 
 @CUDA
 def test_predict_feeds_the_model_pil_input(photos, model):
-    """The input predict() prepares for a file on the GPU (decoded, turned and resized there) is preprocess_numpy's."""
+    """The input predict() prepares on the GPU, for a file of any format (turned and resized there) or a photo in memory, is
+    preprocess_numpy's."""
     m = model.to("cuda")
     stream = torch.cuda.Stream()
     try:
-        for p in photos:
+        for p in [*photos, _photo(97, 260), np.asarray(_photo(301, 77, seed=3))]:
             path, image, (chw, meta), size, ready = P._load_photo(p, model=m, imgsz=IMGSZ, letterbox=True,
                                                                   prepare=True, stream=stream, plot=True)
-            if ready is not None:  # prepared on the GPU (else by PIL, for a format torchvision is not used for)
-                ready.synchronize()
-            ref = open_image(p)
+            ready.synchronize()
+            ref = open_image(p) if path else p
             expected, expected_meta = preprocess_numpy(ref, IMGSZ, mean=MEAN, std=STD)
-            assert torch.is_tensor(chw) == (decode_image(p) is not None)  # the GPU path where torchvision decodes
-            assert np.array_equal(torch.as_tensor(chw).cpu().numpy(), expected) and meta == expected_meta, p.name
-            assert size == ref.size and np.array_equal(np.asarray(image), np.asarray(ref))  # plotted as PIL shows it
+            assert chw.is_cuda and np.array_equal(chw.cpu().numpy(), expected) and meta == expected_meta, path
+            assert size == P._size(ref) and np.array_equal(np.asarray(image), np.asarray(ref))  # plotted as PIL shows it
     finally:
         model.to("cpu")
 
@@ -184,8 +183,14 @@ def test_folder_results_keep_their_order(tmp_path, model, device, monkeypatch):
                     for i in range(0, len(files), 4)
                     for r in P.predict_batch(m, [open_image(p) for p in files[i:i + 4]], device=torch.device(device),
                                              imgsz=IMGSZ, conf_thres=0.0, max_det=5)]
-        for p, r, e in zip(files, results, expected):
+        in_memory = P.predict(m, [open_image(p) for p in files], save=None, batch=4, conf_thres=0.0, max_det=5, verbose=False)
+        for p, r, same, e in zip(files, results, in_memory, expected):
             assert torch.equal(r["masks"], e["masks"]) and torch.equal(r["scores"], e["scores"]), p.name
+            assert torch.equal(same["masks"], e["masks"]) and torch.equal(same["scores"], e["scores"]), p.name
+        frame = open_image(files[0])  # one alone, and in a list
+        e, = P.predict_batch(m, [frame], device=torch.device(device), imgsz=IMGSZ, conf_thres=0.0, max_det=5)
+        for r in P.predict(m, frame, save=None, conf_thres=0.0, max_det=5) + P.predict(m, [frame], save=None, conf_thres=0.0, max_det=5):
+            assert torch.equal(r["masks"], e["masks"].cpu()) and torch.equal(r["scores"], e["scores"].cpu()) and r["path"] is None
     finally:
         model.to("cpu")
 
