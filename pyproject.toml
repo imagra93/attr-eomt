@@ -35,7 +35,7 @@ dependencies = [
 
 [project.optional-dependencies]
 logging = ["tensorboard>=2.10", "wandb>=0.15"]
-track = ["opencv-python>=4.8.0", "supervision>=0.22.0,<0.30"]  # examples/track.py
+track = ["opencv-python>=4.8.0"]  # EoMT.track: the motion of the picture, and reading and writing videos
 dev = ["pytest>=7.0", "build>=1.0", "twine>=7.0", "opencv-python>=4.8.0"]  # twine 7: Metadata-Version 2.5; opencv: the augmentation tests
 # TensorRT engines (EoMT.compile): unpinned because torch-tensorrt must match the installed torch's minor version
 # (2.N with 2.N) and come from the same CUDA index; install the matching one by hand when pip cannot pick it.
@@ -52,7 +52,7 @@ Issues = "https://github.com/imagra93/attr-eomt/issues"
 packages = ["eomt"]
 
 [tool.hatch.build.targets.sdist]  # a list, so that a local file left in the folder never gets into a package built by hand
-only-include = ["eomt", "tests", "scripts", "examples", "sample_data", "tools", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
+only-include = ["eomt", "tests", "scripts", "sample_data", "tools", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

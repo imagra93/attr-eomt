@@ -39,10 +39,11 @@ for photo in model.predict("photos/"):       # every object: its mask, class and
     photo["masks"], photo["classes"], photo["aux"], photo["aux_values"]
 
 subject = model.match("photos/subject_42/")  # the same objects across a subject's photos
+video = model.track("video.mp4", plot=True)  # and through a video
 ```
 
-Python 3.10+ and PyTorch 2.6+. Extras: `attr-eomt[tensorrt]` for the [TensorRT engines](#faster-inference),
-`attr-eomt[track]` for [`examples/track.py`](https://github.com/imagra93/attr-eomt/blob/main/examples/track.py).
+Python 3.10+ and PyTorch 2.6+. Extras: `attr-eomt[track]` for [video](#video) (OpenCV), `attr-eomt[tensorrt]` for the
+[TensorRT engines](#faster-inference), `attr-eomt[onnx]` to export.
 
 ## An example: a breast screening exam
 
@@ -203,7 +204,7 @@ All on by default, and measured on real data:
 
 # Reference
 
-[Data](#data) · [The run config](#the-run-config) · [Attribute options](#attribute-options) · [Training on several photos](#training-on-several-photos) · [Training recipe](#training-recipe) · [Boxes only](#boxes-only) · [Inference](#inference) · [Faster inference](#faster-inference) · [Checkpoints](#checkpoints) · [Command line](#command-line)
+[Data](#data) · [The run config](#the-run-config) · [Attribute options](#attribute-options) · [Training on several photos](#training-on-several-photos) · [Training recipe](#training-recipe) · [Boxes only](#boxes-only) · [Inference](#inference) · [Video](#video) · [Faster inference](#faster-inference) · [Checkpoints](#checkpoints) · [Command line](#command-line)
 
 ## Data
 
@@ -678,6 +679,84 @@ number for an application that lists what a subject has (`best_key: subject/f1`)
 
 </details>
 
+## Video
+
+Any checkpoint follows its objects through a video, masks or boxes, with nothing to train for it (`pip install "attr-eomt[track]"`):
+
+```python
+m = EoMT("runs/train/my-run")
+video = m.track("video.mp4", plot=True)        # a file, a camera, a folder or any frames in order
+for r in video:                                # the result of each frame: predict's, and the number of each object
+    r["track_ids"], r["boxes"], r["masks"], r["classes"], r["scores"], r.get("aux")
+video.inventory()                              # what the video had: a row per object, with its attributes, score and frames
+
+tracker = m.tracker()                          # the same, a frame at a time; tracker.reset() before another video
+result = tracker(frame)
+```
+
+- **Who is who** comes from the model itself. The embedding that its class and attribute heads read tells an object from
+  another, and so do its attributes and where it should be, by how the picture moved. One that something hid, or that left the
+  picture, has its number again when it is back.
+- **What is shown** is what the last looks say together (`window=8`). A dip does not hide an object, and what one look takes for
+  one and the next ones do not, such as a reflection, does not show. Its class and its attributes are said by all its looks.
+- **Where it is** goes with the picture, by its optical flow: its contour does not shake, and one that a look misses stays in
+  its place. So the model does not have to look at every frame: `m.track(..., every=4)`, or `tracker(frame, look=False)`. The
+  window counts looks; all that is measured below is with 8 a second.
+
+With a camera, no frame has to wait for the model:
+
+```python
+tracker = m.tracker(live=8)                    # it looks 8 times a second, in a thread of its own
+for frame in camera:
+    show(tracker.draw(frame, tracker(frame)))  # in a few ms: what it has said, where that is now
+```
+
+| Option | What it is for |
+|---|---|
+| `whole=True` (`track`) | a video that is over. It is seen to its end first, and each frame shows what the video has, with one number, class and attributes from the first frame to the last |
+| `one_place` | one object in a place: a model that doubts between two classes, or between an object and its parts, gives several masks of it. `True`, the default with masks: those that lie on each other are one. If two objects can share a place, name what tells them apart: `"class"`, or an attribute. `False`, the default with boxes: only two of one class are one |
+| `by_place=["side"]` | what is of the place more than of the object, such as the part it is on, or its side (`"class"` too). What was seen from afar stays there, and counts most in a close-up |
+| `states=["open"]` | the attributes that can change in the video: told by its last looks |
+| `doubts=True` | also what is seen look after look and is never sure: what to get closer to |
+| `max_gap` | for how many frames an object can be away and be the same. By default, the whole video |
+| `wide=True` | a model of several photos: each look reads also a frame from before, taken from farther, for 5 % more time (in PyTorch) |
+| `polygons=True` | the outlines of the masks in place of the masks: with large frames, less time |
+
+`tracker(frame, finds=r)` takes what was already found in a frame, a result of `predict_batch(..., conf_thres=tracker.least, embed=True)`:
+for several cameras in one batch, or a model that runs elsewhere. A subclass of `eomt.Tracker` can change what a look is
+(`see`): a lock around the GPU, another score. The rest is in `help(eomt.Tracker)`.
+
+<details>
+<summary><b>What it gains, and what it takes</b></summary>
+
+With clips whose truth is known, made of photos that the models did not train on (a camera that goes up to one object, stays,
+goes to another and comes back, 8 looks a second), and with ten videos of a phone, which have none. Each look by itself ->
+`tracker()`:
+
+| | in view and shown | with its class and attributes right | goes out at the next look | says something else at the next look | looks that show two in one place |
+|---|---|---|---|---|---|
+| The public EoMT-L of COCO, 40 clips of its photos | 83.7 -> 82.4 % | 79.2 -> 77.8 % | 2.8 -> 1.8 % | 1.6 -> 0.2 % | 2.6 -> 0.1 % |
+| An L of small marks with attributes, 93 clips | 76.2 -> 75.9 % | 51.1 -> 58.2 % | 3.1 -> 1.6 % | 11.7 -> 1.2 % | 17.6 -> 3.4 % |
+| The same L, ten videos of a phone | | | 10.6 -> 3.2 % | 6.8 -> 1.1 % | 8.6 -> 0.0 % |
+
+- With attributes, it is right more often: several looks know more than one. `by_place`, with the part that a mark is on and its
+  side, takes those 58.2 % to 60.4, and `wide` adds nothing sure to that (60.5). With another L of the same marks, 59.6 % to 61.4, and
+  63.2 with `wide`.
+- With COCO's classes it is right about as often, and steadier. Most of what it does not show there is one of two objects of
+  different class in one place, such as a table and what is on it: with `one_place=False` it shows 83.3 %, but lists 32 repeats for
+  each 100 objects, not 12.
+- Who is who depends on how alike the things are. Back in the picture after a while, a mark had its number again 91 times of
+  100, and an object of COCO, often one of a crowd or of a row of them, 57.
+- Things that move by themselves and hide each other (32 clips of cut-outs of COCO): the same steadiness, 71 % right, and more
+  repeats in the list (28 for each 100).
+
+It works on the CPU while the model does on the GPU, on one core: 4 to 8 ms for a frame that the model looks at and 3 to 6 for one
+that it does not, with 2 to 16 finds in a frame. With an L of 644 px and a frame of 720 x 1280, a call takes 5 ms more than the model alone.
+OpenCV starts as many threads as the machine has cores, and on pictures this small they get in each other's way:
+`cv2.setNumThreads(1)` takes a fifth off where there are many.
+
+</details>
+
 ## Faster inference
 
 Three things that add up: the same model run better (`compile`), a smaller model made out of it (`slim`), and the network
@@ -907,6 +986,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | `scripts/val.py` | validate (`--augment`, `--tiles`, `--flip`, `--score`, `--multiview`, `--run`, `--sets-file`; `--save`: the report) |
 | `scripts/predict.py` | predict and render images (`--subject`, `--tiles`, `--batch`, `--score`) |
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`, `--score`) |
+| `scripts/track.py` | follow the objects of a video: it drawn, and the list of what it had (`--every`, `--whole`, `--by-place`) |
 | `scripts/export.py` | a bf16 copy of a checkpoint, or its ONNX graphs (`--onnx`, `--imgsz`, `--dtype fp16`) |
 | `scripts/slim.py` | a faster model out of a trained one, on photos without labels (`--faster`, or what goes: `--mlp`, `--blocks`...) |
 | `scripts/average.py` | the average of several checkpoints' weights (`WEIGHTS:SHARE`, `--calibrate`, `--alone`) |

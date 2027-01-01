@@ -1,4 +1,4 @@
-"""The high-level :class:`EoMT` interface: build or load a model, then ``train`` / ``val`` / ``predict`` / ``match``.
+"""The high-level :class:`EoMT` interface: build or load a model, then ``train`` / ``val`` / ``predict`` / ``match`` / ``track``.
 
     from eomt import EoMT
 
@@ -8,6 +8,7 @@
     model.val()                                     # on its own validation data
     results = model.predict("images/", plot=True)
     linked = model.match("photos/subject_42/")      # one identity per physical instance across the photos
+    video = model.track("video.mp4", plot=True)     # and one through a video
 
 The class is a thin layer over the engine functions (:mod:`eomt.engine`); the network itself is
 :class:`~eomt.model.EoMTModel`, ``model.model``.
@@ -169,7 +170,7 @@ def check_train(data: str | Path | None = None, start: str | Path = "l", *, resu
 
 
 class EoMT:
-    """An EoMT model with ``train`` / ``val`` / ``predict`` / ``match``.
+    """An EoMT model with ``train`` / ``val`` / ``predict`` / ``match`` / ``track``.
 
     Construct from a model size (``"s"`` / ``"b"`` / ``"l"``: a new model that starts from EoMT trained on COCO, all but
     its classes, or with ``pretrained=True`` from the DINOv2 backbone alone: :func:`eomt.model.load_pretrained`) or a
@@ -465,6 +466,27 @@ class EoMT:
                                       score=score),
                       imgsz=_resolve_imgsz(imgsz, self.model), amp=amp, groups=groups, group_by=group_by,
                       sim_thres=sim_thres, fill=fill, **draw)
+
+    # ------------------------------------------------------------------ track
+    def track(self, source, *, plot: bool = False, save: str | Path = "runs/track", fps: float | None = None, whole: bool = False,
+              every: int = 1, verbose: bool = True, alpha: float = 0.35, show_scores: bool = False, **options):
+        """Follow the things of a video (:func:`eomt.engine.track.track`; ``pip install "attr-eomt[track]"``): an iterator of the results of
+        its frames, each as :meth:`predict`'s with the ``track_ids`` of what it shows, and at any point ``.inventory()``, a row for each thing
+        that the video had. ``source``: a video file, a camera (its number or its address), a folder of images or a list of them, or any
+        iterable of frames. ``whole=True`` sees a file to its end before the first result, and shows in each frame what the video has;
+        ``every=4`` looks at one frame out of 4, and what is shown goes with the picture in the others; ``plot=True`` writes
+        ``<save>/<name>.mp4`` as the results are read (``.run()`` reads them all). ``options``: those of :class:`eomt.engine.track.Tracker`."""
+        from .engine.track import track as _track
+
+        return _track(self.model, source, plot=plot, save=save, fps=fps, whole=whole, every=every, verbose=verbose, alpha=alpha,
+                      show_scores=show_scores, **options)
+
+    def tracker(self, **options):
+        """What follows the things of one video a frame at a time, such as those of a camera: ``tracker(frame)``, a result
+        (:class:`eomt.engine.track.Tracker`, whose ``options`` these are; ``live=8``: no frame waits for the model)."""
+        from .engine.track import Tracker
+
+        return Tracker(self.model, **options)
 
     # ------------------------------------------------------------------- save
     def save(self, path: str | Path, *, dtype: str | None = None) -> None:

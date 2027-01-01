@@ -2,8 +2,8 @@
 
 ## 3.4.0 (2027-01-01)
 
-Faster inference, from the checkpoints there are, and a validation that says what the attributes cost and what several photos
-gain. Nothing changes for a model that is not slimmed: it loads, predicts and trains
+Faster inference, from the checkpoints there are, tracking through a video, and a validation that says what the attributes cost
+and what several photos gain. Nothing changes for a model that is not slimmed: it loads, predicts and trains
 as before (a detector, but for the rounding of its gradients), and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
 
 - **`EoMT.compile("torch")` gains twice as much**: a copy of the model for inference, whole in float16 on a GPU, in place of
@@ -48,6 +48,20 @@ as before (a detector, but for the rounding of its gradients), and its checkpoin
   720x1280 frame takes 19 ms in place of 26, from its array to its masks on the CPU (L in float16, 644 px, RTX 3090). It is one
   engine more per size, which holds its own weights on the GPU, as each does. `compile("torch")` warms that shape up too, and
   `export("onnx")` writes its graph.
+- **Tracking** (`EoMT.track("video.mp4")`, `EoMT.tracker()`, `eomt.Tracker`, `scripts/track.py`; README, Video): any checkpoint, of
+  masks or of boxes, follows its objects through a video, with nothing trained for it.
+  - Who is who comes from the model: the embedding its class and attribute heads read, what the attributes say, and where each
+    object should be by how the picture moved. One that something hid, or that left, has its number again when it is back.
+  - What is shown comes from the last looks together, and goes with the picture by its optical flow (OpenCV, on the CPU): a dip does
+    not hide an object, a reflection of one look does not show, and the model does not have to look at every frame.
+  - `live=8` for a camera: no frame waits for the model. `whole=True` for a video that is over. `inventory()`: what the video had.
+    `one_place`, `by_place`, `states`, `doubts`, `wide`, `polygons` and `max_gap` say the rest.
+  - In 93 clips with their truth, an L of small marks with attributes: marks shown with everything right, 51.1 -> 58.2 % of those
+    in view (60.4 with `by_place`); that say something else from a look to the next, 11.7 -> 1.2 %. In ten videos of a phone, those
+    that go out from a look to the next, 10.6 -> 3.2 %. It adds 5 ms to a call with an L (4 to 8 ms of one CPU core, while the model works).
+  - **`examples/track.py` is gone** (ByteTrack, by boxes alone), and the `track` extra no longer installs `supervision`, only OpenCV.
+- **A multi-view model can read a photo it saw before** (`model(x, keep=True)` leaves what others read of it, `model(x, beside=[...])`
+  reads that): a photo with its context for hardly more than alone. It is what `Tracker(wide=True)` uses.
 - **The attributes inside the mAP** (`attrs/segm/mAP`, `attrs=<head>/segm/mAP`, `bbox` for a detector): a detection is right only
   with its class and its annotated attributes, all of them or that head's. A validation gave the mAP of the masks, which does not
   look at them, and their accuracy on what was found, which does not see what is missed. `val: {best_key: attrs/segm/mAP}` chooses
@@ -69,7 +83,7 @@ as before (a detector, but for the rounding of its gradients), and its checkpoin
   in TensorRT takes 25 ms in place of 34 for a 1024 x 768 photo and, with the vertical engine, 19 in place of 34 for a 720 x 1280
   one. Lists of arrays take less too. The answers are the same.
 - **Large masks reach the CPU sooner**: only what is inside each one's box travels. The masks are the same; 16 of 12 megapixels take 4
-  to 11 ms less, by the GPU's link.
+  to 11 ms less, by the GPU's link. And drawing them colours only where each one is.
 - **Fix**: a detector's boxes in TensorRT were half a cell of its map off (1.75 px of 644), up and to the left: torch-tensorrt adds
   0.5 to a whole number as 0. An L lost 0.10 of box mAP. The engine passed the check of the boxes, which looked at their mean; it
   now looks at the median box, and refuses more than 0.6 px. **A detector that runs in TensorRT needs this version**; one of masks is
