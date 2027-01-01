@@ -1,27 +1,29 @@
 # Changelog
 
-## 3.4.0 (unreleased)
+## 3.4.0 (2027-01-01)
 
 Faster inference, from the checkpoints there are. Nothing changes for a model that is not slimmed: it loads, predicts and trains
-as before, and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
+as before (a detector, but for the rounding of its gradients), and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
 
 - **`EoMT.compile("torch")` gains twice as much**: a copy of the model for inference, whole in float16 on a GPU, in place of
   autocast's bf16 (which casts the weights again at every pass and leaves the norms and the sums in float32), with the layer scales
   inside the layers before them, the three projections of each attention in one product and the positions computed once per input
-  shape; then `torch.compile`, as before. L 27 % less time per photo and 22 % in batches of 8, S 26 % and 26 % (644 px,
-  RTX 3090; about 15 % for L before).
+  shape; then `torch.compile`, as before. L 27 % less time per photo and 23 % in batches of 8, B 30 % and 29 %, S 31 % and 37 %
+  (644 px, RTX 3090; in 3.3.0, 13 % for L and nothing for B and S).
   - Its outputs are as far from float32's as those of bf16. The copy is checked on a seeded probe first, as a TensorRT engine is,
     and not used if it strays; `compile` returns the gaps.
   - The model itself stays as it was, beside the copy: more GPU memory (L: 2.2 GB against 1.4).
+  - It keeps up to 64 graphs per function, as training does: PyTorch's limit, 8, left part of the shapes and batches uncompiled.
 - **TensorRT in INT8** (`EoMT.compile(int8=...)`, `eomt.engine.int8`): the linear layers of the ViT blocks, in a checkpoint that has
   the ranges of their inputs. `slim` measures them on photos without labels, and with `faster=0` does only that: the same model. L
-  15 % less time per photo than in float16 (RTX 3090). The mAP, the photo F1 and the attributes stay as they were in the four
-  models measured, of masks and of boxes (0.002 of mAP at most).
-  - It is what `compile()` does where the ranges are there; `int8=False`: float16, as before. An engine is built in float16 first
-    and has to pass the checks of always. Its INT8 one is then used unless it strays from PyTorch with the same rounding by more
-    than INT8 itself strays from the model.
-  - A channel hundreds of times larger than the others does not spend the range of all: each is divided by a factor of its own
-    (SmoothQuant).
+  9 to 15 % less time per photo than in float16, B 7 to 9 % (RTX 3090). On the validation photos of three datasets the engines move
+  the mask mAP by -0.003, -0.001 and -0.003, the photo F1 by 0.000, +0.002 and -0.002, and no attribute by more than 0.003.
+  - It is what `compile()` does with a B or an L that has the ranges (an S gains 3 %: `int8=True` for it);
+    `int8=False`: float16, as before. An engine is built in float16 first and has to pass the checks of always. Its INT8 one is then
+    used unless it strays from PyTorch with the same rounding by more than twice what INT8 itself strays from the model.
+  - The rounding is made small where a ViT needs it, at no cost for the engine: each channel is divided by a factor of its own
+    (SmoothQuant); the middle of its range goes to 0, so that what leaves a GELU uses all of the integers; a neuron far larger than
+    the others goes in as several; and the mean error of each output is taken from its bias.
 - **A faster model out of a trained one** (`EoMT.slim(photos)`, `slim(photos, faster=0.3)`, `scripts/slim.py`,
   `eomt.engine.slim`), of masks or of boxes, on photos without labels and with that model as its only teacher:
   - `scan` measures what each part that can go saves on this machine and how far the answers move without it, the attributes as
@@ -30,18 +32,35 @@ as before, and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
     as much faster as asked.
   - `cut` takes them out and fits what is left in closed form, block by block, on about a hundred photos (seconds): a linear map in
     place of the blocks that go, the neurons that explain most (optimal brain surgeon), the last layer of each MLP again.
-  - `heal` trains the result to answer what the whole model answers, query by query, on photos one by one.
+  - `heal` trains the result to answer what the whole model answers, query by query, on photos one by one (a multi-view model, also
+    in sets of unrelated photos).
+  - `rescale` puts its scores on the whole model's scale with one factor, so that a threshold fitted for that one still holds.
   - `agreement` says, without labels, how alike two models see: the objects both find, and the same attributes.
   - A checkpoint says what a slimmed model lacks (`arch`; `scripts/info.py`), and it loads, trains, averages, compiles and exports
     like any other.
 - **ONNX export** (`EoMT.export("onnx", folder)`, `scripts/export.py --onnx`, `pip install "attr-eomt[onnx]"`): a graph per input
   shape, which share one file of weights, with standard operators only (opset 18). One photo in; the `max_det` best queries out:
   scores by class, masks (or boxes) and the attributes, decoded. Each graph is run by ONNX Runtime and compared with PyTorch, and
-  refused if it strays; classes, attributes, normalisation and thresholds go in its metadata.
+  refused if it strays; classes, attributes, normalisation and thresholds go in its metadata. In a browser all of it runs on the GPU
+  (WebGPU): in float32 with PyTorch's answers; in float16, half the file, 1 object in 100 came out otherwise.
+- **Vertical 9:16 photos, a phone's video, have an engine of their own in `compile()`**: they went in the 3:4 one, a third larger. A
+  720x1280 frame takes 19 ms in place of 26, from its array to its masks on the CPU (L in float16, 644 px, RTX 3090). It is one
+  engine more per size, which holds its own weights on the GPU, as each does. `compile("torch")` warms that shape up too, and
+  `export("onnx")` writes its graph.
+- **`predict()` on a photo in memory** (a camera's frame, a request of a service) prepares it on the GPU and waits for no thread: an L
+  in TensorRT takes 25 ms in place of 34 for a 1024 x 768 photo and, with the vertical engine, 19 in place of 34 for a 720 x 1280
+  one. Lists of arrays take less too. The answers are the same.
+- **Large masks reach the CPU sooner**: only what is inside each one's box travels. The masks are the same; 16 of 12 megapixels take 4
+  to 11 ms less, by the GPU's link.
 - **Fix**: a detector's boxes in TensorRT were half a cell of its map off (1.75 px of 644), up and to the left: torch-tensorrt adds
   0.5 to a whole number as 0. An L lost 0.10 of box mAP. The engine passed the check of the boxes, which looked at their mean; it
   now looks at the median box, and refuses more than 0.6 px. **A detector that runs in TensorRT needs this version**; one of masks is
   the same. (`compile("torch")` was not affected.)
+- **Fix**: the first model of a process that ran in TensorRT stayed on the GPU with its engines after `uncompile()` and after it was
+  dropped (EoMT-L: 2.7 GB): a package that torch-tensorrt imports keeps the calls it was imported from. For a service that swaps
+  models, one model less.
+- **Fix**: an engine took twice its memory in the process that built it, with torch 2.11 (an L's in float16: 1.57 GB, and 0.86 once
+  loaded from disk): torch keeps the copy it makes to save it.
 - **Fix**: `scripts/tensorrt_check.py` takes a detector too.
 
 ## 3.3.0 (2026-12-27)
