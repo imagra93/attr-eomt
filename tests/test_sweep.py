@@ -138,14 +138,16 @@ def test_coco_evaluation_shared_over_processes_gives_the_same_numbers(tmp_path, 
         for d in dets:
             d["segmentation"] = mask_utils.frPyObjects([polygon(d.pop("bbox"))], 100, 100)[0]
 
-    alone = v._cocoeval(gt, [dict(d) for d in dets], gt.getImgIds(), kind, False)
+    dets = [{**d, "attrs": (0, int(rng.integers(2)))} for d in dets]  # an attribute, right half of the times
+    attrs = dict(labels={a["id"]: (0, 1) for a in anns}, variants={"attrs": (1,)})
+    alone = v._cocoeval(gt, [dict(d) for d in dets], gt.getImgIds(), kind, False, **attrs)
     monkeypatch.setattr(v, "_PARALLEL_FROM", 1)
-    shared = v._cocoeval(gt, [dict(d) for d in dets], gt.getImgIds(), kind, False)
-    assert 0 < alone[f"{kind}/mAP"] < 1 and str(shared) == str(alone)  # str: NaN where nothing was annotated
+    shared = v._cocoeval(gt, [dict(d) for d in dets], gt.getImgIds(), kind, False, **attrs)
+    assert 0 < alone[f"attrs/{kind}/mAP"] < alone[f"{kind}/mAP"] < 1 and str(shared) == str(alone)  # str: NaN where nothing was annotated
 
     # a process evaluates several categories: the one without detections borrows a result the process has already used
     of = {c: [dict(d) for d in dets if d["category_id"] == c] for c in (dets[0]["category_id"], 9)}
-    monkeypatch.setattr(v, "_shared_eval", (gt, of, gt.getImgIds(), kind))
-    first, _ = v._category_curves(dets[0]["category_id"])
-    none, _ = v._category_curves(7)
+    monkeypatch.setattr(v, "_shared_eval", (gt, of, gt.getImgIds(), kind, None, {}))
+    first, *_ = v._category_curves(dets[0]["category_id"])
+    none, *_ = v._category_curves(7)
     assert first.max() > 0 and none.max() == 0

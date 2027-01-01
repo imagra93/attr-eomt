@@ -4,6 +4,7 @@ categorical head, mean absolute error in real units per regression head).
 
     python scripts/val.py runs/train/eomt-l                            # on the validation data of its own run
     python scripts/val.py runs/train/eomt-l --data other/run.yaml      # on another dataset's validation split
+    python scripts/val.py runs/train/eomt-l --save report              # and its report: report/report.html
     python scripts/val.py runs/train/eomt-l --augment                  # + the image at 1.5x imgsz (test-time augmentation)
     python scripts/val.py runs/train/eomt-l --tiles 1024 --flip        # 1024 px tiles + the whole image, and mirrored
     python scripts/val.py runs/train/multiview --multiview             # a multi-view post-training, as its trainer did
@@ -42,6 +43,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--group-by", default=None, help="Image field(s), comma-separated: the main metrics per value too.")
     p.add_argument("--score", choices=SCORES, default="quality",
                    help="What the detections are ranked by (default: quality, as a training validates).")
+    p.add_argument("--save", default=None, metavar="FOLDER", help="Write the report there: report.html and its figures.")
     add_tta_args(p)
     g = p.add_argument_group("several photos of one subject (a model post-trained with multiview)")
     g.add_argument("--multiview", action="store_true", help="Validate as the trainer of the post-training did.")
@@ -55,12 +57,13 @@ def main(argv: list[str] | None = None) -> None:
         if args.augment or args.tiles or args.flip or args.score != "quality":
             raise SystemExit("--multiview validates as the trainer does: no --augment / --tiles / --flip / --score")
         metrics = model.val(data=args.data, multiview=True, run=args.run, sets_file=args.sets_file, batch=args.batch,
-                            workers=args.workers, imgsz=args.imgsz, group_by=group_by)
+                            workers=args.workers, imgsz=args.imgsz, group_by=group_by,
+                            save=args.save)
     else:
         augment = {"flip": True} if args.flip else args.augment  # flip alone: the 1x / 1.5x whole image, mirrored too
         metrics = model.val(data=args.data, run=args.run, batch=args.batch, workers=args.workers, imgsz=args.imgsz,
                             augment=augment, tiles=args.tiles, attributes=not args.no_attributes, group_by=group_by,
-                            score=args.score)
+                            score=args.score, save=args.save)
     for k, v in metrics.items():
         print(f"{k}: {v:.4f}")
 

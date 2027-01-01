@@ -278,7 +278,7 @@ inference: {conf_thres: 0.3}             # saved with the model: defaults of pre
 | `optim` | `OptimConfig`: `lr0`, `llrd`, `warmup_steps`, `poly_power`, `clip_norm`, `ema_decay`, `mask_anneal`, `mask_anneal_span`, `freeze_blocks` |
 | `aux` | how the attribute heads train (`AuxConfig`): `w`, `per_head`, `class_weights`, `iou_gate`, `class_gate` |
 | `aug` | the augmentation (`AugConfig`); for small objects, close-ups centred on them: `zoom_prob: 0.3`, `zoom_scale: [2.0, 3.5]`, `zoom_small_px: 32` (off by default); `ignore_px` leaves out of the loss the instances that come out of a crop under that many px; `multi_until` (0.5) is the share of the epochs with mosaic, copy-paste and mixup, when they are on |
-| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `photo/f1`, `subject/f1`, ...) |
+| `val` | `ValConfig`: `interval` (1: every epoch), `imgsz`, `group_by` (metrics per value of an image field), `best_key` (what `best.pt` is the best of: `segm/mAP`, `attrs/segm/mAP`, `photo/f1`, `subject/f1`, ...) |
 | `multiview` | a post-training on photos of one subject (`MultiviewConfig`, [below](#training-on-several-photos)); also `trunk` (cross-view attention in the ViT blocks before the queries too), `match_rel_pos` (relative positions in the set matcher, on) and `match_deep` (its loss on every layer) |
 | `attributes`, `inference` | the heads and how each learns; the predict defaults saved in the checkpoint |
 
@@ -316,9 +316,36 @@ python scripts/train.py --data run.yaml --weights best.pt --check
   extensive quantity such as a surface), `ignore` drops it below `min_visible` (a property of the whole instance).
 - **`bins`** (regression) reports the errors per GT-value bucket too.
 
-Validation reports `aux_acc/<head>` (accuracy) and `aux_mae/<head>` (mean absolute error in real units; a `log` head
-also `aux_logmae` and `aux_ratio`, the median of prediction / GT). `val()` scores them on the detections, and the
-`metrics.csv` of a training on the queries matched to the instances: close, not equal.
+### What the validation says of them
+
+Every validation, in a training or by `val()`, asks three questions of the attributes:
+
+- **What do they cost?** `attrs/segm/mAP`: the mAP when a detection is right only with its class and **every** annotated
+  attribute, so a perfect mask read wrong is a false positive. `attrs=<head>/segm/mAP` asks for that head alone: what it
+  loses against `segm/mAP` is what that head costs. `photo/f1_class` beside `photo/f1`: the same in what
+  [each photo has](#inference).
+- **How well is each read, once its instance is found?** `aux_acc/<head>` (accuracy) and `aux_f1/<head>` (the mean F1 of its
+  categories, each weighing the same: a rare one that is always mistaken does not show in the accuracy). For a regression
+  head, `aux_mae/<head>` (mean absolute error in real units; a `log` head also `aux_logmae` and `aux_ratio`, the median of
+  prediction / GT). `val()` scores them on the detections, and the `metrics.csv` of a training on the queries matched to the
+  instances: close, not equal.
+- **What is taken for what, and in which classes?** The figures of the report.
+
+`val: {best_key: attrs/segm/mAP}` keeps the best epoch by masks and attributes together (the default looks at the masks
+alone).
+
+**The report.** A run folder holds `report.html`, one file to open or send: the numbers that matter, what stands out in
+words, the figures, and every epoch. Its figures are beside it: `metrics.png` (every epoch), `attributes.png` (what each
+attribute costs, and its confusion), `classes.png` (each class, with and without its attributes) and, for
+[several photos](#training-on-several-photos), `multiview.png`; `validation.json` holds the numbers behind them. All but the
+first are of the best epoch. They show the names of your classes and attributes, never a photo.
+
+```python
+EoMT("best.pt").val("run.yaml", save="report")       # the same report of any model, on any data
+
+from eomt.plotting import write_report
+write_report("runs/train/old")                       # of a run of an older version: what its metrics.csv holds
+```
 
 ## Training on several photos
 
@@ -381,8 +408,8 @@ Validation then scores the groups.
 
 **Validation** scores fixed sets of the validation photos of each subject, unaugmented and placed exactly as inference
 places them: `sets/segm/mAP_{alone,set}` (`sets/bbox/*` for a `detect` model; each photo predicted alone and with its set;
-`_linked_` restricted to the instances another photo shows, where the others can help), the attributes alone and with the
-set, what each photo and each whole set has (`sets/{photo,subject}/{f1,precision,recall,conf}_{alone,set}`: `photo/f1`,
+`_linked_` restricted to the instances another photo shows, where the others can help; `sets/attrs/...` with every attribute
+right too), the attributes alone and with the set, what each photo and each whole set has (`sets/{photo,subject}/{f1,precision,recall,conf}_{alone,set}`: `photo/f1`,
 below), and the links:
 `sets/match/{f1,precision,recall,thres}` (what inference links with: the set matcher, else the embedding),
 `sets/reid/*` (the baseline: re-identification of the photos predicted alone), `_gated` within the gate,
@@ -390,6 +417,21 @@ below), and the links:
 `match/f1_stored` at the threshold stored before the validation, and `*/cluster_f1` (B-cubed F1 of the identities over
 each whole subject). The best threshold is stored in the checkpoint: inference links with it. `val.final_epochs`
 validates every epoch at the end of a run validated every `interval` epochs.
+
+**What the set gains** is best read in the instances, not in the mAP nor in `aux_acc`, which counts only what was found: a
+set that finds more of the difficult ones can lower it. `sets/instances/*` follows every annotated instance from its photo
+alone to its set, so that a missed one counts both times:
+
+| `sets/` | what it says |
+|---|---|
+| `instances/right_linked_{alone,set}` | of the instances that several photos show, the share found with its class and every attribute right |
+| `instances/{fixed,broken}_linked` | the share that the set puts right, and that it spoils; their difference is the gain |
+| `instances/agree_{alone,set}` | how often two photos of one instance give it the same attributes |
+| `whole/f1_{alone,set,voted}` | what each whole subject has: its photos alone, with their sets, and with the attributes of each identity voted over its photos, as `match` gives them |
+| `gain/{right_linked,photo_f1,subject_f1,whole_f1}` | each gain, with its 95 % interval over the subjects (`_low`, `_high`) |
+
+An interval that holds 0 is no gain that these subjects can show. It says nothing of the seed: to compare two trainings, train
+more than one of each. `multiview.png` draws all of it, by attribute and by how many photos show the instance.
 
 ```python
 # the run's own validation, standalone
@@ -862,7 +904,7 @@ with `weights_only=True`, so loading one never runs code. Checkpoints of earlier
 | script | does |
 |--------|------|
 | `scripts/train.py` | train from a run config (`--set SECTION.KEY=VALUE` for any setting) |
-| `scripts/val.py` | validate (`--augment`, `--tiles`, `--flip`, `--score`, `--multiview`, `--run`, `--sets-file`) |
+| `scripts/val.py` | validate (`--augment`, `--tiles`, `--flip`, `--score`, `--multiview`, `--run`, `--sets-file`; `--save`: the report) |
 | `scripts/predict.py` | predict and render images (`--subject`, `--tiles`, `--batch`, `--score`) |
 | `scripts/match.py` | link the instances of a subject's photos (`--each-subdir`, `--score`) |
 | `scripts/export.py` | a bf16 copy of a checkpoint, or its ONNX graphs (`--onnx`, `--imgsz`, `--dtype fp16`) |

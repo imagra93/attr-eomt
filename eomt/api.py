@@ -311,7 +311,7 @@ class EoMT:
             max_det: int = 100, imgsz: int | None = None, augment: bool | dict = False, tiles: bool | int | dict = False,
             attributes: bool = True, multiview: bool | dict = False, run: str | Path | None = None,
             sets_file: str | Path | None = None, group_by: str | list[str] | None = None,
-            score: str = "quality") -> dict:
+            score: str = "quality", save: str | Path | None = None) -> dict:
         """Evaluate on a validation split, returning COCO metrics (``segm/*`` and ``bbox/*``; ``bbox/*`` only for the
         detect family) and, for a model with attribute heads, ``aux_acc/<head>`` (accuracy) and ``aux_mae/<head>``
         (regression heads, real units), scored on the same predictions as the mAP: over the instances that a detection of
@@ -330,8 +330,12 @@ class EoMT:
         the run's ``multiview`` settings (a mapping replaces them). ``run`` (a run folder, its ``args.yaml`` or one of
         its checkpoints) scores this model as that run validated its own; ``sets_file`` (a run's ``val_sets.json``)
         fixes the sets, so that two models, or two versions of a dataset, are scored on the same sets.
+
+        ``save``: a folder for the report a training leaves in its own (:func:`eomt.plotting.write_report`): ``report.html``,
+        its figures and ``validation.json``.
         """
-        from .engine.validate import evaluate
+        from .engine.validate import category_names, evaluate
+        from .plotting import write_report
 
         model = self.model
         rc = self._run_config(run)
@@ -348,20 +352,25 @@ class EoMT:
         if multiview:
             return self._val_sets(rc, multiview, val_images, val_json, batch=batch, workers=workers,
                                   conf_thres=conf_thres, max_det=max_det, imgsz=imgsz, sets_file=sets_file,
-                                  group_by=group_by)
+                                  group_by=group_by, save=save)
         lb = bool(getattr(model, "preprocess_letterbox", True))
         val_ds = CocoValImages(val_images, val_json, imgsz=_resolve_imgsz(imgsz, model), letterbox=lb,
                                mean=model.pixel_mean, std=model.pixel_std, attributes=attributes)
         dev = next(model.parameters()).device
-        return evaluate(model, val_ds, device=dev, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
-                        max_det=max_det, amp=True, augment=augment, tiles=tiles, group_by=group_by,
-                        attributes=attributes, score=score)
+        details: dict = {"categories": category_names(val_ds.aux_specs)}
+        metrics = evaluate(model, val_ds, device=dev, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
+                           max_det=max_det, amp=True, augment=augment, tiles=tiles, group_by=group_by,
+                           attributes=attributes, score=score, details=details)
+        if save is not None:
+            write_report(save, metrics, details)
+        return metrics
 
     def _val_sets(self, rc: dict, multiview, val_images, val_json, *, batch, workers, conf_thres, max_det, imgsz,
-                  sets_file, group_by) -> dict:
+                  sets_file, group_by, save=None) -> dict:
         """:meth:`val` with ``multiview``: the trainer's validation of a multi-view post-training, standalone."""
         from .data import AugConfig, CocoSubjectSets
         from .engine.train import MultiviewConfig, _section, build_val_parts, validate_parts
+        from .plotting import write_report
         from .reid import validate_group_by
 
         model = self.model
@@ -387,6 +396,7 @@ class EoMT:
         aux = rc.get("aux") or {}
         link = {**_inference_kw(model),
                 **{k: v for k, v in (rc.get("inference") or {}).items() if v not in (None, AUTO)}}
+        details: dict = {}
         metrics, _ = validate_parts(
             model, parts, device=next(model.parameters()).device, batch=batch, workers=workers, conf_thres=conf_thres,
             is_detect=model.family == "detect",
@@ -395,7 +405,10 @@ class EoMT:
             link_group_by=list(validate_group_by(mv.gate, model.aux_specs)) or None,
             link_conf=float(link["conf_thres"]), link_score=link["score"],
             thres=model.match_thres, group_by=group_by if group_by is not None else (rc.get("val") or {}).get("group_by"),
+            details=details,
         )
+        if save is not None:
+            write_report(save, metrics, details)
         return metrics
 
     # ---------------------------------------------------------------- predict

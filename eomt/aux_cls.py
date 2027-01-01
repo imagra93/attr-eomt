@@ -292,6 +292,25 @@ def aux_accuracy(
 
 
 @torch.no_grad()
+def aux_confusion(model, out: dict, aux_labels: dict[str, list[torch.Tensor]], indices, ignore_index: int = -100) -> dict:
+    """``{head: counts (categories, categories)}``, ``[annotated, predicted]``, of every categorical head over the matched
+    queries ``indices`` with a label, as numpy arrays."""
+    matched, batch_tgt = _gather_matched(out, indices)
+    res = {}
+    for spec in model.aux_specs:
+        if spec.regression:
+            continue
+        n = spec.num_classes
+        counts = torch.zeros(n * n, dtype=torch.long)
+        if matched is not None:
+            want = torch.cat([aux_labels[spec.name][b][tgt] for b, tgt in batch_tgt]).to(matched.device).long()
+            said, valid = model.aux_heads[spec.name](matched).argmax(-1), want != ignore_index
+            counts = torch.bincount(want[valid] * n + said[valid], minlength=n * n)
+        res[spec.name] = counts.reshape(n, n).cpu().numpy()
+    return res
+
+
+@torch.no_grad()
 def aux_regression_pairs(model, out: dict, aux_labels: dict[str, list[torch.Tensor]], indices):
     """``{head: (predictions, GT values)}`` of every regression head over the matched queries ``indices`` with a valid
     GT value, in real units, on the CPU (for :func:`eomt.engine.validate.regression_metrics`)."""

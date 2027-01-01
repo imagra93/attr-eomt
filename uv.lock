@@ -119,7 +119,7 @@ track = [
 requires-dist = [
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "huggingface-hub", specifier = ">=0.23.0" },
-    { name = "matplotlib", specifier = ">=3.5.0" },
+    { name = "matplotlib", specifier = ">=3.6.0" },
     { name = "numpy", specifier = ">=1.19.0" },
     { name = "onnx", marker = "extra == 'onnx'", specifier = ">=1.23" },
     { name = "onnxruntime", marker = "extra == 'onnx'", specifier = ">=1.23" },

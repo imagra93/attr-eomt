@@ -54,4 +54,5 @@ EoMT("s").train(data="sample_data/run.yaml", epochs=1, batch=1)   # keywords bea
 ```
 
 Per-epoch train/val metrics (segmentation mAP and, when present, per-head
-attribute accuracy) are written to `runs/train/sample/metrics.csv` (run.yaml's `project` / `name`).
+attribute accuracy) are written to `runs/train/sample/metrics.csv` (run.yaml's `project` / `name`), and the report to open,
+`report.html`, beside it.

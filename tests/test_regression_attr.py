@@ -292,7 +292,7 @@ def test_log_regressed_area_follows_the_crop_in_real_units_before_the_log(tmp_pa
 def test_metric_plots_show_each_regression_head_as_its_mae(tmp_path, monkeypatch):
     import matplotlib.pyplot as plt
 
-    from eomt.plotting import plot_aux_per_class, plot_metrics_csv
+    from eomt.plotting import plot_classes, plot_metrics_csv
 
     figs = []
     monkeypatch.setattr(plt, "close", figs.append)  # keep the figures to look at their panels
@@ -301,19 +301,18 @@ def test_metric_plots_show_each_regression_head_as_its_mae(tmp_path, monkeypatch
                                                       for h in heads for s in ("train", "val")]
     (tmp_path / "metrics.csv").write_text(",".join(cols) + "\n0,2.0,0.1,0.5,0.4,90,120,30,35\n1,1.5,0.2,0.6,0.5,60,80,20,25\n")
     plot_metrics_csv(tmp_path / "metrics.csv", tmp_path / "metrics.png")
-    panels = {ax.get_title(): ax for ax in figs[0].axes if ax.axison}
-    assert {"Loss", "Aux head accuracy", "Aux 'cost' mean absolute error",
-            "Aux 'surface' mean absolute error"} <= set(panels)
-    assert [ln.get_label() for ln in panels["Aux head accuracy"].get_lines()] == ["tr kind", "va kind"]
-    assert list(panels["Aux 'cost' mean absolute error"].get_lines()[1].get_ydata()) == [120.0, 80.0]
+    panels = {ax.get_title(loc="left"): ax for ax in figs[0].axes if ax.axison}
+    lines = {t: {ln.get_label().split("  ")[0]: ln for ln in ax.get_lines()} for t, ax in panels.items()}
+    assert {"Training loss", "Attribute kind, of what is found", "Attribute cost: mean absolute error",
+            "Attribute surface: mean absolute error"} <= set(panels)
+    assert {"accuracy", "accuracy in training"} <= set(lines["Attribute kind, of what is found"])
+    assert list(lines["Attribute cost: mean absolute error"]["validation"].get_ydata()) == [120.0, 80.0]
     assert (tmp_path / "metrics.png").stat().st_size > 0
 
-    plot_aux_per_class({"kind": {0: (3, 4)}, "cost": {0: (50.0, 2), 1: (10.0, 1)}}, {0: "a", 1: "b"},
-                       tmp_path / "aux_per_class.png", regression={"cost"})
-    acc, mae = figs[1].axes
-    assert acc.get_title() == "aux 'kind' accuracy by primary class" and acc.get_ylim()[1] == 1.08
-    assert mae.get_title() == "aux 'cost' mean absolute error by primary class"
-    assert [b.get_height() for b in mae.patches] == [25.0, 10.0] and mae.get_ylim()[1] > 25.0
+    classes = [{"name": n, "instances": 4, "AP": 0.5, "AP50": 0.7} for n in "ab"]
+    assert plot_classes({}, {"classes": classes, "per_class": {"kind": {0: (3, 4)}, "cost": {0: (50.0, 2), 1: (10.0, 1)}}},
+                        tmp_path / "classes.png", regression={"cost"})
+    assert (tmp_path / "classes.png").stat().st_size > 0
 
 
 def test_regression_metrics_weigh_every_instance_alike_and_report_buckets():

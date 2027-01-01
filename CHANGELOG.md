@@ -2,7 +2,8 @@
 
 ## 3.4.0 (2027-01-01)
 
-Faster inference, from the checkpoints there are. Nothing changes for a model that is not slimmed: it loads, predicts and trains
+Faster inference, from the checkpoints there are, and a validation that says what the attributes cost and what several photos
+gain. Nothing changes for a model that is not slimmed: it loads, predicts and trains
 as before (a detector, but for the rounding of its gradients), and its checkpoint still loads in 3.3.0. A slimmed one needs 3.4.0.
 
 - **`EoMT.compile("torch")` gains twice as much**: a copy of the model for inference, whole in float16 on a GPU, in place of
@@ -47,6 +48,23 @@ as before (a detector, but for the rounding of its gradients), and its checkpoin
   720x1280 frame takes 19 ms in place of 26, from its array to its masks on the CPU (L in float16, 644 px, RTX 3090). It is one
   engine more per size, which holds its own weights on the GPU, as each does. `compile("torch")` warms that shape up too, and
   `export("onnx")` writes its graph.
+- **The attributes inside the mAP** (`attrs/segm/mAP`, `attrs=<head>/segm/mAP`, `bbox` for a detector): a detection is right only
+  with its class and its annotated attributes, all of them or that head's. A validation gave the mAP of the masks, which does not
+  look at them, and their accuracy on what was found, which does not see what is missed. `val: {best_key: attrs/segm/mAP}` chooses
+  the best epoch by both; the default is as it was. Also `aux_f1/<head>`, the mean F1 of its categories, where a rare one counts as
+  much as a common one, and `photo/f1_class`, `subject/f1_class`, without the attributes.
+- **What the photos of a set gain, instance by instance** (`sets/instances/*`, `sets/whole/*`, `sets/gain/*`, README): the share of
+  the instances in several photos that are all right, alone and with the set; what the set puts right and what it spoils; how often
+  two photos of an instance agree on its attributes; what each whole subject has once each identity votes its attributes; and the
+  gains with a 95 % interval over the subjects.
+- **A report in the run folder** (`report.html`, one file; `val(save=folder)`, `scripts/val.py --save`, `eomt.plotting.write_report`):
+  the best epoch's numbers, what stands out, the confusion of each attribute, each class with and without its attributes, what the
+  sets gain, and every epoch. `write_report(run)` makes one of an older run, from its `metrics.csv`.
+  - `metrics.png` is drawn again, a question per panel with the best epoch marked. `attributes.png` and `classes.png` take the place
+    of `aux_per_class.png` (and of `eomt.plotting.plot_aux_per_class`).
+  - The columns of `metrics.csv` keep their names and values; the new ones come among them, so read it by name. A resumed run has
+    them from there on. The scoring takes about a
+    fifth longer: 3 s in a validation of 80 (an L, 250 photos and 250 sets).
 - **`predict()` on a photo in memory** (a camera's frame, a request of a service) prepares it on the GPU and waits for no thread: an L
   in TensorRT takes 25 ms in place of 34 for a 1024 x 768 photo and, with the vertical engine, 19 in place of 34 for a 720 x 1280
   one. Lists of arrays take less too. The answers are the same.

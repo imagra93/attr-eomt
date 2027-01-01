@@ -541,6 +541,11 @@ def test_post_training_freezes_the_checkpoint_and_its_validation_runs_standalone
         for key in (f"{kind}/mAP", "photo/f1", "photo/conf", "sets/photo/f1_alone", "sets/subject/f1_set",
                     f"sets/{kind}/mAP_alone", f"sets/{kind}/mAP_set", "sets/match/f1", "sets/reid/f1", "sets/match_oracle/f1"):
             assert got[key] == pytest.approx(float(row[f"val/{key}"]), abs=1e-6), (kw, key)
+        assert {f"val/{k}" for k in got} == {k for k in row if k.startswith("val/")}  # every column has its value, and no other
+        for key in (f"attrs/{kind}/mAP", f"sets/attrs/{kind}/mAP_linked_set", "sets/whole/f1_voted", "sets/gain/photo_f1_low",
+                    "sets/instances/right_linked_set"):
+            assert got[key] == pytest.approx(float(row[f"val/{key}"]), abs=1e-6, nan_ok=True), (kw, key)
+    assert all((tmp_path / "runs" / "xv" / f).is_file() for f in ("report.html", "validation.json", "metrics.png"))
 
     # a subject of more photos than a set holds: predicted max_views at a time, linked across the groups
     from eomt.engine.predict import predict_subject

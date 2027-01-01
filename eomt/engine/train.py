@@ -67,7 +67,7 @@ from ..device import compile_error, gpu_ids, resolve_device
 from ..ema import ModelEMA
 from ..model import (DEFAULT_FPN_SCALES, DEFAULT_XVIEW, _interp_pos_grid, _resize_patch_projection, build_model,
                      check_detail_branch, check_pretrained, load_pretrained)
-from ..plotting import plot_aux_per_class, plot_metrics_csv
+from ..plotting import write_report
 from ..postprocess import is_iou_aware, query_scores
 from ..progress import progress
 from ..serialization import (
@@ -86,7 +86,9 @@ from .validate import (
     _SEGM_KEYS,
     LOADER_TIMEOUT,
     MatchedAttributes,
+    _attr_variants,
     attr_metric_names,
+    category_names,
     evaluate,
     evaluate_sets,
     group_values,
@@ -717,6 +719,10 @@ def val_metric_keys(parts: dict, specs, *, is_detect: bool = False, link_group_b
         keys += [f"bbox/{k}" for k in _SEGM_KEYS]
         units = ("photo", "subject") if photo_subjects(ds) else ("photo",)
         keys += [f"{unit}/{k}" for unit in units for k in _PHOTO_KEYS]
+        variants, kind = _attr_variants(specs), "bbox" if is_detect else "segm"
+        if variants:
+            keys += [f"attrs/{kind}/mAP", f"attrs/{kind}/mAP50", *(f"{v}/{kind}/mAP" for v in list(variants)[1:])]
+            keys += [f"{unit}/f1_class" for unit in units]
         if ds.targets:
             keys += [n for s in specs for n in attr_metric_names(s)]
         for f, values in group_values(ds.coco, ds.ids, group_by).items():
@@ -761,15 +767,18 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
                    max_det: int = 100, amp: bool = True, verbose: bool = True, is_detect: bool = False,
                    aux_iou_gate: float = 0.5, aux_class_gate: bool = True, link_group_by=None, link_conf: float = 0.3,
                    link_score: str = "quality", thres: float | None = None, group_by=None,
-                   tag: str = "[val]") -> tuple[dict, dict | None]:
+                   tag: str = "[val]", details: dict | None = None) -> tuple[dict, dict | None]:
     """Validate ``model`` on the ``parts`` of :func:`build_val_parts` as the trainer does at the end of an epoch:
     ``(metrics, per-class attribute counts)``, the metrics keyed as in ``metrics.csv`` without ``val/``
     (:func:`val_metric_keys`). The model is run as given (the trainer sets its masked-attention regime). ``thres`` is
     the stored link threshold the links are also scored at; ``link_group_by``, ``link_conf``, ``link_score`` and
     ``group_by`` as in
     :func:`~eomt.engine.validate.evaluate_sets`. On several GPUs every process runs its share and the main process gets
-    the metrics."""
+    the metrics. ``details``, a dict, is filled with what a report draws (:func:`eomt.plotting.write_report`)."""
     main = is_main()
+    details = {} if details is None else details
+    for ds in parts.values():
+        details["categories"] = category_names(ds.aux_specs)
     metrics: dict = {}
     aux_pc = None
     if "photos" in parts:
@@ -777,17 +786,19 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
         matched = MatchedAttributes(model, photos.aux_specs, iou_gate=aux_iou_gate,
                                     class_gate=aux_class_gate, imgsz=photos.imgsz) if photos.targets else None
         metrics.update(evaluate(model, photos, device=device, batch_size=batch, num_workers=workers, conf_thres=conf_thres,
-                                max_det=max_det, amp=amp, verbose=verbose and main, group_by=group_by, matched=matched))
+                                max_det=max_det, amp=amp, verbose=verbose and main, group_by=group_by, matched=matched,
+                                details=details))
         if main:
             t = "bbox" if is_detect else "segm"
             LOG.info(f"{tag} {t} mAP {metrics.get(f'{t}/mAP', 0):.4f} mAP50 {metrics.get(f'{t}/mAP50', 0):.4f}"
                   + ("" if is_detect else f" bbox mAP {metrics.get('bbox/mAP', 0):.4f}")
+                  + (f" ({metrics[f'attrs/{t}/mAP']:.4f} with every attribute right)" if f"attrs/{t}/mAP" in metrics else "")
                   + f"; what each photo has: F1 {metrics.get('photo/f1', 0):.4f} at presence "
                     f"{_fmt(metrics.get('photo/conf'), 2)}"
                   + (f"; each subject, photo by photo: F1 {metrics['subject/f1']:.4f} at {_fmt(metrics['subject/conf'], 2)}"
                      if "subject/f1" in metrics else ""))
         if matched is not None:  # held-out matched-query accuracy per head
-            val_aux, aux_pc = matched.result()
+            val_aux, aux_pc = matched.result(details)
             metrics.update(val_aux)
             if main:
                 LOG.info(f"{tag} val aux: " + "  ".join(
@@ -796,13 +807,17 @@ def validate_parts(model, parts: dict, *, device, batch: int = 4, workers: int =
     if "sets" in parts:
         metrics.update(evaluate_sets(model, parts["sets"], device=device, num_workers=workers, amp=amp,
                                      verbose=verbose and main, link_group_by=link_group_by, link_conf=link_conf,
-                                     link_score=link_score, thres=thres, group_by=group_by))
+                                     link_score=link_score, thres=thres, group_by=group_by,
+                                     details=details.setdefault("sets", {})))
         if main:
             g = "_gated" if link_group_by else ""
             m, t = lambda k: metrics.get(f"sets/{k}", float("nan")), "bbox" if is_detect else "segm"  # noqa: E731
             LOG.info(f"{tag} val sets: {t} mAP {_fmt(m(f'{t}/mAP_alone'), 4)} alone -> {_fmt(m(f'{t}/mAP_set'), 4)} with "
                   f"the set (linked instances {_fmt(m(f'{t}/mAP_linked_alone'), 4)} -> {_fmt(m(f'{t}/mAP_linked_set'), 4)});"
                   f" what each set has: F1 {_fmt(m('subject/f1_alone'), 4)} -> {_fmt(m('subject/f1_set'), 4)};"
+                  f" the linked instances all right {_fmt(m('instances/right_linked_alone'))} -> "
+                  f"{_fmt(m('instances/right_linked_set'))} (gain {_fmt(m('gain/right_linked_low'))} to "
+                  f"{_fmt(m('gain/right_linked_high'))} over the subjects);"
                   f" links F1 {_fmt(m(f'match{g}/f1'))} at {_fmt(m(f'match{g}/thres'), 2)} (re-ID of the photos alone "
                   f"{_fmt(m(f'reid{g}/f1'))}), at the stored threshold {_fmt(m('match/f1_stored'))}; identities per "
                   f"subject (B-cubed F1) {_fmt(m('match/cluster_f1'))}")
@@ -1101,7 +1116,7 @@ def check_train(**kw) -> dict:
         photos = CocoValImages(a["val_images"], a["val_json"], shared_aux=([], {}))
         _check_group_by(vcfg.group_by, photos)
         # (an attribute head's metric needs the train data's heads: train() checks it)
-        if vcfg.best_key and not re.search(r"(^|/)aux_", vcfg.best_key):
+        if vcfg.best_key and not re.search(r"(^|/)(aux_|attrs[/=]|f1_class|instances/agree)", vcfg.best_key):
             boxed = _trained_family(a) == "detect"
             keys = val_metric_keys({"photos": photos}, (), is_detect=boxed, group_by=vcfg.group_by)
             if mv is not None:
@@ -1219,8 +1234,9 @@ def train(
     them: the same gradients with less memory (29.9 -> 22.4 GiB in a multi-view post-training of sets of 4 photos at
     770 px), about 10 % slower.
 
-    The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``
-    and ``metrics.png``, and ``weights/``: ``last.pt`` (the trainer state, written every ``save_minutes`` within an epoch,
+    The run folder (``project/name``, default ``eomt-<size>``) receives ``args.yaml`` (the resolved run), ``metrics.csv``,
+    the report of the best epoch (``report.html``, with the figures beside it: :func:`eomt.plotting.write_report`) and
+    ``weights/``: ``last.pt`` (the trainer state, written every ``save_minutes`` within an epoch,
     None: never, and before each validation: a run cut short, by a reboot for example, loses no more than that, and a
     resume starts by a validation that was cut short), ``best.pt`` (the EMA weights, mask-free, of the best validation on
     ``val.best_key``; only once the masked-attention annealing is over, so it runs as predict runs it) and, once the
@@ -1855,8 +1871,7 @@ def train(
         if main and trained:  # the trainer state first: a resume starts by the validation, if that is cut short
             _save(weights_dir / "last.pt", state_dict=net.state_dict(), trainer_state=True, row=row, best=best_metric)
             saved_at = time.perf_counter()
-        metrics: dict = {}
-        aux_pc = None
+        metrics, details = {}, {}
         if val_parts and (last_epoch or (epoch + 1) % max(1, vcfg.interval) == 0
                           or epoch >= epochs - vcfg.final_epochs):
             eval_model.eomt.set_attn_mask_probs(val_probs)
@@ -1866,11 +1881,12 @@ def train(
             # a block mid-window unmasks a random share of its queries: the same ones at every validation
             with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []), _inference_numerics():
                 torch.manual_seed(0)
-                metrics, aux_pc = validate_parts(
+                metrics, _ = validate_parts(
                     eval_model, val_parts, device=dev, batch=batch, workers=workers, conf_thres=vcfg.conf_thres,
                     max_det=vcfg.max_det, amp=amp, verbose=main, is_detect=is_detect, aux_iou_gate=acfg.iou_gate,
                     aux_class_gate=acfg.class_gate, link_group_by=link["link_group_by"], link_conf=link_conf,
-                    link_score=link_score, thres=link["match_thres"], group_by=vcfg.group_by, tag=f"[epoch {epoch}]")
+                    link_score=link_score, thres=link["match_thres"], group_by=vcfg.group_by, tag=f"[epoch {epoch}]",
+                    details=details)
             eval_model.eomt.set_attn_mask_probs([0.0] * net.config.num_blocks)
             gs = "_gated" if link["link_group_by"] else ""
             if main and math.isfinite(metrics.get(f"sets/match{gs}/thres", float("nan"))):
@@ -1894,7 +1910,7 @@ def train(
         if main:  # the main process alone writes the checkpoints, the metrics row and the plots
             row.update({f"val/{k}": v for k, v in metrics.items()})
             row = {k: v for k, v in row.items() if k in csv_log.fields}
-            cur = metrics.get(best_key)
+            cur, before = metrics.get(best_key), best_metric
             if deployable and cur is not None and math.isfinite(cur) and cur > best_metric:
                 best_metric = cur
                 _save(weights_dir / "best.pt", state_dict=eval_model.state_dict(), trainer_state=False, row=row,
@@ -1914,10 +1930,11 @@ def train(
                          f"-> final.pt")
             csv_log.append(row)
             try:  # plots never stop a run
-                plot_metrics_csv(run_dir / "metrics.csv", run_dir / "metrics.png")
-                if aux_pc:
-                    plot_aux_per_class(aux_pc, names, run_dir / "aux_per_class.png",
-                                       regression={n for n in aux_pc if metric_of[n] == "aux_mae"})
+                # the report is the best epoch's; until one can be chosen, the last one's
+                shown = metrics and (best_metric > before or not math.isfinite(best_metric))
+                write_report(run_dir, *((metrics, details) if shown else ()),
+                             best_key=best_key if math.isfinite(best_metric) else None,
+                             **({"epoch": epoch} if shown else {}))
             except Exception as e:  # noqa: BLE001
                 LOG.info(f"[plot] failed: {e}")
         if stop_after_epochs is not None and epoch + 1 >= stop_after_epochs:

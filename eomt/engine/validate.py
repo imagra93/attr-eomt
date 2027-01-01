@@ -14,6 +14,7 @@ photo): ``<field>=<value>/segm/mAP``, and for sets ``<prefix>/<field>=<value>/..
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
 import io
@@ -146,17 +147,36 @@ def _bin_labels(bins) -> list[str]:
 
 
 def attr_metric_names(spec) -> list[str]:
-    """The validation metrics of one attribute head: ``aux_acc/<head>`` for a categorical head; for a regression head
-    ``aux_mae/<head>`` (mean absolute error, real units), plus for a ``log`` head ``aux_logmae`` (the MAE of the
-    ``log1p`` values) and ``aux_ratio`` (the median of prediction / GT), and all of them again per GT-value bucket of
-    the head's ``bins`` (``aux_mae/<head>@10-35``)."""
+    """The validation metrics of one attribute head: ``aux_acc/<head>`` (accuracy) and ``aux_f1/<head>`` (the mean F1 of
+    its categories, :func:`confusion_metrics`) for a categorical head; for a regression head ``aux_mae/<head>``
+    (mean absolute error, real units), plus for a ``log`` head ``aux_logmae`` (the MAE of the ``log1p`` values) and
+    ``aux_ratio`` (the median of prediction / GT), and all of them again per GT-value bucket of the head's ``bins``
+    (``aux_mae/<head>@10-35``)."""
     if not spec.regression:
-        return [f"aux_acc/{spec.name}"]
+        return [f"aux_acc/{spec.name}", f"aux_f1/{spec.name}"]
     kinds = ["aux_mae"] + (["aux_logmae", "aux_ratio"] if spec.log else [])
     names = [f"{k}/{spec.name}" for k in kinds]
     for label in _bin_labels(spec.bins) if spec.bins else []:
         names += [f"{k}/{spec.name}@{label}" for k in kinds]
     return names
+
+
+def category_names(specs) -> dict[str, list[str]]:
+    """``{head: [category, ...]}`` of the categorical heads, in the order of their ids (``details`` of a validation)."""
+    return {s.name: [str(s.names.get(i, i)) for i in range(s.num_classes)] for s in specs if not s.regression}
+
+
+def confusion_metrics(name: str, counts) -> dict[str, float]:
+    """``aux_acc/<name>`` and ``aux_f1/<name>`` of a categorical head from its confusion ``counts`` (``[annotated,
+    predicted]``). The accuracy is that of the common categories; the F1 is the mean over the annotated categories, each
+    weighing the same, so a rare one that is always mistaken shows."""
+    c = np.asarray(counts, dtype=float)
+    there, said, hit = c.sum(1), c.sum(0), np.diag(c)
+    seen = there > 0
+    if not seen.any():
+        return {f"aux_acc/{name}": math.nan, f"aux_f1/{name}": math.nan}
+    return {f"aux_acc/{name}": float(hit.sum() / c.sum()),
+            f"aux_f1/{name}": float((2 * hit[seen] / (there + said)[seen]).mean())}
 
 
 def regression_metrics(spec, pred, gt) -> dict[str, float]:
@@ -252,8 +272,9 @@ def _greedy_pairs(iou: np.ndarray, gate: float) -> list[tuple[int, int]]:
     return pairs
 
 
-def _count_attrs(res, shapes, val_ds, img_id, specs, iou_gate, hits, tot, reg) -> None:
-    """Add one image's attributes to ``hits`` / ``tot`` (categorical heads) and ``reg`` (``{head: (predictions, GT
+def _count_attrs(res, shapes, val_ds, img_id, specs, iou_gate, counts, reg) -> None:
+    """Add one image's attributes to ``counts`` (``{head: [class, annotated, predicted]}``, categorical heads) and
+    ``reg`` (``{head: (predictions, GT
     values)}``, regression heads): each GT instance is matched to the kept detection of its class with the highest mask
     IoU (one to one, IoU >= ``iou_gate``; ``shapes``: the detections' RLEs, or their ``xywh`` boxes, then the box IoU) and
     every head is scored on it. Labels follow the trainer's (``_attr_label``:
@@ -278,8 +299,7 @@ def _count_attrs(res, shapes, val_ds, img_id, specs, iou_gate, hits, tot, reg) -
                     reg[s.name][0].append(float(res["aux_values"][s.name][d]))
                     reg[s.name][1].append(float(label))
             elif label != -100:
-                hits[s.name] += int(res["aux"][s.name]["ids"][d]) == label
-                tot[s.name] += 1
+                counts[s.name][int(gt_cls[g]), int(label), int(res["aux"][s.name]["ids"][d])] += 1
 
 
 def _presence(out: dict, b: int, query_idx: torch.Tensor, aware: bool) -> list[float]:
@@ -340,6 +360,24 @@ def _photo_labels(val_ds, img_id: int, specs) -> tuple[list[tuple], list[tuple]]
     return out
 
 
+def _annotation_labels(val_ds, specs) -> dict[int, tuple]:
+    """``{annotation id: label}`` (:func:`_instance_labels`) of the photos of ``val_ds``."""
+    from ..data.coco import _attr_label
+
+    out = {}
+    for a in val_ds.coco.loadAnns(val_ds.coco.getAnnIds(imgIds=val_ds.ids)):
+        c = val_ds.cat2contig[a["category_id"]]
+        labels = {s.name: [_attr_label(s, val_ds._attr_id_maps, a.get("attributes") or {}, c)] for s in specs}
+        out[a["id"]] = _instance_labels([c], labels, specs)[0]
+    return out
+
+
+def _some_pairs(pred, gt, most: int = 2000) -> dict[str, list[float]]:
+    """At most ``most`` of a regression head's pairs, evenly spread: what a figure draws."""
+    step = max(1, math.ceil(len(gt) / most))
+    return {"predicted": [float(x) for x in pred[::step]], "annotated": [float(x) for x in gt[::step]]}
+
+
 #: The metrics of what each photo has (``photo/<name>`` of :func:`evaluate`).
 _PHOTO_KEYS = ("f1", "precision", "recall", "conf")
 
@@ -350,7 +388,7 @@ def photo_subjects(val_ds) -> dict:
     return of if len(set(of.values())) < len(of) else {}
 
 
-def _subject_counts(photos: list[tuple]) -> list[tuple[list, int]]:
+def _subject_counts(photos: list[tuple], hits=_label_hits) -> list[tuple[list, int]]:
     """:func:`_label_hits` of each subject from ``(subject, labels found, there, crowd)`` of its photos: a label at the
     score of the photo that shows it best, against the labels its photos have between them."""
     subjects: dict = {}
@@ -360,7 +398,7 @@ def _subject_counts(photos: list[tuple]) -> list[tuple[list, int]]:
             seen[0][label] = max(s, seen[0].get(label, 0.0))
         seen[1].extend(there)
         seen[2].extend(crowd)
-    return [_label_hits(*seen) for seen in subjects.values()]
+    return [hits(*seen) for seen in subjects.values()]
 
 
 def _photo_metrics(counts: list[tuple[list, int]]) -> dict[str, float]:
@@ -368,6 +406,24 @@ def _photo_metrics(counts: list[tuple[list, int]]) -> dict[str, float]:
     best F1 (``conf``)."""
     best = _link_f1([h for hits, _ in counts for h in hits], sum(n for _, n in counts))
     return {k: best["thres" if k == "conf" else k] for k in _PHOTO_KEYS}
+
+
+def _class_only(found: dict[tuple, float], there, crowd=()) -> tuple[list[tuple[float, bool]], int]:
+    """:func:`_label_hits` of the classes alone, whatever the attributes."""
+    return _label_hits(_found_labels([x[:1] for x in found], list(found.values())), [x[:1] for x in there],
+                       [x[:1] for x in crowd])
+
+
+def _score_curve(counts: list[tuple[list, int]]) -> dict[str, list[float]]:
+    """Precision, recall and F1 of the labels found (:func:`_label_hits`) at the scores 0, 0.01, ..., 1."""
+    hits = sorted(h for got, _ in counts for h in got)
+    scores = np.array([h[0] for h in hits], dtype=float)
+    right = np.r_[np.cumsum([h[1] for h in hits][::-1])[::-1], 0] if hits else np.zeros(1)
+    at = np.linspace(0, 1, 101)
+    first = np.searchsorted(scores, at)
+    kept, tp, there = len(hits) - first, right[first], max(sum(n for _, n in counts), 1)
+    return {"conf": at.tolist(), "precision": (tp / np.maximum(kept, 1)).tolist(), "recall": (tp / there).tolist(),
+            "f1": (2 * tp / (kept + there)).tolist()}
 
 
 #: Detections from which :func:`_cocoeval` shares its categories over processes (below, starting them costs more).
@@ -387,48 +443,106 @@ def _coco_curves(coco_gt, results: list[dict], img_ids, iou_type: str, cat_ids: 
     return ev
 
 
+def _attr_precision(ev, labels: dict, heads: tuple[int, ...]) -> np.ndarray:
+    """The precision array ``(IoU thresholds, recalls, categories)`` of an evaluated ``COCOeval``, when a detection also
+    needs the attributes ``heads`` right to match an instance: of ``labels`` (``{annotation id: label}``) and of the
+    detections' ``attrs`` (:func:`_instance_labels`), the columns compared. One not annotated is right with any value, and a
+    crowd region takes whatever lies in it. The IoUs are the evaluation's own."""
+    sub, cols = copy.copy(ev), list(heads)
+    sub.params = copy.deepcopy(ev.params)
+    sub.params.areaRng, sub.params.areaRngLbl = ev.params.areaRng[:1], ev.params.areaRngLbl[:1]
+    sub.params.maxDets = ev.params.maxDets[-1:]
+    sub.ious = {}
+    for key, iou in ev.ious.items():
+        if len(iou):
+            gts = ev._gts[key]
+            dts = [ev._dts[key][i] for i in np.argsort([-d["score"] for d in ev._dts[key]], kind="mergesort")[:len(iou)]]
+            want = np.array([labels[g["id"]] for g in gts])[:, cols]
+            said = np.array([d["attrs"] for d in dts])[:, cols]
+            wrong = ((said[:, None] != want[None]) & (want[None] != -100)).any(-1)
+            iou = np.where(wrong & ~np.array([bool(g.get("iscrowd")) for g in gts]), 0.0, iou)
+        sub.ious[key] = iou
+    p = sub.params
+    sub.evalImgs = [sub.evaluateImg(i, c, p.areaRng[0], p.maxDets[0]) for c in p.catIds for i in p.imgIds]
+    sub._paramsEval = copy.deepcopy(p)
+    sub.accumulate()
+    return sub.eval["precision"][:, :, :, 0, 0]
+
+
+def _mean_ap(precision: np.ndarray) -> float:
+    """The mean of a precision array over what has ground truth (NaN without any)."""
+    there = precision[precision > -1]
+    return float(there.mean()) if there.size else math.nan
+
+
+def _attr_variants(specs) -> dict[str, tuple[int, ...]]:
+    """``{"attrs": every categorical head, "attrs=<head>": that one}``, as columns of :func:`_instance_labels`: what
+    :func:`_attr_precision` can ask of a detection. One head: only ``attrs``."""
+    heads = [s.name for s in specs if not s.regression]
+    every = {"attrs": tuple(range(1, len(heads) + 1))} if heads else {}
+    return {**every, **({f"attrs={n}": (i,) for i, n in enumerate(heads, 1)} if len(heads) > 1 else {})}
+
+
 #: What the processes of a shared evaluation inherit when they are forked (nothing is pickled to them).
 _shared_eval: tuple = ()
 
 
 def _category_curves(cat_id):
-    """One category's precision and recall arrays, in a process of :func:`_cocoeval`."""
-    coco_gt, by_category, img_ids, iou_type = _shared_eval
+    """One category's precision and recall arrays, and those of the ``variants``, in a process of :func:`_cocoeval`."""
+    coco_gt, by_category, img_ids, iou_type, labels, variants = _shared_eval
     results = by_category.get(cat_id) or next(iter(by_category.values()))[:1]  # none of it: loadRes wants one, of any
     results = [dict(r) for r in results]  # loadRes writes into them, and a process may meet that one again
     with contextlib.redirect_stdout(io.StringIO()):
         ev = _coco_curves(coco_gt, results, img_ids, iou_type, [cat_id])
-    return ev.eval["precision"], ev.eval["recall"]
+        return ev.eval["precision"], ev.eval["recall"], [_attr_precision(ev, labels, h) for h in variants.values()]
 
 
-def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool) -> dict:
-    """pycocotools' COCO metrics of ``results``. A category is evaluated on its own, so with many detections the
+def _cocoeval(coco_gt, results, img_ids, iou_type: str, verbose: bool, *, labels: dict | None = None,
+              variants: dict | None = None, classes: list | None = None) -> dict:
+    """pycocotools' COCO metrics of ``results``; with ``variants`` (:func:`_attr_variants`) also ``<variant>/<type>/mAP`` and
+    ``mAP50``, where a detection needs those attributes right too (``labels``, :func:`_attr_precision`). ``classes`` is
+    filled with the AP of each category. A category is evaluated on its own, so with many detections the
     categories are shared over the CPU's cores (forked processes, where the platform has them): the same numbers."""
     global _shared_eval
 
+    variants = variants or {}
     if not results:
-        return {f"{iou_type}/{k}": 0.0 for k in _SEGM_KEYS}
+        return {**{f"{iou_type}/{k}": 0.0 for k in _SEGM_KEYS},
+                **{f"{v}/{iou_type}/{k}": 0.0 for v in variants for k in ("mAP", "mAP50")}}
 
     with contextlib.nullcontext() if verbose else contextlib.redirect_stdout(io.StringIO()):
         cats = sorted(coco_gt.getCatIds())
         workers = min(16, os.cpu_count() or 1, len(cats))
         if len(results) < _PARALLEL_FROM or workers < 2 or not sys.platform.startswith("linux"):
             ev = _coco_curves(coco_gt, results, img_ids, iou_type)
+            by_attrs = [_attr_precision(ev, labels, h) for h in variants.values()]
         else:
             by_category: dict[int, list] = {}
             for r in results:
                 by_category.setdefault(r["category_id"], []).append(r)
-            _shared_eval = (coco_gt, by_category, img_ids, iou_type)
+            _shared_eval = (coco_gt, by_category, img_ids, iou_type, labels, variants)
             try:
                 with multiprocessing.get_context("fork").Pool(workers, init_worker) as pool:
                     parts = pool.map(_category_curves, cats, chunksize=1)
             finally:
                 _shared_eval = ()
             ev = _coco_curves(coco_gt, results[:1], img_ids[:1], iou_type)  # the whole evaluation's frame, filled in
-            ev.eval.update(precision=np.concatenate([p for p, _ in parts], axis=2),
-                           recall=np.concatenate([r for _, r in parts], axis=1))
+            ev.eval.update(precision=np.concatenate([p[0] for p in parts], axis=2),
+                           recall=np.concatenate([p[1] for p in parts], axis=1))
+            by_attrs = [np.concatenate(v, axis=2) for v in zip(*(p[2] for p in parts))]
         ev.summarize()
-    return {f"{iou_type}/{k}": float(v) if v >= 0 else float("nan") for k, v in zip(_SEGM_KEYS, ev.stats)}  # -1: no GT
+    out = {f"{iou_type}/{k}": float(v) if v >= 0 else float("nan") for k, v in zip(_SEGM_KEYS, ev.stats)}  # -1: no GT
+    for v, precision in zip(variants, by_attrs):
+        out.update({f"{v}/{iou_type}/mAP": _mean_ap(precision), f"{v}/{iou_type}/mAP50": _mean_ap(precision[0])})
+    if classes is not None:
+        whole = ev.eval["precision"][:, :, :, 0, -1]
+        number = {c: 0 for c in cats}
+        for a in coco_gt.loadAnns(coco_gt.getAnnIds(imgIds=img_ids, iscrowd=False)):
+            number[a["category_id"]] += 1
+        classes += [{"name": str(coco_gt.cats[c]["name"]), "instances": number[c], "AP": _mean_ap(whole[:, :, k]),
+                     "AP50": _mean_ap(whole[0, :, k]),
+                     **({"AP_attrs": _mean_ap(by_attrs[0][:, :, k])} if variants else {})} for k, c in enumerate(cats)]
+    return out
 
 
 def _records(img_id, res: dict, contig2cat, *, segm: bool = True, bbox: bool = True) -> tuple[list, list, list]:
@@ -482,6 +596,7 @@ def evaluate(
     group_by: str | list[str] | None = None,
     score: str = "quality",
     matched: MatchedAttributes | None = None,
+    details: dict | None = None,
 ) -> dict[str, float]:
     """Evaluate ``model`` on ``val_ds`` and return a COCO metrics dict: ``segm/*`` and ``bbox/*``, or, for the detect
     family, ``bbox/*`` (and where the rest of this text says mask, box).
@@ -508,6 +623,15 @@ def evaluate(
     ``subject/...``: the same of each subject (its photos' ``subject_id``), every photo predicted by itself: a label counts
     once, at the score of the photo that shows it best, against those its photos have between them. Only with photos that
     say their subject.
+
+    With categorical heads both (the mAP of the masks, or of a detect model's boxes) have a stricter or a looser twin.
+    ``attrs/segm/mAP`` (and ``mAP50``): the mAP when a detection is right only with its class and **every** annotated
+    attribute, so a mask whose attributes are wrong is a false positive and its instance a missed one; ``attrs=<head>/segm/mAP``
+    asks for that head alone, so what it loses against ``segm/mAP`` is what that head costs. ``photo/f1_class``
+    (``subject/f1_class``): the F1 of the classes alone.
+
+    ``details``, a dict, is filled with what a report draws (:mod:`eomt.plotting`): the AP of each class, the confusion of
+    each head and the curves over the score.
     """
     device = torch.device(device) if not isinstance(device, torch.device) else device
     model.eval()
@@ -530,12 +654,14 @@ def evaluate(
     attr_specs = _check_attr_vocab(model, val_ds) if attributes else []
     if attr_specs and cfg is not None and cfg.flip:
         _adopt_flip_aware(model, val_ds)
-    attr_hits = {s.name: 0 for s in attr_specs if not s.regression}
-    attr_tot = {s.name: 0 for s in attr_specs if not s.regression}
+    attr_counts = {s.name: np.zeros((len(contig2cat), s.num_classes, s.num_classes), dtype=np.int64)
+                   for s in attr_specs if not s.regression}
     attr_reg = {s.name: ([], []) for s in attr_specs if s.regression}
     heads = {s.name: s for s in getattr(model, "aux_specs", []) if not s.regression}
     label_specs = [s for s in getattr(val_ds, "aux_specs", []) if s.name in heads and s.names == heads[s.name].names]
+    variants = _attr_variants(label_specs)
     photo_counts: list[tuple[list, int]] = []
+    class_counts: list[tuple[list, int]] = []
     subjects, by_subject = photo_subjects(val_ds), []
 
     bar = progress(loader, desc="val", unit="batch", leave=False, disable=not verbose)
@@ -569,39 +695,60 @@ def evaluate(
     for image_ids, results in predicted:
         for img_id, res in zip(image_ids, results):
             seg, box, rles = _records(img_id, res, contig2cat, segm=not boxed, bbox=also_bbox)
+            of_det = _instance_labels(res["classes"].tolist(), {s.name: res["aux"][s.name]["ids"].tolist()
+                                                                for s in label_specs}, label_specs)
+            if variants:
+                for r, label in zip(box if boxed else seg, of_det):
+                    r["attrs"] = label
             segm_results += seg
             bbox_results += box
             if attr_specs:
                 shapes = np.array([r["bbox"] for r in box]) if boxed else rles
-                _count_attrs(res, shapes, val_ds, int(img_id), attr_specs, attr_iou, attr_hits, attr_tot, attr_reg)
-            found = _found_labels(
-                _instance_labels(res["classes"].tolist(), {s.name: res["aux"][s.name]["ids"].tolist() for s in label_specs},
-                                 label_specs), res["presence"] if "presence" in res else res["scores"].tolist())
+                _count_attrs(res, shapes, val_ds, int(img_id), attr_specs, attr_iou, attr_counts, attr_reg)
+            found = _found_labels(of_det, res["presence"] if "presence" in res else res["scores"].tolist())
             there = _photo_labels(val_ds, int(img_id), label_specs)
             photo_counts.append(_label_hits(found, *there))
+            if variants:
+                class_counts.append(_class_only(found, *there))
             if int(img_id) in subjects:
                 by_subject.append((subjects[int(img_id)], found, *there))
 
-    parts = gather((segm_results, bbox_results, attr_hits, attr_tot, attr_reg, photo_counts, by_subject))
+    parts = gather((segm_results, bbox_results, attr_counts, attr_reg, photo_counts, by_subject, class_counts))
     if parts is None:  # several GPUs: the main process scores the results of all
         return {}
     segm_results = [r for p in parts for r in p[0]]
     bbox_results = [r for p in parts for r in p[1]]
+    details = {} if details is None else details
+    labels = _annotation_labels(val_ds, label_specs) if variants else None
+    main = {"labels": labels, "variants": variants, "classes": details.setdefault("classes", [])}
     # copies: ``loadRes`` writes ``bbox`` / ``area`` into the result dicts, which breaks a second evaluation of them
-    metrics = {} if boxed else _cocoeval(val_ds.coco, [dict(r) for r in segm_results], val_ds.ids, "segm", verbose)
+    metrics = {} if boxed else _cocoeval(val_ds.coco, [dict(r) for r in segm_results], val_ds.ids, "segm", verbose, **main)
     if also_bbox:
-        metrics.update(_cocoeval(val_ds.coco, [dict(r) for r in bbox_results], val_ds.ids, "bbox", verbose))
+        metrics.update(_cocoeval(val_ds.coco, [dict(r) for r in bbox_results], val_ds.ids, "bbox", verbose,
+                                 **(main if boxed else {})))
+    for v in list(variants)[1:]:
+        metrics.pop(f"{v}/{'bbox' if boxed else 'segm'}/mAP50")
     for s in attr_specs:
         if s.regression:
-            metrics.update(regression_metrics(s, [x for p in parts for x in p[4][s.name][0]],
-                                              [x for p in parts for x in p[4][s.name][1]]))
+            pred, gt = ([x for p in parts for x in p[3][s.name][i]] for i in (0, 1))
+            metrics.update(regression_metrics(s, pred, gt))
+            details.setdefault("regression", {})[s.name] = _some_pairs(pred, gt)
         else:
-            hit, tot = sum(p[2][s.name] for p in parts), sum(p[3][s.name] for p in parts)
-            metrics[f"aux_acc/{s.name}"] = hit / tot if tot else float("nan")
-    metrics.update({f"photo/{k}": v for k, v in _photo_metrics([c for p in parts for c in p[5]]).items()})
+            counts = sum(p[2][s.name] for p in parts)
+            metrics.update(confusion_metrics(s.name, counts.sum(0)))
+            details.setdefault("confusion", {})[s.name] = counts.sum(0).tolist()
+            details.setdefault("per_class", {})[s.name] = {
+                c: (int(np.trace(m)), int(m.sum())) for c, m in enumerate(counts) if m.any()}
+    photo = [c for p in parts for c in p[4]]
+    metrics.update({f"photo/{k}": v for k, v in _photo_metrics(photo).items()})
+    details["photo"] = _score_curve(photo)
+    if variants:
+        metrics["photo/f1_class"] = _photo_metrics([c for p in parts for c in p[6]])["f1"]
     if subjects:
-        counts = _subject_counts([x for p in parts for x in p[6]])
-        metrics.update({f"subject/{k}": v for k, v in _photo_metrics(counts).items()})
+        seen = [x for p in parts for x in p[5]]
+        metrics.update({f"subject/{k}": v for k, v in _photo_metrics(_subject_counts(seen)).items()})
+        if variants:
+            metrics["subject/f1_class"] = _photo_metrics(_subject_counts(seen, _class_only))["f1"]
     metrics.update(_group_metrics(val_ds.coco, val_ds.ids, group_by,
                                   {**({} if boxed else {"segm": segm_results}),
                                    **({"bbox": bbox_results} if also_bbox else {})}))
@@ -696,8 +843,7 @@ class MatchedAttributes:
     def __init__(self, model, specs, *, iou_gate: float = 0.5, class_gate: bool = True, imgsz: int | None = None):
         self.imgsz = imgsz  # the side of the square the boxes are normalised by (None: the input's)
         self.model, self.specs, self.iou_gate, self.class_gate = model, specs, iou_gate, class_gate
-        self.hits = {s.name: 0 for s in specs}
-        self.tot = {s.name: 0 for s in specs}
+        self.counts = {s.name: np.zeros((s.num_classes, s.num_classes), dtype=np.int64) for s in specs if not s.regression}
         self.per_class: dict[str, dict[int, list]] = {s.name: {} for s in specs}
         self.reg: dict[str, tuple[list, list]] = {s.name: ([], []) for s in specs if s.regression}
 
@@ -705,7 +851,7 @@ class MatchedAttributes:
     def add(self, out: dict, targets: list[tuple], hw: tuple[int, int]) -> None:
         """One forward's output and its photos' ``targets`` (of the square input: the masks are cut to ``hw``, the boxes
         normalised by it)."""
-        from ..aux_cls import aux_accuracy, aux_accuracy_by_primary, aux_regression_pairs, gate_indices, match_queries
+        from ..aux_cls import aux_accuracy_by_primary, aux_confusion, aux_regression_pairs, gate_indices, match_queries
 
         dev = out["class_queries_logits"].device
         on_gpu = [g.to(dev, non_blocking=True) for g, _, _ in targets]
@@ -717,9 +863,8 @@ class MatchedAttributes:
         indices = match_queries(self.model, out, geometry, classes)
         by_iou = gate_indices(out, indices, geometry, classes, iou_thr=self.iou_gate)
         gated = gate_indices(out, by_iou, geometry, classes, iou_thr=0.0, require_class=True) if self.class_gate else by_iou
-        for name, (hit, n) in aux_accuracy(self.model, out, geometry, classes, labels, indices=gated).items():
-            self.hits[name] += hit
-            self.tot[name] += n
+        for name, counts in aux_confusion(self.model, out, labels, gated).items():
+            self.counts[name] += counts
         for name, (pred, gt) in aux_regression_pairs(self.model, out, labels, gated).items():
             self.reg[name][0].extend(pred.tolist())
             self.reg[name][1].extend(gt.tolist())
@@ -729,24 +874,29 @@ class MatchedAttributes:
                 acc[0] += hit
                 acc[1] += n
 
-    def result(self) -> tuple[dict[str, float], dict[str, dict[int, tuple]]]:
+    def result(self, details: dict | None = None) -> tuple[dict[str, float], dict[str, dict[int, tuple]]]:
         """``({metric: value}, {head: {primary class: (correct, total)}})``, the metrics keyed as
         :func:`attr_metric_names` names them (``aux_acc/<head>``, ``aux_mae/<head>``, ...); for a regression head the
-        per-primary pairs hold the summed absolute error in place of ``correct``. On several GPUs, the counts of all,
+        per-primary pairs hold the summed absolute error in place of ``correct``. ``details`` is filled as
+        :func:`evaluate` fills it. On several GPUs, the counts of all,
         in the main process (the others: empty)."""
-        counts = sum_over_processes((self.hits, self.tot, self.per_class))
+        sums = sum_over_processes((self.counts, self.per_class))
         regs = gather(self.reg)
-        if counts is None:
+        if sums is None:
             return {}, {}
-        hits, tot, per_class = counts
+        counts, per_class = sums
+        per_class = {n: {c: tuple(v) for c, v in buckets.items()} for n, buckets in per_class.items()}
+        details = {} if details is None else details
+        details.update(confusion={n: c.tolist() for n, c in counts.items()}, per_class=per_class, regression={})
         scalar = {}
         for s in self.specs:
             if s.regression:
-                scalar.update(regression_metrics(s, [x for r in regs for x in r[s.name][0]],
-                                                 [x for r in regs for x in r[s.name][1]]))
+                pred, gt = ([x for r in regs for x in r[s.name][i]] for i in (0, 1))
+                scalar.update(regression_metrics(s, pred, gt))
+                details["regression"][s.name] = _some_pairs(pred, gt)
             else:
-                scalar[f"aux_acc/{s.name}"] = hits[s.name] / tot[s.name] if tot[s.name] else float("nan")
-        return scalar, {n: {c: tuple(v) for c, v in buckets.items()} for n, buckets in per_class.items()}
+                scalar.update(confusion_metrics(s.name, counts[s.name]))
+        return scalar, per_class
 
 
 class _Indexed(torch.utils.data.Dataset):
@@ -764,6 +914,19 @@ class _Indexed(torch.utils.data.Dataset):
 
 def _only(batch):
     return batch[0]
+
+
+def _ranked_pairs(iou: np.ndarray, scores, gate: float) -> list[tuple[int, int]]:
+    """One-to-one ``(row, col)`` pairs of an IoU matrix as COCO makes them: the best-scored row first, each with the free
+    column it overlaps most, from ``gate``. The pairs of the rows above a score do not depend on those below it."""
+    pairs, free = [], np.ones(iou.shape[1], dtype=bool)
+    for r in np.argsort([-x for x in scores], kind="stable").tolist():
+        row = np.where(free, iou[r], -1.0)
+        if row.size and row.max() >= gate:
+            c = int(row.argmax())
+            free[c] = False
+            pairs.append((r, c))
+    return pairs
 
 
 def _shape_iou(a: torch.Tensor, b: torch.Tensor) -> np.ndarray:
@@ -908,18 +1071,73 @@ def _bcubed(identity: np.ndarray, ids: np.ndarray) -> tuple[float, float, int]:
     return p_sum, r_sum, len(items)
 
 
-def _cluster_counts(records: list[dict], thres: float, gated: bool, sim_fn=None) -> tuple[float, float, int]:
-    """Link the detections of every photo of one subject as :func:`eomt.engine.predict.predict_subject` does
-    (``identities``: Hungarian per photo pair at ``thres``, union-find with its merge guard) and count the B-cubed
-    sums (:func:`_bcubed`) of the identities."""
+def _identities(records: list[dict], thres: float, gated: bool, sim_fn=None) -> tuple[np.ndarray | None, np.ndarray]:
+    """The identity of every detection of the photos of one subject, linked as
+    :func:`eomt.engine.predict.predict_subject` does (``identities``: Hungarian per photo pair at ``thres``, union-find
+    with its merge guard; ``None`` without a threshold), and the instance each is (:func:`_det_ids`)."""
     from ..reid import cluster, gate_mask, pairwise_matches
 
     sim, photo, keys, ids = _flatten_records(records, gated, sim_fn)
     if not len(ids) or thres is None or not math.isfinite(thres):
-        return 0.0, 0.0, 0
+        return None, ids
     pairs = pairwise_matches(sim, photo, keys, sim_thres=thres)
     identity, _ = cluster(pairs, sim, photo, num_instances=len(ids), sim_thres=thres, gate=gate_mask(photo, keys))
-    return _bcubed(identity.numpy(), ids)
+    return identity.numpy(), ids
+
+
+def _whole_hits(records: list[dict], specs, identity: np.ndarray | None = None) -> tuple[list, int] | None:
+    """:func:`_label_hits` of a whole subject, from the records of its photos: the labels found in any of them, or, with
+    the ``identity`` of each detection, one label per identity, its attributes voted over its photos as
+    :func:`eomt.reid.summarize_identities` votes them (the mean probability). Against what its fully annotated photos have;
+    ``None`` without any."""
+    there = [x for r in records if r["there"] is not None for x in r["there"]]
+    if all(r["there"] is None for r in records):
+        return None
+    dets = [(label, p, [q[i] for q in r["probs"]], r["there"] is not None and not u) for r in records
+            for i, (label, p, u) in enumerate(zip(r["labels"], r["presence"], r["unsure"]))]
+    if identity is None:
+        return _label_hits(_found_labels([d[0] for d in dets if d[3]], [d[1] for d in dets if d[3]]), there)
+    members: dict[int, list] = {}
+    for who, d in zip(identity.tolist(), dets):
+        members.setdefault(who, []).append(d)
+    labels, scores = [], []
+    for group in members.values():
+        if not any(d[3] for d in group):  # only in photos not fully annotated: whether it is there is unknown
+            continue
+        classes = [d[0][0] for d in group]
+        c = max(sorted(set(classes)), key=classes.count)
+        votes = [[d[2][h] for d in group if d[0][h + 1] != -1] for h in range(len(specs))]
+        labels.append((c, *(-1 if (s.applies_to is not None and c not in s.applies_to) or not v
+                            else int(np.mean(v, axis=0).argmax()) for s, v in zip(specs, votes))))
+        scores.append(max(d[1] for d in group))
+    return _label_hits(_found_labels(labels, scores), there)
+
+
+def paired_gain(before, after, resamples: int = 2000) -> tuple[float, float, float]:
+    """What a ratio gains, with its 95 % interval: ``before`` and ``after`` are the ``(numerator, denominator)`` of each
+    subject, ``(S, 2)``, of the same subjects. The interval draws whole subjects again (paired bootstrap, seed 0), so it
+    says how much the gain depends on which subjects were validated; not how much another training would move it."""
+    both = np.concatenate([np.asarray(before, dtype=float).reshape(-1, 2), np.asarray(after, dtype=float).reshape(-1, 2)], 1)
+    n = len(both)
+    if not n or not both[:, 1].sum() or not both[:, 3].sum():
+        return (math.nan,) * 3
+    gain = lambda t: t[..., 2] / t[..., 3] - t[..., 0] / t[..., 1]  # noqa: E731
+    draws = np.random.default_rng(0).multinomial(n, np.full(n, 1 / n), size=resamples) @ both
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drawn = gain(draws)
+    low, high = np.nanpercentile(drawn, [2.5, 97.5])
+    return float(gain(both.sum(0))), float(low), float(high)
+
+
+def _f1_terms(counts: list[tuple], conf: float, subjects: list) -> np.ndarray:
+    """``(2 * right, found + there)`` of each of ``subjects``, whose ratio of sums is the F1 at the score ``conf``, from
+    ``(subject, hits, there)``."""
+    row = {who: i for i, who in enumerate(subjects)}
+    out = np.zeros((len(subjects), 2))
+    for who, hits, n in counts:
+        kept = [ok for s, ok in hits if s >= conf]
+        out[row[who]] += (2 * sum(kept), len(kept) + n)
+    return out
 
 
 def _coco_gt(images: list[dict], anns: list[dict], names: dict, ignore=None):
@@ -937,6 +1155,10 @@ def _coco_gt(images: list[dict], anns: list[dict], names: dict, ignore=None):
     return coco
 
 
+#: What the set is measured to gain, each with its interval (``gain/<name>``, :func:`paired_gain`).
+_GAINS = ("photo_f1", "subject_f1", "whole_f1", "right_linked")
+
+
 def set_metric_keys(prefix: str, specs, *, gated: bool = False, groups: dict | None = None, boxed: bool = False) -> list[str]:
     """The keys :func:`evaluate_sets` returns (the ``metrics.csv`` columns of a set validation, without ``val/``) of a model
     of masks, or of boxes (``boxed``)."""
@@ -944,7 +1166,16 @@ def set_metric_keys(prefix: str, specs, *, gated: bool = False, groups: dict | N
     keys = [f"{kind}/{k}_{m}" for k in ("mAP", "mAP50", "mAP_small", "AR100") for m in _MODES]
     keys += [f"{kind}/{k}_{sub}_{m}" for sub in ("linked", "unlinked") for k in ("mAP", "AR100") for m in _MODES]
     keys += [f"{n}_{m}" for s in specs for n in attr_metric_names(s) for m in _MODES]
-    keys += [f"{unit}/{n}_{m}" for unit in ("photo", "subject") for n in _PHOTO_KEYS for m in _MODES]
+    for v in _attr_variants(specs):
+        keys += [f"{v}/{kind}/mAP{sub}_{m}" for sub in ("", "_linked")[: 1 + (v == "attrs")] for m in _MODES]
+    heads = [s for s in specs if not s.regression]
+    keys += [f"{unit}/{n}_{m}" for unit in ("photo", "subject") for n in (*_PHOTO_KEYS, *["f1_class"][: len(heads)])
+             for m in _MODES]
+    keys += [f"whole/{n}_{m}" for n in _PHOTO_KEYS for m in (*_MODES, "voted")]
+    keys += [f"gain/{k}{end}" for k in _GAINS for end in ("", "_low", "_high")]
+    keys += [f"instances/{n}_{sub}_{m}" for sub in ("linked", "unlinked") for n in ("found", "right") for m in _MODES]
+    keys += ["instances/fixed_linked", "instances/broken_linked"]
+    keys += [f"instances/agree_{m}" for m in _MODES] if heads else []
     keys += [f"{src}{v}/{n}" for src in LINK_SOURCES for v in ("", "_gated")[: 1 + gated] for n in _LINK_STATS]
     keys += [f"{src}_oracle/{n}" for src in LINK_SOURCES for n in _LINK_STATS]
     keys += ["match/f1_stored"]
@@ -977,6 +1208,7 @@ def evaluate_sets(
     link_group_by=None,
     thres: float | None = None,
     group_by: str | list[str] | None = None,
+    details: dict | None = None,
 ) -> dict[str, float]:
     """Score a model on fixed sets of photos of one subject (:class:`~eomt.data.subjects.CocoSubjectSets`, unaugmented),
     each photo predicted alone and with its set.
@@ -996,7 +1228,21 @@ def evaluate_sets(
     * ``aux_acc/<head>_{alone,set}`` (``aux_mae`` and the others of :func:`attr_metric_names` for a regression head): the
       scored photos' attributes on their GT instances matched to a same-class detection (mask IoU >= ``iou_gate``).
     * ``photo/{f1,precision,recall,conf}_{alone,set}``: what each scored photo has, whatever the masks (:func:`evaluate`);
-      ``subject/...``: what the scored photos of a set have between them.
+      ``subject/...``: what the scored photos of a set have between them. ``f1_class``: the classes alone.
+    * ``attrs/segm/mAP_{alone,set}`` (and ``_linked_``), ``attrs=<head>/segm/mAP_{alone,set}``: the mAP of the detections
+      whose attributes are right too (:func:`evaluate`).
+    * ``instances/...``: each annotated instance followed from its photo alone to its set, both at the score of their best
+      ``photo/f1``. The attributes' accuracy counts only what was found, so a set that finds more of the hard ones may
+      lower it; here every instance counts both times. ``found_``: the share of them detected (class, IoU >=
+      ``iou_gate``); ``right_``: with every annotated attribute right too; over the ``linked`` instances and the
+      ``unlinked``. ``fixed_linked`` / ``broken_linked``: the share of the linked that the set puts right, and that it
+      spoils (their difference is the gain). ``agree_{alone,set}``: how often two photos of one instance, which find it
+      both ways, give it the same attributes.
+    * ``whole/{f1,precision,recall,conf}_{alone,set,voted}``: what each whole subject has, over the first photo of every
+      set and the detections scoring ``link_conf``: the labels of the photos alone, of the photos with their sets, and of
+      the identities (below), each with its attributes voted over its photos.
+    * ``gain/{photo_f1,subject_f1,whole_f1,right_linked}``: with the set less alone (``whole_f1``: voted less alone),
+      with a 95 % interval over the subjects (``_low``, ``_high``; :func:`paired_gain`).
     * ``<source>/{f1,precision,recall,thres}`` for each of :data:`LINK_SOURCES`: the links between the photos of each set
       (Hungarian per photo pair, as at inference) of the detections scoring at least ``link_conf`` (by ``link_score``,
       :data:`eomt.config.SCORES`: the two inference keeps them by), at the similarity threshold of the best F1
@@ -1013,6 +1259,8 @@ def evaluate_sets(
       (:func:`_bcubed`): a transitive error costs more than a pair.
     * ``group_by`` (image fields): ``<field>=<value>/segm/mAP_{alone,set}`` and ``<field>=<value>/<source>/f1`` (at the
       overall best threshold) per value of the field of each set's first photo.
+
+    ``details``, a dict, is filled with what a report draws (:mod:`eomt.plotting`).
     """
     from pycocotools import mask as mask_utils
 
@@ -1029,7 +1277,10 @@ def evaluate_sets(
     aware = is_iou_aware(model)
     specs = _check_attr_vocab(model, sets_ds)
     label_specs = [s for s in specs if not s.regression]
-    labels: dict[tuple, list] = {(unit, m): [] for unit in ("photo", "subject") for m in _MODES}  # their _label_hits
+    # (subject, _label_hits) of what each photo and each set has, and of the classes alone
+    labels: dict[tuple, list] = {(unit, m): [] for unit in ("photo", "subject", "photo/class", "subject/class")
+                                 for m in _MODES}
+    cases: list[dict] = []  # each annotated instance of the scored photos, alone and with its set
     gate_keys = validate_group_by(link_group_by, getattr(model, "aux_specs", []))
     variants = (False, True) if gate_keys else (False,)
     deployed = bool(gate_keys)  # the variant the stored threshold, the clusters and the groups use
@@ -1056,8 +1307,7 @@ def evaluate_sets(
     max_views = sets_ds.sets.max_views
     images, anns, img_group = [], [], {}
     dets: dict[str, list] = {m: [] for m in _MODES}
-    hits = {m: {s.name: 0 for s in specs if not s.regression} for m in _MODES}
-    tot = {m: {s.name: 0 for s in specs if not s.regression} for m in _MODES}
+    counts = {m: {s.name: np.zeros((s.num_classes, s.num_classes), dtype=np.int64) for s in label_specs} for m in _MODES}
     reg = {m: {s.name: ([], []) for s in specs if s.regression} for m in _MODES}
     links = {(src, g): [] for src in LINK_SOURCES for g in variants}  # (similarity, same instance, set's groups)
     links.update({(f"{src}_oracle", False): [] for src in LINK_SOURCES})
@@ -1071,21 +1321,26 @@ def evaluate_sets(
         targets = [v[1].to(device) for v in views] if boxed else [g.float() for g in gt]  # as the matching takes them
         gt_ids = [v[4] for v in views]
         extras = item["extras"]
-        first = item["photos"][0]
+        first, who = item["photos"][0], sets_ds.subject_of_set(idx)
         grp = tuple((f, _field_value(sets_ds.coco, first, f)) for f in fields)
         shown = [{i for i in ids.tolist() if i >= 0} for ids in gt_ids]  # linked instances only
         n_true[grp] = n_true.get(grp, 0) + sum(len(shown[a] & shown[b]) for a in range(len(views))
                                                for b in range(a + 1, len(views)))
         # the scored views (every fully annotated one) and their GT
-        gt_of = {}
+        gt_of, there_of, first_case = {}, {}, {}
         for k in (k for k in range(len(views)) if extras[k].get("neg", 1.0) >= 1.0):
             image_id = idx * max_views + k
             keep = gt[k].flatten(1).any(1).cpu()
-            others = set().union(*(shown[j] for j in range(len(views)) if j != k))
+            others = collections.Counter(i for j in range(len(views)) if j != k for i in shown[j])
             a_ids = gt_ids[k][keep]
             gt_of[k] = (image_id, gt[k][keep.to(device)], views[k][2][keep],
                         {n: t[keep] for n, t in views[k][3].items()})
             images.append({"id": image_id, "width": size, "height": size})
+            there_of[k] = _instance_labels(gt_of[k][2].tolist(), {s.name: gt_of[k][3][s.name].tolist() for s in label_specs},
+                                           label_specs)
+            first_case[k] = len(cases)
+            cases += [{"subject": who, "item": idx, "id": i, "others": others[i] if i >= 0 else 0}
+                      for i in a_ids.tolist()]
             img_group[image_id] = grp
             for g, shape in enumerate(_shape_records(gt_of[k][1])):
                 if boxed:
@@ -1094,7 +1349,7 @@ def evaluate_sets(
                     rle = shape["segmentation"]
                     shape.update(area=float(mask_utils.area(rle)), bbox=[float(x) for x in mask_utils.toBbox(rle)])
                 anns.append({"image_id": image_id, "category_id": int(gt_of[k][2][g]) + 1, **shape,
-                             "linked": int(a_ids[g]) >= 0 and int(a_ids[g]) in others})
+                             "linked": int(a_ids[g]) >= 0 and int(a_ids[g]) in others, "attrs": there_of[k][g]})
         records = {src: [] for src in LINK_SOURCES}
         oracle = {src: [] for src in LINK_SOURCES}
         out = None
@@ -1125,22 +1380,27 @@ def evaluate_sets(
                 # those lying in its ignore region
                 unsure = (torch.ones(r["num_detections"], dtype=torch.bool) if extras[k].get("neg", 1.0) < 1.0
                           else _in_ignore(shapes, extras[k].get("ignore")))
+                classes, scores = r["classes"].tolist(), r["scores"].tolist()
+                aux_ids = {s.name: r["aux"][s.name]["ids"].tolist() for s in label_specs}
+                presence, of_det = _presence(out, k, r["query_idx"], aware), _instance_labels(classes, aux_ids, label_specs)
                 if k in gt_of:
                     image_id, a_shapes, a_cls, a_attrs = gt_of[k]
-                    classes, scores = r["classes"].tolist(), r["scores"].tolist()
                     counted = (~unsure).nonzero().flatten()  # detections in an ignore region do not count
                     for i, shape in zip(counted.tolist(), _shape_records(shapes[counted.to(shapes.device)])):
-                        dets[m].append({"image_id": image_id, "category_id": classes[i] + 1, "score": scores[i], **shape})
+                        dets[m].append({"image_id": image_id, "category_id": classes[i] + 1, "score": scores[i],
+                                        "attrs": of_det[i], **shape})
                     iou = _shape_iou(shapes, a_shapes)
                     iou[np.array(classes)[:, None] != a_cls.numpy()[None]] = 0.0
-                    aux_ids = {s.name: r["aux"][s.name]["ids"].tolist() for s in specs if not s.regression}
                     aux_vals = {s.name: r["aux_values"][s.name].tolist() for s in specs if s.regression}
-                    presence = _presence(out, k, r["query_idx"], aware)
-                    of_det = _instance_labels(classes, aux_ids, label_specs)
                     found = _found_labels([of_det[i] for i in counted.tolist()], [presence[i] for i in counted.tolist()])
-                    there = _instance_labels(a_cls.tolist(), {s.name: a_attrs[s.name].tolist() for s in label_specs},
-                                             label_specs)
-                    labels["photo", m].append(_label_hits(found, there))
+                    there = there_of[k]
+                    labels["photo", m].append((who, *_label_hits(found, there)))
+                    labels["photo/class", m].append((who, *_class_only(found, there)))
+                    sure = counted.numpy()
+                    for d, g in _ranked_pairs(iou[sure], [presence[i] for i in sure], iou_gate):
+                        d = int(sure[d])
+                        cases[first_case[k] + g][m] = (presence[d], of_det[d], tuple(
+                            None if y == -100 else x == y for x, y in zip(of_det[d][1:], there[g][1:])))
                     seen[0].update({x: max(s, seen[0].get(x, 0.0)) for x, s in found.items()})
                     seen[1].extend(there)
                     for d, g in _greedy_pairs(iou, iou_gate):
@@ -1150,44 +1410,125 @@ def evaluate_sets(
                                 reg[m][s.name][0].append(float(aux_vals[s.name][d]))
                                 reg[m][s.name][1].append(float(label))
                             elif not s.regression and int(label) != -100:
-                                hits[m][s.name] += aux_ids[s.name][d] == int(label)
-                                tot[m][s.name] += 1
+                                counts[m][s.name][int(label), aux_ids[s.name][d]] += 1
                 kept_by = r["scores"] if link_score == "quality" else query_scores(
                     out["class_queries_logits"][k], None, out["quality_logits"][k] if "quality_logits" in out else None,
                     score=link_score, iou_aware=aware)[0][r["query_idx"]]
                 sel = (kept_by >= link_conf).nonzero().flatten()
                 d_ids = _det_ids(shapes, sel, gt[k], gt_ids[k], iou_gate, unsure)
                 records[src].append(_link_record(r, out, k, sel, d_ids, gate_keys))
+                if k == 0:  # the whole subject's labels are those of the first photos of its sets
+                    at = sel.tolist()
+                    records[src][0].update(
+                        there=there_of.get(k), labels=[of_det[i] for i in at], presence=[presence[i] for i in at],
+                        unsure=[bool(unsure[i]) for i in at],
+                        probs=[r["aux"][s.name]["probs"][sel].float().cpu().numpy() for s in label_specs])
                 del r, shapes
             if gt_of:
-                labels["subject", m].append(_label_hits(*seen))
+                labels["subject", m].append((who, *_label_hits(*seen)))
+                labels["subject/class", m].append((who, *_class_only(*seen)))
         del out, trunk
         for src, recs in records.items():
             sim_fn = joint_sim if src == "match" else None
             for g in variants:
                 links[(src, g)] += [(sim, ok, grp) for sim, ok in _record_links(recs, g, sim_fn)]
             links[(f"{src}_oracle", False)] += [(sim, ok, grp) for sim, ok in _record_links(oracle[src], False, sim_fn)]
-            anchors.setdefault(sets_ds.subject_of_set(idx), {}).setdefault(src, []).append(recs[0])
+            anchors.setdefault(who, {}).setdefault(src, []).append(recs[0])
 
-    parts = gather((images, anns, dets, hits, tot, reg, links, n_true, img_group, labels))
+    parts = gather((images, anns, dets, counts, reg, links, n_true, img_group, labels, cases))
+    details = {} if details is None else details
     metrics: dict[str, float] = {}
     cluster_thres = None
     if parts is not None:  # the main process scores the sets of all
-        metrics, cluster_thres = _score_sets(sets_ds, parts, specs, prefix, deployed, thres, fields)
+        metrics, cluster_thres = _score_sets(sets_ds, parts, specs, prefix, deployed, thres, fields, details)
     cluster_thres = broadcast(cluster_thres)  # every process clusters its own subjects, at the main process's thresholds
-    counts = {src: [0.0, 0.0, 0] for src in LINK_SOURCES}
-    for by_src in anchors.values():
+    sums = {src: [0.0, 0.0, 0] for src in LINK_SOURCES}
+    whole: dict[str, list] = {m: [] for m in (*_MODES, "voted")}
+    for who, by_src in anchors.items():
         for src, recs in by_src.items():
-            p, r, n = _cluster_counts(recs, cluster_thres[src], deployed, pair_sim if src == "match" else None)
-            counts[src] = [counts[src][0] + p, counts[src][1] + r, counts[src][2] + n]
-    counts = sum_over_processes(counts)
-    if counts is not None:
-        for src, (p_sum, r_sum, n) in counts.items():
-            p, r = (p_sum / n, r_sum / n) if n else (math.nan, math.nan)
-            f = 2 * p * r / (p + r) if n and p + r else (math.nan if not n else 0.0)
-            metrics.update({f"{prefix}/{src}/cluster_f1": f, f"{prefix}/{src}/cluster_precision": p,
-                            f"{prefix}/{src}/cluster_recall": r})
-    return metrics if parts is not None else {}
+            identity, ids = _identities(recs, cluster_thres[src], deployed, pair_sim if src == "match" else None)
+            if identity is not None:
+                sums[src] = [x + y for x, y in zip(sums[src], _bcubed(identity, ids))]
+            got = {"alone" if src == "reid" else "set": _whole_hits(recs, label_specs)}
+            if src == "match":
+                got["voted"] = _whole_hits(recs, label_specs, np.arange(len(ids)) if identity is None else identity)
+            for m, hits in got.items():
+                if hits is not None:
+                    whole[m].append((who, *hits))
+    sums, wholes = sum_over_processes(sums), gather(whole)
+    if parts is None:
+        return {}
+    for src, (p_sum, r_sum, n) in sums.items():
+        p, r = (p_sum / n, r_sum / n) if n else (math.nan, math.nan)
+        f = 2 * p * r / (p + r) if n and p + r else (math.nan if not n else 0.0)
+        metrics.update({f"{prefix}/{src}/cluster_f1": f, f"{prefix}/{src}/cluster_precision": p,
+                        f"{prefix}/{src}/cluster_recall": r})
+    whole = {m: [x for w in wholes for x in w[m]] for m in whole}
+    for m, got in whole.items():
+        metrics.update({f"{prefix}/whole/{k}_{m}": v for k, v in _photo_metrics([x[1:] for x in got]).items()})
+    metrics.update(_gain_metrics(prefix, "whole_f1", *(
+        _f1_terms(whole[m], metrics[f"{prefix}/whole/conf_{m}"], [x[0] for x in whole["alone"]]) for m in ("alone", "voted"))))
+    return metrics
+
+
+def _gain_metrics(prefix: str, name: str, before, after) -> dict[str, float]:
+    return {f"{prefix}/gain/{name}{end}": v for end, v in zip(("", "_low", "_high"), paired_gain(before, after))}
+
+
+def _score_cases(cases: list[dict], conf: dict[str, float], specs, prefix: str, details: dict) -> dict[str, float]:
+    """The ``instances/`` metrics of :func:`evaluate_sets` and the gain of the linked ones, from each annotated instance's
+    best detection alone and with its set (``cases``), kept from the scores ``conf``."""
+    heads = [s.name for s in specs if not s.regression]
+    found, right = {}, {}
+    for m in _MODES:
+        kept = [c[m] if m in c and c[m][0] >= conf[m] else None for c in cases]
+        found[m] = np.array([k is not None for k in kept], dtype=bool)
+        right[m] = np.array([k is not None and False not in k[2] for k in kept], dtype=bool)
+    others = np.array([c["others"] for c in cases], dtype=int)
+    linked = others > 0
+    share = lambda x, sel: float(x[sel].mean()) if sel.any() else math.nan  # noqa: E731
+    out = {f"instances/{n}_{sub}_{m}": share(x[m], sel) for sub, sel in (("linked", linked), ("unlinked", ~linked))
+           for n, x in (("found", found), ("right", right)) for m in _MODES}
+    fixed, broken = right["set"] & ~right["alone"], right["alone"] & ~right["set"]
+    out.update({"instances/fixed_linked": share(fixed, linked), "instances/broken_linked": share(broken, linked)})
+
+    shown: dict[tuple, list] = {}  # the photos of each instance that find it both ways
+    for c, a, b in zip(cases, found["alone"], found["set"]):
+        if a and b and c["id"] >= 0:
+            shown.setdefault((c["item"], c["id"]), []).append(c)
+    pairs = [(x, y) for group in shown.values() for i, x in enumerate(group) for y in group[i + 1:]]
+    if heads:
+        for m in _MODES:
+            out[f"instances/agree_{m}"] = share(np.array([x[m][1] == y[m][1] for x, y in pairs], dtype=bool),
+                                                np.ones(len(pairs), dtype=bool))
+
+    row: dict = {}
+    terms = {m: [] for m in _MODES}
+    for c, a, b in zip(cases, right["alone"], right["set"]):
+        if c["others"] > 0:
+            i = row.setdefault(c["subject"], len(row))
+            if i == len(terms["alone"]):
+                terms["alone"].append([0, 0])
+                terms["set"].append([0, 0])
+            for m, ok in (("alone", a), ("set", b)):
+                terms[m][i][0] += int(ok)
+                terms[m][i][1] += 1
+    # each head on the same instances: the linked ones that are found both ways
+    both = [c for c, a, b in zip(cases, found["alone"], found["set"]) if a and b and c["others"] > 0]
+    by_head = {}
+    for h, name in enumerate(heads):
+        ok = [(c["alone"][2][h], c["set"][2][h]) for c in both if c["alone"][2][h] is not None]
+        by_head[name] = {"instances": len(ok), "alone": sum(a for a, _ in ok), "set": sum(b for _, b in ok),
+                         "fixed": sum(b and not a for a, b in ok), "broken": sum(a and not b for a, b in ok)}
+    at = lambda sel: {"instances": int(sel.sum()), **{f"{n}_{m}": int((x[m] & sel).sum()) for n, x in (  # noqa: E731
+        ("found", found), ("right", right)) for m in _MODES}}
+    details.update(
+        by_head=by_head, by_photos={label: at(sel) for label, sel in (
+            ("0", others == 0), ("1", others == 1), ("2", others == 2), ("3+", others >= 3)) if sel.any()},
+        linked={"both": int((right["alone"] & right["set"] & linked).sum()), "fixed": int((fixed & linked).sum()),
+                "broken": int((broken & linked).sum()), "neither": int((~right["alone"] & ~right["set"] & linked).sum())},
+        subjects=len({c["subject"] for c in cases}))
+    return {**{f"{prefix}/{k}": v for k, v in out.items()}, **_gain_metrics(prefix, "right_linked", *terms.values())}
 
 
 def _shape_records(shapes: torch.Tensor) -> list[dict]:
@@ -1197,45 +1538,63 @@ def _shape_records(shapes: torch.Tensor) -> list[dict]:
     return [{"segmentation": rle} for rle in encode_masks(shapes)]
 
 
-def _score_sets(sets_ds, parts, specs, prefix, deployed, thres, fields):
+def _score_sets(sets_ds, parts, specs, prefix, deployed, thres, fields, details):
     """The metrics of :func:`evaluate_sets` from the gathered results of every process, and the thresholds the subjects
     are clustered at (the given ``thres`` for ``match``, else this validation's best)."""
     kind = "bbox" if sets_ds.boxes else "segm"
     images = [x for p in parts for x in p[0]]
     anns = [x for p in parts for x in p[1]]
     dets = {m: [x for p in parts for x in p[2][m]] for m in _MODES}
-    links = {key: [x for p in parts for x in p[6][key]] for key in parts[0][6]}
+    links = {key: [x for p in parts for x in p[5][key]] for key in parts[0][5]}
     n_true: dict = {}
     for p in parts:
-        for grp, n in p[7].items():
+        for grp, n in p[6].items():
             n_true[grp] = n_true.get(grp, 0) + n
     n_all = sum(n_true.values())
-    group_of = {im_id: grp for p in parts for im_id, grp in p[8].items()}
+    group_of = {im_id: grp for p in parts for im_id, grp in p[7].items()}
     ids = [i["id"] for i in images]
     names = sets_ds.names if isinstance(sets_ds.names, dict) else dict(enumerate(sets_ds.names))
     coco = _coco_gt(images, anns, names)
     subsets = {"linked": _coco_gt(images, anns, names, ignore=lambda a: not a["linked"]),
                "unlinked": _coco_gt(images, anns, names, ignore=lambda a: a["linked"])}
     metrics: dict[str, float] = {}
+    variants = _attr_variants(specs)
+    of_ann = {i + 1: a["attrs"] for i, a in enumerate(anns)}  # the annotation ids _coco_gt gives
     for m in _MODES:
+        classes: list[dict] = []
         # copies: ``loadRes`` writes ``bbox`` / ``area`` into the result dicts, which breaks a second evaluation of them
-        ev = _cocoeval(coco, [dict(d) for d in dets[m]], ids, kind, False)
+        ev = _cocoeval(coco, [dict(d) for d in dets[m]], ids, kind, False, labels=of_ann, variants=variants,
+                       classes=classes)
         metrics.update({f"{prefix}/{kind}/{k}_{m}": ev[f"{kind}/{k}"] for k in ("mAP", "mAP50", "mAP_small", "AR100")})
+        metrics.update({f"{prefix}/{v}/{kind}/mAP_{m}": ev[f"{v}/{kind}/mAP"] for v in variants})
+        details.setdefault("classes", {})[m] = classes
         for sub, sub_coco in subsets.items():
-            ev = _cocoeval(sub_coco, [dict(d) for d in dets[m]], ids, kind, False)
+            every = {"attrs": variants["attrs"]} if variants and sub == "linked" else {}
+            ev = _cocoeval(sub_coco, [dict(d) for d in dets[m]], ids, kind, False, labels=of_ann, variants=every)
+            metrics.update({f"{prefix}/{v}/{kind}/mAP_{sub}_{m}": ev[f"{v}/{kind}/mAP"] for v in every})
             metrics.update({f"{prefix}/{kind}/{k}_{sub}_{m}": ev[f"{kind}/{k}"] if ev[f"{kind}/{k}"] >= 0 else math.nan
                             for k in ("mAP", "AR100")})
         for s in specs:
             if s.regression:
-                got = regression_metrics(s, [x for p in parts for x in p[5][m][s.name][0]],
-                                         [x for p in parts for x in p[5][m][s.name][1]])
-                metrics.update({f"{prefix}/{k}_{m}": v for k, v in got.items()})
+                got = regression_metrics(s, *([x for p in parts for x in p[4][m][s.name][i]] for i in (0, 1)))
             else:
-                hit, tot = sum(p[3][m][s.name] for p in parts), sum(p[4][m][s.name] for p in parts)
-                metrics[f"{prefix}/aux_acc/{s.name}_{m}"] = hit / tot if tot else float("nan")
-        for unit in ("photo", "subject"):
-            got = _photo_metrics([c for p in parts for c in p[9][unit, m]])
-            metrics.update({f"{prefix}/{unit}/{k}_{m}": v for k, v in got.items()})
+                total = sum(p[3][m][s.name] for p in parts)
+                got = confusion_metrics(s.name, total)
+                details.setdefault("confusion", {}).setdefault(m, {})[s.name] = total.tolist()
+            metrics.update({f"{prefix}/{k}_{m}": v for k, v in got.items()})
+    found = {key: [x for p in parts for x in p[8][key]] for key in parts[0][8]}
+    for unit in ("photo", "subject"):
+        for m in _MODES:
+            got = [x[1:] for x in found[unit, m]]
+            metrics.update({f"{prefix}/{unit}/{k}_{m}": v for k, v in _photo_metrics(got).items()})
+            if variants:
+                metrics[f"{prefix}/{unit}/f1_class_{m}"] = _photo_metrics([x[1:] for x in found[f"{unit}/class", m]])["f1"]
+            details.setdefault(unit, {})[m] = _score_curve(got)
+        who = sorted({x[0] for x in found[unit, "alone"]}, key=str)
+        metrics.update(_gain_metrics(prefix, f"{unit}_f1", *(
+            _f1_terms(found[unit, m], metrics[f"{prefix}/{unit}/conf_{m}"], who) for m in _MODES)))
+    metrics.update(_score_cases([c for p in parts for c in p[9]], {m: metrics[f"{prefix}/photo/conf_{m}"] for m in _MODES},
+                                specs, prefix, details))
     best = {}
     for (src, gated), pairs in links.items():
         res = _link_f1(pairs, n_all)
