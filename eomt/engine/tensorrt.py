@@ -623,6 +623,19 @@ def _keep(engine, specs: list, path: Path | None) -> None:
     except Exception as e:  # noqa: BLE001 - the engine still runs; only the next install builds it again
         tmp.unlink(missing_ok=True)
         LOG.warning(f"[tensorrt] engine not kept on disk ({type(e).__name__}: {e}); the next install builds it")
+    finally:
+        with contextlib.suppress(ImportError, AttributeError):  # private to torch: as its version has it
+            _drop_copies()
+
+
+def _drop_copies() -> None:
+    """Let go of the copies of engines that torch.export makes on the GPU when it saves one: torch 2.11 holds on to them, and an
+    engine just built took twice the memory of the same one loaded from disk."""
+    from torch._library import fake_class_registry
+
+    for o in gc.get_objects():
+        if type(o) is fake_class_registry.FakeScriptObject:
+            object.__setattr__(o, "real_obj", None)
 
 
 def _spec(lo: int, opt: int, hi: int, *rest: int):

@@ -191,6 +191,18 @@ def test_a_call_no_engine_takes_is_told_once_and_training_stays_in_pytorch(fake,
     assert net(torch.zeros(1, 3, 64, 64))["by"] == "engine"
 
 
+def test_the_copies_torch_keeps_of_an_engine_are_let_go():
+    from torch._library.fake_class_registry import FakeScriptObject
+
+    copy_ = FakeScriptObject.__new__(FakeScriptObject)  # as torch.export leaves one: held from C++, its engine still on the GPU
+    weights = torch.zeros(3)
+    object.__setattr__(copy_, "real_obj", weights)
+    gone = weakref.ref(weights)
+    del weights
+    trt._drop_copies()
+    assert gone() is None
+
+
 def test_an_engine_off_pytorch_is_refused(fake, tmp_path):
     _, state = fake
     for shift in (5.0, float("nan")):  # 50% off, as an engine built wrong; or NaN
